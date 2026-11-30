@@ -1,0 +1,200 @@
+//! Core data types shared by every module. No I/O, no SQLite.
+
+use serde::{Deserialize, Serialize};
+
+/// A parsed markdown document (frontmatter + body + title).
+#[derive(Debug, Clone)]
+pub struct Doc {
+    pub path: String,
+    pub title: Option<String>,
+    pub body: String,
+    pub frontmatter: Frontmatter,
+    pub mtime: i64,
+    pub size: i64,
+    pub doc_hash: String,
+}
+
+/// The subset of YAML frontmatter keen cares about.
+///
+/// Deliberately flat and forgiving: the vault contains hand-written as well as
+/// generated notes, and a strict YAML parser would silently drop whole
+/// documents on a single malformed line. Every field is optional.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Frontmatter {
+    pub tags: Vec<String>,
+    pub status: Option<String>,
+    pub confidence: Option<String>,
+    pub source_type: Option<String>,
+    pub date: Option<String>,
+    pub updated: Option<String>,
+    pub valid_from: Option<String>,
+    pub valid_until: Option<String>,
+    /// Everything else, kept verbatim for filtering by arbitrary key.
+    pub extra: Vec<(String, String)>,
+}
+
+impl Frontmatter {
+    pub fn get(&self, key: &str) -> Option<&str> {
+        match key {
+            "status" => self.status.as_deref(),
+            "confidence" => self.confidence.as_deref(),
+            "source_type" => self.source_type.as_deref(),
+            "date" => self.date.as_deref(),
+            "updated" => self.updated.as_deref(),
+            "valid_from" => self.valid_from.as_deref(),
+            "valid_until" => self.valid_until.as_deref(),
+            other => self
+                .extra
+                .iter()
+                .find(|(k, _)| k == other)
+                .map(|(_, v)| v.as_str()),
+        }
+    }
+}
+
+/// A chunk ready for indexing.
+#[derive(Debug, Clone)]
+pub struct Chunk {
+    pub chunk_id: String,
+    pub seq: usize,
+    pub line_start: usize,
+    pub line_end: usize,
+    pub heading: Option<String>,
+    pub text: String,
+    pub text_hash: String,
+}
+
+/// One search hit.
+#[derive(Debug, Clone, Serialize)]
+pub struct Hit {
+    pub chunk_id: String,
+    pub path: String,
+    pub title: Option<String>,
+    pub heading: Option<String>,
+    pub line_start: usize,
+    pub line_end: usize,
+    pub score: f32,
+    pub snippet: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub score_breakdown: Option<ScoreBreakdown>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub neighbors: Vec<Neighbor>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct Neighbor {
+    pub seq: usize,
+    pub line_start: usize,
+    pub line_end: usize,
+    pub text: String,
+}
+
+/// Per-stage score contributions. Never hidden: every point added to `score`
+/// must be attributable to a field here.
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct ScoreBreakdown {
+    pub bm25_raw: f32,
+    pub bm25_norm: f32,
+    pub vec_sim: f32,
+    pub rrf: f32,
+    pub alpha: f32,
+    pub path_boost: f32,
+    pub title_boost: f32,
+    pub tag_boost: f32,
+    pub recency_boost: f32,
+    pub proximity_boost: f32,
+    pub metadata_boost: f32,
+    pub rerank: f32,
+    pub rerank_applied: bool,
+    pub fused: f32,
+    pub final_score: f32,
+}
+
+/// One row of the mechanisms report: which switch is on, and at what value.
+#[derive(Debug, Clone, Serialize)]
+pub struct Mechanism {
+    pub name: String,
+    /// `"default-on"` (pure mechanics) or `"configured"` (model/corpus dependent).
+    pub layer: String,
+    pub enabled: bool,
+    /// The effective value, human readable. Empty when disabled.
+    pub value: String,
+    pub note: String,
+}
+
+/// Per-collection index statistics.
+#[derive(Debug, Clone, Serialize)]
+pub struct CollectionStats {
+    pub name: String,
+    pub docs: i64,
+    pub chunks: i64,
+    pub vectors: i64,
+    pub profile_hash: String,
+    pub built_at: String,
+    pub stale: bool,
+}
+
+/// Result envelope returned by the library and serialized by the CLI.
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchResponse {
+    pub ok: bool,
+    pub query: String,
+    pub collections: Vec<String>,
+    pub hits: Vec<Hit>,
+    pub notes: Vec<String>,
+    pub took_ms: u128,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub routing: Option<Routing>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct Routing {
+    pub bm25_ms: u128,
+    pub vector_ms: u128,
+    pub rerank_ms: u128,
+    pub total_ms: u128,
+    pub alpha: f32,
+    pub rerank_skipped: bool,
+    pub rerank_skip_reason: Option<String>,
+    pub candidates: usize,
+    /// Whether the query embedding came from the persistent LRU cache.
+    pub cache_hit: bool,
+    /// Absolute vector-confidence band: `high` / `medium` / `low`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub off_topic: Option<String>,
+}
+
+/// Query intent drives the convex-combination weight `alpha`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Intent {
+    /// Exact identifiers, quoted phrases, paths, all-caps codes.
+    Exact,
+    /// Very short queries where semantics are weak.
+    Short,
+    /// Default natural language.
+    General,
+    /// Long descriptive questions.
+    Descriptive,
+}
+
+impl Intent {
+    /// The single definition of `alpha`. Returns `None` when vectors are
+    /// unavailable, which callers must translate to `alpha = 0.0`.
+    pub fn alpha(self) -> Option<f32> {
+        match self {
+            Intent::Exact => Some(0.0),
+            Intent::Short => Some(0.35),
+            Intent::General => Some(0.55),
+            Intent::Descriptive => Some(0.70),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Intent::Exact => "exact",
+            Intent::Short => "short",
+            Intent::General => "general",
+            Intent::Descriptive => "descriptive",
+        }
+    }
+}

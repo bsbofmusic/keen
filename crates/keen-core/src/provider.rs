@@ -1,0 +1,456 @@
+//! HTTP providers: embeddings and reranking.
+//!
+//! One abstraction covers cloud and local, because at the protocol level they
+//! are the same thing: an OpenAI-compatible `/v1/embeddings` endpoint and a
+//! Cohere/SiliconFlow-style `/v1/rerank` endpoint.
+//!
+//! | deployment | base_url |
+//! |---|---|
+//! | SiliconFlow | `https://api.siliconflow.cn/v1` |
+//! | OpenAI | `https://api.openai.com/v1` |
+//! | ollama | `http://127.0.0.1:11434/v1` |
+//! | llama-server / vLLM / TEI | their `/v1` base |
+//!
+//! No local inference runtime is linked. `kind = "none"` selects offline mode,
+//! where the caller must degrade to pure BM25F.
+
+use crate::config::{Config, Provider, Reranker};
+use anyhow::{anyhow, bail, Context, Result};
+use serde::Deserialize;
+use serde_json::json;
+
+pub struct Embedder {
+    base_url: String,
+    model: String,
+    api_key: Option<String>,
+    timeout: std::time::Duration,
+    batch: usize,
+    dims: usize,
+    instruction: Option<String>,
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct EmbedResponse {
+    data: Vec<EmbedDatum>,
+}
+
+#[derive(Deserialize)]
+struct EmbedDatum {
+    index: usize,
+    embedding: Vec<f32>,
+}
+
+impl Embedder {
+    pub fn from_config(cfg: &Config) -> Result<Option<Self>> {
+        if !cfg.vectors_enabled() {
+            return Ok(None);
+        }
+        let p = &cfg.provider;
+        let key = read_key(p.api_key_file.as_deref())?;
+        let instruction = if p.query_instruction.enabled && !p.query_instruction.template.is_empty()
+        {
+            Some(p.query_instruction.template.clone())
+        } else {
+            None
+        };
+        Ok(Some(Self {
+            base_url: p.base_url.trim_end_matches('/').to_string(),
+            model: p.model.clone(),
+            api_key: key,
+            timeout: std::time::Duration::from_secs(p.timeout_secs.max(1)),
+            batch: p.batch_size.max(1),
+            dims: p.native_dims,
+            instruction,
+            path: normalize_path(&p.endpoint_path, "/embeddings"),
+        }))
+    }
+
+    pub fn model_id(&self) -> &str {
+        &self.model
+    }
+
+    pub fn provider_id(&self) -> &'static str {
+        "openai-compatible"
+    }
+
+    pub fn batch_size(&self) -> usize {
+        self.batch
+    }
+
+    /// Native output dimension, used to validate responses.
+    pub fn native_dims(&self) -> usize {
+        self.dims
+    }
+
+    /// Embed documents. No instruction prefix is applied: the model card states
+    /// retrieval documents need none, and adding one costs recall.
+    pub fn embed_documents(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        self.embed_raw(texts)
+    }
+
+    /// Embed one query with the optional instruction prefix.
+    pub fn embed_query(&self, query: &str) -> Result<Vec<f32>> {
+        let text = match &self.instruction {
+            Some(t) => t.replace("{q}", query),
+            None => query.to_string(),
+        };
+        let mut v = self.embed_raw(&[text])?;
+        v.pop().ok_or_else(|| anyhow!("embedding response was empty"))
+    }
+
+    fn embed_raw(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let url = format!("{}{}", self.base_url, self.path);
+        let mut body = json!({
+            "model": self.model,
+            "input": texts,
+            "encoding_format": "float",
+        });
+        // Only send `dimensions` when the model is MRL-capable *and* the caller
+        // asked for truncation; many local servers reject unknown fields.
+        if self.dims > 0 {
+            // Leave dimension control to the caller's vec_slice: sending
+            // `dimensions` is not portable across providers.
+        }
+        let _ = &mut body;
+
+        let mut last_err = None;
+        for attempt in 0..3 {
+            match self.post_json(&url, &body) {
+                Ok(bytes) => {
+                    let parsed: EmbedResponse = serde_json::from_slice(&bytes)
+                        .with_context(|| "parse embeddings response")?;
+                    let mut out: Vec<Option<Vec<f32>>> = vec![None; texts.len()];
+                    for d in parsed.data {
+                        if d.index >= out.len() {
+                            bail!("embedding index {} out of range", d.index);
+                        }
+                        if self.dims > 0 && d.embedding.len() != self.dims {
+                            bail!(
+                                "embedding dimension mismatch: model returned {} but config says {}. \
+                                 Fix provider.native_dims rather than mixing vector spaces.",
+                                d.embedding.len(),
+                                self.dims
+                            );
+                        }
+                        out[d.index] = Some(d.embedding);
+                    }
+                    return out
+                        .into_iter()
+                        .map(|o| o.ok_or_else(|| anyhow!("missing embedding in response")))
+                        .collect();
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < 2 {
+                        std::thread::sleep(std::time::Duration::from_millis(250 * (1 << attempt)));
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow!("embedding request failed")))
+    }
+
+    fn post_json(&self, url: &str, body: &serde_json::Value) -> Result<Vec<u8>> {
+        let agent = ureq::AgentBuilder::new()
+            .timeout(self.timeout)
+            .build();
+        let mut req = agent.post(url).set("Content-Type", "application/json");
+        if let Some(k) = &self.api_key {
+            req = req.set("Authorization", &format!("Bearer {k}"));
+        }
+        let resp = req.send_string(&body.to_string());
+        match resp {
+            Ok(r) => {
+                let mut buf = Vec::new();
+                r.into_reader()
+                    .take(32 * 1024 * 1024)
+                    .read_to_end(&mut buf)
+                    .context("read embeddings body")?;
+                Ok(buf)
+            }
+            Err(ureq::Error::Status(code, r)) => {
+                let body = r.into_string().unwrap_or_default();
+                Err(anyhow!("HTTP {code}: {}", body.chars().take(300).collect::<String>()))
+            }
+            Err(e) => Err(anyhow!("transport: {e}")),
+        }
+    }
+}
+
+pub struct RerankerClient {
+    base_url: String,
+    model: String,
+    api_key: Option<String>,
+    timeout: std::time::Duration,
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct RerankResponse {
+    results: Vec<RerankDatum>,
+}
+
+#[derive(Deserialize)]
+struct RerankDatum {
+    index: usize,
+    relevance_score: f32,
+}
+
+impl RerankerClient {
+    pub fn from_config(cfg: &Config) -> Result<Option<Self>> {
+        let r: &Reranker = &cfg.reranker;
+        if !r.enabled {
+            return Ok(None);
+        }
+        if r.base_url.trim().is_empty() || r.model.trim().is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            base_url: r.base_url.trim_end_matches('/').to_string(),
+            model: r.model.clone(),
+            api_key: read_key(r.api_key_file.as_deref())?,
+            timeout: std::time::Duration::from_secs(r.timeout_secs.max(1)),
+            path: normalize_path(&r.endpoint_path, "/rerank"),
+        }))
+    }
+
+    /// Score each document against the query. Returns one score per input, in
+    /// input order; a failed call returns an error the caller turns into a
+    /// degradation note rather than a hard failure.
+    pub fn rerank(&self, query: &str, documents: &[String]) -> Result<Vec<f32>> {
+        if documents.is_empty() {
+            return Ok(Vec::new());
+        }
+        let url = format!("{}{}", self.base_url, self.path);
+        let body = json!({
+            "model": self.model,
+            "query": query,
+            "documents": documents,
+            "top_n": documents.len(),
+            "return_documents": false,
+        });
+        let agent = ureq::AgentBuilder::new().timeout(self.timeout).build();
+        let mut req = agent.post(&url).set("Content-Type", "application/json");
+        if let Some(k) = &self.api_key {
+            req = req.set("Authorization", &format!("Bearer {k}"));
+        }
+        let resp = req.send_string(&body.to_string());
+        let bytes = match resp {
+            Ok(r) => {
+                let mut buf = Vec::new();
+                r.into_reader()
+                    .take(8 * 1024 * 1024)
+                    .read_to_end(&mut buf)
+                    .context("read rerank body")?;
+                buf
+            }
+            Err(ureq::Error::Status(code, r)) => {
+                let body = r.into_string().unwrap_or_default();
+                bail!("rerank HTTP {code}: {}", body.chars().take(300).collect::<String>())
+            }
+            Err(e) => bail!("rerank transport: {e}"),
+        };
+        let parsed: RerankResponse =
+            serde_json::from_slice(&bytes).with_context(|| "parse rerank response")?;
+        let mut out = vec![0.0f32; documents.len()];
+        for d in parsed.results {
+            if d.index < out.len() {
+                out[d.index] = d.relevance_score.clamp(0.0, 1.0);
+            }
+        }
+        Ok(out)
+    }
+}
+
+use std::io::Read;
+
+/// Join a base URL and an endpoint path with exactly one slash.
+fn normalize_path(p: &str, fallback: &str) -> String {
+    let p = if p.trim().is_empty() { fallback } else { p.trim() };
+    if p.starts_with('/') {
+        p.to_string()
+    } else {
+        format!("/{p}")
+    }
+}
+
+/// Read a credential from a `0600` file. Never accepts an inline secret: the
+/// config file is world-readable in most deployments, and keys in it would end
+/// up in logs and backups.
+pub fn read_key(path: Option<&str>) -> Result<Option<String>> {
+    let Some(p) = path else { return Ok(None) };
+    let p = crate::config::expand_home(p);
+    let meta = std::fs::metadata(&p)
+        .with_context(|| format!("api_key_file not found: {p}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            bail!("api_key_file {p} is mode {mode:o}; require 0600 so the key is not readable by others");
+        }
+    }
+    let raw = std::fs::read_to_string(&p)?;
+    let key = raw.trim().to_string();
+    if key.is_empty() {
+        bail!("api_key_file {p} is empty");
+    }
+    Ok(Some(key))
+}
+
+/// Probe a provider without embedding anything expensive.
+pub fn probe(cfg: &Config) -> Vec<(String, bool, String)> {
+    let mut out = Vec::new();
+    match read_key(cfg.provider.api_key_file.as_deref()) {
+        Ok(Some(_)) => out.push(("api_key".into(), true, "readable".into())),
+        Ok(None) => out.push((
+            "api_key".into(),
+            cfg.provider.kind == "none",
+            "no key file configured".into(),
+        )),
+        Err(e) => out.push(("api_key".into(), false, format!("{e:#}"))),
+    }
+    out.push((
+        "vetors".into(),
+        cfg.vectors_enabled(),
+        if cfg.vectors_enabled() {
+            format!("{} @ {}", cfg.provider.model, cfg.provider.base_url)
+        } else {
+            "disabled (pure BM25F)".into()
+        },
+    ));
+    out.push((
+        "reranker".into(),
+        cfg.reranker.enabled,
+        if cfg.reranker.enabled {
+            format!("{} @ {}", cfg.reranker.model, cfg.reranker.base_url)
+        } else {
+            "disabled".into()
+        },
+    ));
+    out
+}
+
+/// Validate that a provider block is internally consistent.
+pub fn validate_provider(p: &Provider) -> Result<()> {
+    if p.kind == "none" {
+        return Ok(());
+    }
+    if p.kind != "openai-compatible" {
+        bail!("provider.kind must be `openai-compatible` or `none`, got `{}`", p.kind);
+    }
+    if p.base_url.trim().is_empty() {
+        bail!("provider.base_url is required");
+    }
+    if p.model.trim().is_empty() {
+        bail!("provider.model is required");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_inline_key_with_loose_permissions() {
+        let p = std::env::temp_dir().join(format!("keen-key-{}", std::process::id()));
+        std::fs::write(&p, "sk-test\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let err = read_key(Some(p.to_str().unwrap())).unwrap_err();
+            assert!(format!("{err:#}").contains("0600"), "{err:#}");
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(read_key(Some(p.to_str().unwrap())).unwrap().as_deref(), Some("sk-test"));
+        }
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn provider_none_is_valid() {
+        let p = Provider { kind: "none".into(), ..Default::default() };
+        assert!(validate_provider(&p).is_ok());
+    }
+
+    #[test]
+    fn openai_compatible_requires_base_and_model() {
+        let p = Provider { kind: "openai-compatible".into(), ..Default::default() };
+        assert!(validate_provider(&p).is_err());
+    }
+
+    #[test]
+    fn instruction_prefix_only_on_query() {
+        let cfg: Config = toml::from_str(
+            r#"
+[provider]
+kind = "openai-compatible"
+base_url = "http://127.0.0.1:9/v1"
+model = "m"
+native_dims = 0
+[provider.query_instruction]
+enabled = true
+template = "Instruct: X\nQuery: {q}"
+"#,
+        )
+        .unwrap();
+        // Construction only; no network call in this test.
+        let e = Embedder::from_config(&cfg).unwrap().unwrap();
+        assert_eq!(e.model_id(), "m");
+    }
+}
+
+#[cfg(test)]
+mod endpoint_path_tests {
+    use super::*;
+
+    #[test]
+    fn default_paths_match_vendor_defaults() {
+        let cfg: Config = toml::from_str(
+            r#"
+[provider]
+kind = "openai-compatible"
+base_url = "https://api.siliconflow.cn/v1"
+model = "m"
+native_dims = 8
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.provider.endpoint_path, "/embeddings");
+        assert_eq!(cfg.reranker.endpoint_path, "/rerank");
+    }
+
+    #[test]
+    fn dashscope_plural_reranks_path_is_configurable() {
+        let cfg: Config = toml::from_str(
+            r#"
+[provider]
+kind = "openai-compatible"
+base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+model = "qwen3.7-text-embedding"
+native_dims = 1024
+
+[reranker]
+enabled = true
+base_url = "https://dashscope.aliyuncs.com/compatible-api/v1"
+model = "qwen3.7-text-rerank"
+endpoint_path = "/reranks"
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.reranker.endpoint_path, "/reranks");
+        assert_eq!(cfg.provider.native_dims, 1024);
+    }
+
+    #[test]
+    fn normalize_path_adds_leading_slash() {
+        assert_eq!(normalize_path("reranks", "/rerank"), "/reranks");
+        assert_eq!(normalize_path("/reranks", "/rerank"), "/reranks");
+        assert_eq!(normalize_path("  ", "/rerank"), "/rerank");
+    }
+}

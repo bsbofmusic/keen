@@ -1,0 +1,16 @@
+[package]
+name = "keen-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "keen"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+keen-core = { path = "../keen-core" }
+serde.workspace = true
+serde_json.workspace = true
+rusqlite.workspace = true

@@ -1,0 +1,227 @@
+//! Persistent LRU cache for query embeddings.
+//!
+//! Kept in its own database (`<index_dir>/query_cache.db`), never inside a
+//! collection index. Two reasons:
+//!
+//! 1. Collection databases are opened `SQLITE_OPEN_READ_ONLY` during search.
+//!    Writing a cache row into one would either fail or force a read-write
+//!    handle on data the engine promises not to mutate.
+//! 2. The cache is pure derived state. If it is deleted, the only consequence is
+//!    one extra provider round trip — it must never be able to corrupt an index.
+//!
+//! The key includes the provider identity, so switching model, dimension or
+//! instruction template can never serve a vector from a different embedding
+//! space. That mistake produces plausible-looking nonsense rather than an
+//! error, which is why it is guarded structurally instead of by convention.
+
+use anyhow::Result;
+use rusqlite::{params, Connection};
+use sha2::{Digest, Sha256};
+use std::path::Path;
+
+/// Cache key: everything that changes the meaning of a query vector.
+pub fn key(provider: &str, model: &str, dims: usize, effective_query: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(provider.as_bytes());
+    h.update(b"\0");
+    h.update(model.as_bytes());
+    h.update(b"\0");
+    h.update(dims.to_string().as_bytes());
+    h.update(b"\0");
+    h.update(effective_query.as_bytes());
+    hex::encode(h.finalize())
+}
+
+pub struct QueryCache {
+    conn: Connection,
+    max_entries: usize,
+}
+
+impl QueryCache {
+    /// Open (creating if needed) the cache database. Failure is non-fatal: the
+    /// caller treats a missing cache as "always miss".
+    pub fn open(path: &Path, max_entries: usize) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).ok();
+        }
+        let conn = Connection::open(path)?;
+        conn.busy_timeout(std::time::Duration::from_millis(500))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
+             CREATE TABLE IF NOT EXISTS query_cache (
+                 k TEXT PRIMARY KEY,
+                 v BLOB NOT NULL,
+                 dims INTEGER NOT NULL,
+                 hits INTEGER NOT NULL DEFAULT 0,
+                 created_at INTEGER NOT NULL,
+                 last_used INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_qc_last_used ON query_cache(last_used);",
+        )?;
+        Ok(Self { conn, max_entries: max_entries.max(16) })
+    }
+
+    pub fn get(&self, key: &str, dims: usize) -> Option<Vec<f32>> {
+        let blob: Option<(Vec<u8>, i64)> = self
+            .conn
+            .query_row(
+                "SELECT v, dims FROM query_cache WHERE k = ?1",
+                [key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok();
+        let (blob, stored_dims) = blob?;
+        // A dimension mismatch means the entry belongs to another profile that
+        // somehow produced the same key; ignore rather than misread.
+        if stored_dims as usize != dims {
+            let _ = self.conn.execute("DELETE FROM query_cache WHERE k = ?1", [key]);
+            return None;
+        }
+        if let Ok(tick) = self.next_tick() {
+            let _ = self.conn.execute(
+                "UPDATE query_cache SET hits = hits + 1, last_used = ?2 WHERE k = ?1",
+                params![key, tick],
+            );
+        }
+        Some(crate::vector::blob_to_f32(&blob))
+    }
+
+    pub fn put(&self, key: &str, dims: usize, vector: &[f32]) -> Result<()> {
+        let tick = self.next_tick()?;
+        self.conn.execute(
+            "INSERT INTO query_cache(k, v, dims, hits, created_at, last_used)
+             VALUES(?1, ?2, ?3, 0, ?4, ?5)
+             ON CONFLICT(k) DO UPDATE SET v = excluded.v, dims = excluded.dims, last_used = excluded.last_used",
+            params![key, crate::vector::f32_blob(vector), dims as i64, now_secs(), tick],
+        )?;
+        self.evict_if_needed()?;
+        Ok(())
+    }
+
+    /// A strictly increasing counter for LRU ordering.
+    ///
+    /// Wall-clock seconds are not enough: a batch of writes inside one second
+    /// produces ties, and ties make eviction arbitrary — which means a "warm"
+    /// entry can be dropped while a cold one survives.
+    fn next_tick(&self) -> Result<i64> {
+        let max: i64 = self
+            .conn
+            .query_row("SELECT COALESCE(MAX(last_used), 0) FROM query_cache", [], |r| r.get(0))?;
+        Ok(max + 1)
+    }
+
+    /// Drop least-recently-used rows until the table is within budget.
+    fn evict_if_needed(&self) -> Result<()> {
+        let count: i64 =
+            self.conn.query_row("SELECT COUNT(*) FROM query_cache", [], |r| r.get(0))?;
+        if count as usize <= self.max_entries {
+            return Ok(());
+        }
+        let excess = count as usize - self.max_entries;
+        self.conn.execute(
+            "DELETE FROM query_cache WHERE k IN (
+                 SELECT k FROM query_cache ORDER BY last_used ASC LIMIT ?1
+             )",
+            [excess as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn len(&self) -> i64 {
+        self.conn
+            .query_row("SELECT COUNT(*) FROM query_cache", [], |r| r.get(0))
+            .unwrap_or(0)
+    }
+
+    pub fn clear(&self) -> Result<()> {
+        self.conn.execute("DELETE FROM query_cache", [])?;
+        Ok(())
+    }
+}
+
+fn now_secs() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("keen-qc-{}-{}.sqlite", name, std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        p
+    }
+
+    #[test]
+    fn roundtrip_hit_and_miss() {
+        let p = tmp("rt");
+        let c = QueryCache::open(&p, 16).unwrap();
+        let k = key("openai-compatible", "m", 8, "现金流");
+        assert!(c.get(&k, 8).is_none(), "cold cache must miss");
+        c.put(&k, 8, &[0.1, 0.2, 0.3]).unwrap();
+        assert_eq!(c.get(&k, 8).unwrap(), vec![0.1f32, 0.2, 0.3]);
+        assert_eq!(c.len(), 1);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn key_separates_models_and_dimensions() {
+        let a = key("p", "model-a", 1024, "q");
+        let b = key("p", "model-b", 1024, "q");
+        let c = key("p", "model-a", 512, "q");
+        let d = key("p", "model-a", 1024, "q2");
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(a, d);
+        assert_eq!(a, key("p", "model-a", 1024, "q"));
+    }
+
+    #[test]
+    fn dimension_mismatch_invalidates_the_row() {
+        let p = tmp("dims");
+        let c = QueryCache::open(&p, 16).unwrap();
+        let k = key("p", "m", 8, "q");
+        c.put(&k, 8, &[1.0; 8]).unwrap();
+        assert!(c.get(&k, 16).is_none(), "must not return a vector of the wrong width");
+        assert_eq!(c.len(), 0, "the poisoned row must be removed");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn lru_eviction_keeps_the_budget() {
+        let p = tmp("lru");
+        let c = QueryCache::open(&p, 16).unwrap();
+        for i in 0..40 {
+            c.put(&key("p", "m", 4, &format!("q{i}")), 4, &[i as f32; 4]).unwrap();
+        }
+        assert!(c.len() <= 16, "cache grew to {}", c.len());
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn recently_used_entries_survive_eviction() {
+        let p = tmp("recent");
+        let c = QueryCache::open(&p, 16).unwrap();
+        let hot = key("p", "m", 4, "hot");
+        let cold = key("p", "m", 4, "cold");
+        c.put(&cold, 4, &[1.0; 4]).unwrap();
+        c.put(&hot, 4, &[9.0; 4]).unwrap();
+        // Fill exactly to the budget: 14 more entries, no eviction yet.
+        for i in 0..14 {
+            c.put(&key("p", "m", 4, &format!("c{i}")), 4, &[i as f32; 4]).unwrap();
+        }
+        assert_eq!(c.len(), 16, "at budget");
+        // Touch `hot`, making it the most recent.
+        assert!(c.get(&hot, 4).is_some());
+        // Now overflow by 5. The 5 least-recently-used entries must go; `cold`
+        // (never touched) is among them, `hot` is not.
+        for i in 14..19 {
+            c.put(&key("p", "m", 4, &format!("c{i}")), 4, &[i as f32; 4]).unwrap();
+        }
+        assert!(c.get(&hot, 4).is_some(), "the touched entry must survive");
+        assert!(c.get(&cold, 4).is_none(), "the never-touched entry must be evicted");
+        let _ = std::fs::remove_file(&p);
+    }
+}

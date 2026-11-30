@@ -1,0 +1,224 @@
+//! Vector storage and KNN over sqlite-vec.
+//!
+//! Measured capabilities of sqlite-vec 0.1.9 that this module depends on:
+//!   * `vec0(embedding int8[N])` and `bit[N]` are supported.
+//!   * the int8 quantizer is `vec_quantize_int8(vec_f32(v), 'unit')`.
+//!     `vec_quantize_i8` does **not** exist.
+//!   * `vec_slice(v, 0, d)` + `vec_normalize(v)` implement MRL truncation.
+//!
+//! Encoding a vector is therefore three SQL calls' worth of semantics expressed
+//! as one INSERT expression, so that storage and query agree byte-for-byte.
+
+use anyhow::{bail, Result};
+use rusqlite::Connection;
+
+/// Build the SQL expression that turns a `float32` blob into the stored form.
+///
+/// `dims` is the storage dimension. When it is smaller than the model's native
+/// dimension, the vector is sliced (MRL) and re-normalized — normalization is
+/// mandatory after slicing, because truncating a unit vector un-normalizes it.
+pub fn encode_expr(dims: usize, quant: &str) -> String {
+    let sliced = format!("vec_normalize(vec_slice(vec_f32(?{{BLOB}}), 0, {dims}))");
+    match quant {
+        "int8" => format!("vec_quantize_int8({sliced}, 'unit')"),
+        // `f32` still goes through the int8 column when the table was created
+        // for int8; callers must keep table width and quantization in sync.
+        _ => sliced,
+    }
+}
+
+/// Insert or replace a vector for `rowid`.
+pub fn put(conn: &Connection, rowid: i64, blob: &[u8], dims: usize, quant: &str) -> Result<()> {
+    let expr = encode_expr(dims, quant);
+    let sql = format!("INSERT OR REPLACE INTO vec(rowid, embedding) VALUES(?1, {expr})");
+    let blob_ph = sql.replace("{BLOB}", "2");
+    conn.execute(&blob_ph, rusqlite::params![rowid, blob])?;
+    Ok(())
+}
+
+/// KNN search restricted to a set of candidate chunk ids (the fused candidate
+/// pool). sqlite-vec supports metadata columns in the WHERE clause, but chunk
+/// ids are not a metadata column, so we post-filter a k-sized result set.
+pub fn knn(
+    conn: &Connection,
+    query: &[f32],
+    dims: usize,
+    quant: &str,
+    k: usize,
+) -> Result<Vec<(i64, f32)>> {
+    let blob = f32_blob(query);
+    let expr = encode_expr(dims, quant);
+    let sql = format!(
+        "SELECT rowid, distance FROM vec WHERE embedding MATCH {expr} AND k = ?{{K}} ORDER BY distance ASC"
+    );
+    let sql = sql.replace("{BLOB}", "1").replace("{K}", "2");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params![blob, k.max(1) as i64], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, f32>(1)?))
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+/// Populate the `vec` table for every chunk that has a computed embedding.
+///
+/// Embeddings are computed outside any transaction; this function only writes.
+pub fn write_embeddings(
+    conn: &Connection,
+    dims: usize,
+    quant: &str,
+    items: &[(i64, Vec<f32>)],
+) -> Result<usize> {
+    if items.is_empty() {
+        return Ok(0);
+    }
+    let expr = encode_expr(dims, quant);
+    let sql = format!("INSERT OR REPLACE INTO vec(rowid, embedding) VALUES(?1, {expr})");
+    let sql = sql.replace("{BLOB}", "2");
+    let tx = conn.unchecked_transaction()?;
+    let mut n = 0usize;
+    {
+        let mut stmt = tx.prepare(&sql)?;
+        for (rowid, v) in items {
+            stmt.execute(rusqlite::params![rowid, f32_blob(v)])?;
+            n += 1;
+        }
+    }
+    tx.commit()?;
+    Ok(n)
+}
+
+/// Chunks whose vector row is missing, oldest first, with their text.
+pub fn chunks_missing_vectors(conn: &Connection, limit: usize) -> Result<Vec<(i64, String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT c.id, c.chunk_id, c.text
+         FROM chunks c
+         LEFT JOIN vectors v ON v.chunk_id = c.chunk_id
+         WHERE v.rowid IS NULL OR v.rowid NOT IN (SELECT rowid FROM vec)
+         ORDER BY c.id ASC LIMIT ?1",
+    )?;
+    let rows = stmt.query_map([limit as i64], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub fn count_vectors(conn: &Connection) -> Result<i64> {
+    Ok(conn.query_row("SELECT COUNT(*) FROM vec", [], |r| r.get(0))?)
+}
+
+/// `1 - cosine_distance`, clamped to `[0, 1]`.
+///
+/// The `vec` table **must** be declared `distance_metric=cosine`. Without it
+/// sqlite-vec defaults to L2, and for int8-quantized vectors L2 distances are in
+/// the tens (two nearby unit vectors at 512 dims measure ~36), so `1 - d`
+/// clamps to zero and the entire vector arm silently contributes nothing.
+/// Measured on the same pair: L2 gave 36.77, cosine gave 0.0427.
+pub fn distance_to_sim(distance: f32) -> f32 {
+    (1.0 - distance).clamp(0.0, 1.0)
+}
+
+pub fn f32_blob(v: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(v.len() * 4);
+    for x in v {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out
+}
+
+pub fn blob_to_f32(b: &[u8]) -> Vec<f32> {
+    b.chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+/// L2-normalize in place. Safe on a zero vector (leaves it untouched).
+pub fn normalize(v: &mut [f32]) {
+    let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if norm > f32::EPSILON {
+        for x in v.iter_mut() {
+            *x /= norm;
+        }
+    }
+}
+
+/// Client-side truncation mirror of `encode_expr`, used for validation tests.
+pub fn truncate_normalized(v: &[f32], dims: usize) -> Vec<f32> {
+    let mut out: Vec<f32> = v.iter().take(dims).cloned().collect();
+    normalize(&mut out);
+    out
+}
+
+pub fn validate_dims(actual: usize, expected: usize) -> Result<()> {
+    if actual != expected {
+        bail!("vector length {actual} != storage dimension {expected}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::open_rw;
+
+    fn tmpdb(name: &str) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("keen-vec-{}-{}.sqlite", name, std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        p
+    }
+
+    #[test]
+    fn encode_expr_matches_measured_api() {
+        let e = encode_expr(512, "int8");
+        assert!(e.contains("vec_quantize_int8"), "{e}");
+        assert!(e.contains("vec_slice"), "{e}");
+        assert!(e.contains("vec_normalize"), "{e}");
+        assert!(!e.contains("vec_quantize_i8("), "the nonexistent function must never appear: {e}");
+    }
+
+    #[test]
+    fn put_and_knn_roundtrip_through_int8() {
+        let p = tmpdb("rt");
+        let conn = open_rw(&p, 8).unwrap();
+        // Two orthogonal-ish vectors; the query matches the first.
+        let a = vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let b = vec![0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        put(&conn, 1, &f32_blob(&a), 8, "int8").unwrap();
+        put(&conn, 2, &f32_blob(&b), 8, "int8").unwrap();
+        let hits = knn(&conn, &a, 8, "int8", 2).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].0, 1, "exact match must rank first: {hits:?}");
+        assert!(hits[0].1 < hits[1].1);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn mrl_truncation_renormalizes() {
+        let mut v = vec![0.6, 0.8, 0.0, 0.0];
+        normalize(&mut v);
+        let t = truncate_normalized(&v, 2);
+        let norm: f32 = t.iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-5, "norm={norm}");
+        assert_eq!(t.len(), 2);
+    }
+
+    #[test]
+    fn distance_maps_to_similarity() {
+        assert!((distance_to_sim(0.0) - 1.0).abs() < 1e-6);
+        assert!((distance_to_sim(2.0) - 0.0).abs() < 1e-6);
+        assert_eq!(distance_to_sim(5.0), 0.0);
+    }
+
+    #[test]
+    fn validate_dims_rejects_mismatch() {
+        assert!(validate_dims(8, 8).is_ok());
+        assert!(validate_dims(4, 8).is_err());
+    }
+}

@@ -1,0 +1,277 @@
+//! SQLite schema, connection setup, and profile guards.
+//!
+//! One database file per collection. `meta.profile_hash` pins the tuple
+//! `(provider, model, dims, quant, chunk_profile)`; opening a collection with a
+//! different profile is refused rather than silently mixing vector spaces — a
+//! failure mode that produces plausible-looking but meaningless similarity.
+
+use anyhow::{anyhow, Context, Result};
+use rusqlite::{Connection, OpenFlags};
+use std::path::Path;
+use std::sync::Once;
+
+pub const SCHEMA_VERSION: &str = "1";
+/// `KEEN` in ASCII, stored in `PRAGMA application_id`.
+pub const APPLICATION_ID: i64 = 0x4B45_454E;
+
+static VEC_INIT: Once = Once::new();
+
+fn register_sqlite_vec() {
+    VEC_INIT.call_once(|| unsafe {
+        type AutoExt = unsafe extern "C" fn(
+            *mut rusqlite::ffi::sqlite3,
+            *mut *const i8,
+            *const rusqlite::ffi::sqlite3_api_routines,
+        ) -> i32;
+        let f = std::mem::transmute::<*const (), AutoExt>(
+            sqlite_vec::sqlite3_vec_init as *const ()
+        );
+        rusqlite::ffi::sqlite3_auto_extension(Some(f));
+    });
+}
+
+/// Open a collection database read-write (index path only).
+pub fn open_rw(path: &Path, dims: usize) -> Result<Connection> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| format!("mkdir {}", parent.display()))?;
+    }
+    register_sqlite_vec();
+    let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
+    // SQLite does not invoke the busy handler while switching to WAL, so a
+    // concurrent reader can make this fail transiently. Retry explicitly.
+    let mut last_err = None;
+    for _ in 0..20 {
+        match conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0)) {
+            Ok(_) => {
+                last_err = None;
+                break;
+            }
+            Err(e) => {
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+    }
+    if let Some(e) = last_err {
+        return Err(e).context("switch to WAL");
+    }
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.execute_batch(
+        "PRAGMA synchronous=NORMAL;
+         PRAGMA cache_size=-8000;
+         PRAGMA foreign_keys=ON;",
+    )?;
+    init_schema(&conn, dims)?;
+    Ok(conn)
+}
+
+/// Open a collection database strictly read-only (search path).
+pub fn open_ro(path: &Path) -> Result<Connection> {
+    register_sqlite_vec();
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .with_context(|| format!("open read-only {}", path.display()))?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.execute_batch("PRAGMA cache_size=-8000;")?;
+    let app: i64 = conn.query_row("PRAGMA application_id", [], |r| r.get(0))?;
+    if app != APPLICATION_ID {
+        return Err(anyhow!(
+            "{} is not a keen index (application_id={:#x})",
+            path.display(),
+            app
+        ));
+    }
+    Ok(conn)
+}
+
+/// Detect an existing index without opening it read-write.
+pub fn detect_dims(path: &Path) -> Option<usize> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    let sql: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE name='vec' AND type='table'",
+            [],
+            |r| r.get(0),
+        )
+        .ok()?;
+    let start = sql.find('[')?;
+    let end = sql[start..].find(']')? + start;
+    sql[start + 1..end].parse().ok()
+}
+
+fn init_schema(conn: &Connection, dims: usize) -> Result<()> {
+    conn.execute_batch(&format!(
+        r#"
+        PRAGMA application_id = {app};
+        CREATE TABLE IF NOT EXISTS meta (
+            k TEXT PRIMARY KEY,
+            v TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS docs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            path TEXT NOT NULL UNIQUE,
+            title TEXT,
+            doc_hash TEXT NOT NULL,
+            mtime INTEGER NOT NULL,
+            size INTEGER NOT NULL,
+            active INTEGER NOT NULL DEFAULT 1,
+            indexed_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS chunks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chunk_id TEXT NOT NULL UNIQUE,
+            path TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            line_start INTEGER NOT NULL,
+            line_end INTEGER NOT NULL,
+            heading TEXT,
+            meta_json TEXT NOT NULL DEFAULT '{{}}',
+            text TEXT NOT NULL,
+            text_hash TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_chunks_path ON chunks(path);
+        CREATE TABLE IF NOT EXISTS vectors (
+            rowid INTEGER PRIMARY KEY,
+            chunk_id TEXT NOT NULL,
+            vhash TEXT NOT NULL,
+            UNIQUE(chunk_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_vectors_vhash ON vectors(vhash);
+        CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(
+            chunk_id UNINDEXED,
+            path,
+            title,
+            heading,
+            body,
+            tags,
+            tokenize = 'unicode61 remove_diacritics 2',
+            content = '',
+            contentless_delete = 1
+        );
+        CREATE VIRTUAL TABLE IF NOT EXISTS vec USING vec0(
+            embedding int8[{dims}] distance_metric=cosine);
+        "#,
+        app = APPLICATION_ID,
+        dims = dims
+    ))?;
+    upsert_meta(conn, "schema_version", SCHEMA_VERSION)?;
+    Ok(())
+}
+
+pub fn upsert_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO meta(k, v) VALUES(?1, ?2)
+         ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+        rusqlite::params![key, value],
+    )?;
+    Ok(())
+}
+
+pub fn get_meta(conn: &Connection, key: &str) -> Option<String> {
+    conn.query_row("SELECT v FROM meta WHERE k = ?1", [key], |r| r.get(0))
+        .ok()
+}
+
+/// Refuse to search a collection whose profile differs from the requested one.
+pub fn check_profile(conn: &Connection, want: &str) -> Result<()> {
+    match get_meta(conn, "profile_hash") {
+        Some(got) if got != want => Err(anyhow!(
+            "index profile mismatch: built with {}, request wants {}. Rebuild the collection.",
+            &got[..12.min(got.len())],
+            &want[..12.min(want.len())]
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// `sha256(provider|model|dims|quant|chunk_profile)` truncated to 16 hex chars.
+pub fn profile_hash(provider: &str, model: &str, dims: usize, quant: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(format!("{provider}|{model}|{dims}|{quant}").as_bytes());
+    let full = hex::encode(h.finalize());
+    full[..16].to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("keen-test-{}-{}", name, std::process::id()))
+    }
+
+    #[test]
+    fn roundtrip_schema_and_guards() {
+        let p = tmp("schema.sqlite");
+        let _ = std::fs::remove_file(&p);
+        {
+            let c = open_rw(&p, 8).unwrap();
+            upsert_meta(&c, "profile_hash", "abcdef0123456789").unwrap();
+        }
+        let c = open_ro(&p).unwrap();
+        assert_eq!(get_meta(&c, "profile_hash").as_deref(), Some("abcdef0123456789"));
+        assert!(check_profile(&c, "other").is_err());
+        drop(c);
+        assert_eq!(detect_dims(&p), Some(8));
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn read_only_open_rejects_foreign_database() {
+        let p = tmp("foreign.sqlite");
+        let _ = std::fs::remove_file(&p);
+        {
+            let c = Connection::open(&p).unwrap();
+            c.execute_batch("CREATE TABLE t(x);").unwrap();
+        }
+        assert!(open_ro(&p).is_err());
+        let _ = std::fs::remove_file(&p);
+    }
+}
+
+#[cfg(test)]
+mod distance_metric_tests {
+    use super::*;
+
+    /// The vec table must be cosine: L2 on int8 vectors yields distances in the
+    /// tens, which clamps every similarity to zero and disables the arm without
+    /// any error.
+    #[test]
+    fn vec_table_declares_cosine_distance() {
+        let p = std::env::temp_dir().join(format!("keen-dm-{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let conn = open_rw(&p, 8).unwrap();
+        let sql: String = conn
+            .query_row("SELECT sql FROM sqlite_master WHERE name='vec'", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            sql.to_ascii_lowercase().contains("distance_metric=cosine"),
+            "vec0 must declare cosine distance, got: {sql}"
+        );
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// And the declaration must actually produce cosine-scale distances.
+    #[test]
+    fn stored_vectors_report_cosine_scale_distances() {
+        let p = std::env::temp_dir().join(format!("keen-dm2-{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let conn = open_rw(&p, 8).unwrap();
+        let a = vec![1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let b = vec![0.0f32, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        crate::vector::put(&conn, 1, &crate::vector::f32_blob(&a), 8, "int8").unwrap();
+        crate::vector::put(&conn, 2, &crate::vector::f32_blob(&b), 8, "int8").unwrap();
+        let hits = crate::vector::knn(&conn, &a, 8, "int8", 2).unwrap();
+        assert_eq!(hits[0].0, 1);
+        // Orthogonal unit vectors: cosine distance is 1.0, not ~35.
+        assert!(
+            hits[1].1 <= 2.0,
+            "distance {} looks like L2, not cosine",
+            hits[1].1
+        );
+        let _ = std::fs::remove_file(&p);
+    }
+}

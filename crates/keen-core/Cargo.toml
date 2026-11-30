@@ -1,0 +1,23 @@
+[package]
+name = "keen-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+mock-embeddings = []
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+hex.workspace = true
+regex.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlite-vec.workspace = true
+ureq.workspace = true
+walkdir.workspace = true
+toml.workspace = true

@@ -1,0 +1,9 @@
+/target
+**/*.rs.bk
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+secrets/
+*.key
+.env
+.DS_Store

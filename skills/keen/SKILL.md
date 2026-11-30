@@ -1,0 +1,146 @@
+---
+name: keen
+description: "Route semantic and hybrid recall over the local Markdown vault to the `keen` binary (BM25F + optional vector + optional rerank): when to use it, when to send the request to rg / iwe / sessions instead, and how to switch it between cloud, local and offline."
+---
+
+# keen
+
+`keen` is a read-only hybrid retriever over `~/memory-vault`. Use it as the
+recall router, not as a fact source: it returns ranked passages with path,
+heading, line range and score, and never quotes verbatim for you from memory.
+
+## When to use
+
+Reach for `keen` when the user remembers the *meaning* but not the *wording*:
+
+- "I remember discussing X but not what it was called"
+- "find the note about why we dropped that approach"
+- Chinese queries whose exact phrasing is unknown (`现金流`, `沉没成本`, 2-char
+  terms are fine here — that is the whole point of the tokenizer)
+- a question that spans several notes and needs the best passages, not a file
+  listing
+
+Use `keen_search` (MCP) or `keen search --query …` (CLI).
+
+## When NOT to use
+
+| intent | route | why not keen |
+|---|---|---|
+| exact string, path, code identifier, symbol | `rg`, or `iwe_find --lexical QUERY` (route `/mcp/memory`) | you already know the bytes; grep is exact and instant |
+| graph / structure / "who links here" / backlinks / orphans | `/mcp/memory` → `iwe_retrieve`, `iwe_find`, `iwe_tree` | keen stores text, not the link graph |
+| verbatim past conversation or tool output | `/mcp/sessions` → `search_content` (also `search_sessions`, `get_messages`) | keen indexes vault notes, not the session archive |
+| which frontmatter fields exist / value distribution | `keen_metadata` (`collection:` required, optional `key`) | discovery, not retrieval |
+| you need an exact quotation | `/mcp/sessions` `search_content` or `keen_get` on a known chunk | a snippet is a window, not a citation |
+
+`raw/transcripts` is deliberately excluded from the index; that material belongs
+to `/mcp/sessions`, and indexing it twice only creates two competing answers.
+
+## Switches: what is on
+
+Two layers. Model/corpus-dependent knobs are **off by default** because their
+right value depends on the model and the corpus. Zero-model mechanics are **on**
+because they are pure engineering.
+
+| layer | knob | default | turn it on when |
+|---|---|---|---|
+| model | `provider.kind/base_url/model/native_dims` | none | you have an embedding endpoint |
+| model | `provider.query_instruction.*` | off | the model card documents a query prefix |
+| model | `collection.mrl_dimensions` | native | the model is MRL-trained and you want smaller vectors |
+| model | `collection.quantization` | `int8` | switch to `f32` only if recall matters more than size |
+| model | `collection.recency_half_life_days` | off | the corpus is notes, not books |
+| model | `reranker.enabled` | off | ~0.4–1.4 s is affordable and ordering matters |
+| model | `reranker.endpoint_path` | `/rerank` | the vendor spells it differently (DashScope: `/reranks`) |
+| mechanics | per-collection DB, content addressing, shared prefilter, breadcrumbs, BM25F, CJK tokens, convex fusion, MMR/quota/dedup | on | leave alone; `keen status` shows the effective values |
+
+## Three states
+
+Only the `[provider]` / `[reranker]` block changes; collections, chunking and
+fusion are identical in all three.
+
+```toml
+# CLOUD — any OpenAI-compatible embed endpoint + Cohere-style rerank
+[provider]
+kind = "openai-compatible"
+base_url = "https://<your-openai-compatible-provider>/v1"
+model = "<your-embedding-model>"
+native_dims = <model output dims>
+api_key_file = "~/.config/keen/secrets/<provider>.key"   # 0600, never inline
+[reranker]
+enabled = true
+base_url = "https://<your-rerank-provider>/v1"
+model = "<your-rerank-model>"
+endpoint_path = "/rerank"           # singular is common; check the vendor
+```
+
+Vendor quirks worth knowing, none of them baked in:
+
+| vendor | embed base | rerank base | rerank path |
+|---|---|---|---|
+| OpenAI | `https://api.openai.com/v1` | (none) | — |
+| Alibaba DashScope | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `https://dashscope.aliyuncs.com/compatible-api/v1` | **`/reranks`** (plural) |
+| SiliconFlow | `https://api.siliconflow.cn/v1` | same | `/rerank` |
+| Cohere | — | `https://api.cohere.com/v1` | `/rerank` |
+
+`LOCAL` — same keys, different values (ollama; llama-server / vLLM / TEI are the
+same JSON at their own `/v1`):
+
+```toml
+[provider]
+kind = "openai-compatible"
+base_url = "http://127.0.0.1:11434/v1"
+model = "bge-m3"                    # whatever embed model the server serves
+native_dims = 1024                  # no api_key_file, no C++ runtime linked
+```
+
+Leave `[reranker]` disabled unless your local server actually exposes the
+Cohere-style `/rerank` JSON — then keep the same `[reranker]` block with that
+`base_url` and the model name the server reports.
+
+`OFFLINE` — one line: `[provider] kind = "none"` (or no readable key). Vectors
+disappear silently (no provider is a valid configuration, not an error), `alpha`
+is forced to `0.0` = pure BM25F, and `vector_sparse` / `collection_not_embedded`
+may appear. Nothing fails.
+
+Any other vendor (SiliconFlow, OpenAI, a gateway) is the same three keys with a
+different `base_url` / `model` / `native_dims`; nothing in keen is vendor-bound.
+Changing model, dims or quantization changes `profile_hash`, and both search and
+index refuse to mix vector spaces: delete that collection's sqlite (or all of
+`~/.local/state/keen`) and re-index.
+
+## Acceptance and troubleshooting
+
+```bash
+keen doctor --smoke-query "已知短语"     # end-to-end: key, provider, collections, live query
+keen status                              # effective switches + docs/chunks/vectors per collection
+keen search --query "…" --explain        # score_breakdown + routing per query
+keen miss   --query "…" --path <rel>     # why did this specific note not come back?
+```
+
+Read `notes[]` before trusting a thin or empty result:
+
+| note | meaning | action |
+|---|---|---|
+| `no_candidates` | both arms returned nothing | rephrase; if the term is an exact string, use `rg` instead |
+| `lexical_or_fallback:<coll>` | AND found no rows, so OR was used | results are looser; expect weaker precision |
+| `vector_unavailable[:<coll>]` | query embed or the vector arm failed | check the key/endpoint; BM25-only answers still valid |
+| `profile_mismatch:<coll>` | index was built with another provider/model/dims/quant | delete `<coll>.sqlite`, then `keen index --collection <coll>` |
+| `collection_not_built:<coll>` | no SQLite file yet | `keen index --collection <coll>` |
+| `collection_not_embedded:<coll>` | built, but `embed = true` with no vectors | re-index with a provider, or accept BM25 |
+| `vector_sparse:<n> hits` | vector arm returned almost nothing | usually means the index was built without embeddings |
+| `autocut:<n>` | the score curve fell off a cliff and `n` tail hits were dropped | expected; lower `limit` or raise `autocut_ratio` only if recall suffers |
+| `rerank_disabled_by_request` | the caller forced `rerank: false` | informational, not an error |
+| `query_cache_hit` | the query embedding came from the LRU cache | informational; a stale cache entry is impossible (key includes model and dims) |
+
+`--explain` also gives `routing.alpha`: `0.0` means pure BM25 (no provider, or an
+exact-intent query), higher values mean more vector weight. Rerank skip shows up
+as `rerank_skipped` / `rerank_skip_reason` when the margin bypass fired.
+
+## Hard rules
+
+- **Read-only.** No keen tool writes anything; there is no write path to add.
+- **Never writes to the vault.** It reads Markdown and writes only its own index.
+- **The index is derived.** `rm -rf ~/.local/state/keen && keen index` is always a
+  safe recovery; deleting it loses nothing but time.
+- **Do not ask keen for verbatim quotes.** It returns snippets and line ranges;
+  for exact words use `/mcp/sessions` `search_content` or `keen_get` on a chunk id
+  you already have.
