@@ -12,12 +12,14 @@ rust-version = "1.75"
 anyhow = "1.0"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 hex = "0.4"
+pulldown-cmark = { version = "0.13.6", default-features = false }
 regex = "1.10"
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 sqlite-vec = "=0.1.9"
+text-splitter = { version = "0.33.6", default-features = false, features = ["markdown"] }
 ureq = { version = "3.5", features = ["json", "platform-verifier"] }
 walkdir = "2.4"
 toml = "0.8"
