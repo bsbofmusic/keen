@@ -1,0 +1,561 @@
+//! Transport-level tests: spawn the real `keen mcp` binary over piped stdio and
+//! speak newline-delimited JSON-RPC to it, the way an MCP client does.
+
+use keen_core::chunk::ChunkOptions;
+use keen_core::writer::{index_collection, IndexPlan};
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
+
+const TIMEOUT: Duration = Duration::from_secs(30);
+const TOOLS: [&str; 5] = ["keen_doctor", "keen_get", "keen_metadata", "keen_search", "keen_status"];
+
+static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+/// A temp vault with one offline collection `wiki`, indexed, and the config
+/// that points at it. Removed on drop.
+struct Env {
+    root: PathBuf,
+    config: PathBuf,
+    index_dir: PathBuf,
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+impl Env {
+    fn new() -> Env {
+        let root = std::env::temp_dir().join(format!(
+            "keen-mcp-stdio-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let long: String = (1..=30).map(|i| format!("line {i:02} zebra savannah notes\n")).collect();
+        for (rel, body) in [
+            ("stable.md", "---\nstatus: stable\ntags: [rust]\n---\n# Zebra stable\n\nzebra stripes graze here\n"),
+            ("draft.md", "---\nstatus: draft\n---\n# Zebra draft\n\nzebra herds cross the plain\n"),
+            ("quokka.md", "# Quokka\n\nthe quokka is a small smiling animal\n"),
+            ("long.md", long.as_str()),
+        ] {
+            std::fs::write(vault.join(rel), body).unwrap();
+        }
+        let config = root.join("config.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[provider]\nkind = \"none\"\n\n[[collections]]\nname = \"wiki\"\npath = \"{}\"\ninclude_by_default = true\n",
+                vault.display()
+            ),
+        )
+        .unwrap();
+        let index_dir = root.join("idx");
+        let db = index_dir.join("collections").join("wiki.sqlite");
+        let plan = IndexPlan {
+            vault_root: &vault,
+            db_path: &db,
+            collection: "wiki",
+            scan: Default::default(),
+            chunk: ChunkOptions { target_chars: 80, overlap_chars: 30, min_chars: 10, breadcrumbs: true },
+            dims: 8,
+            quant: "int8",
+            provider_id: "none",
+            model_id: "",
+            embed: None,
+        };
+        let report = index_collection(&plan).unwrap();
+        assert_eq!(report.errors, 0, "{:?}", report.first_error);
+        Env { root, config, index_dir }
+    }
+
+    fn command(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_keen"));
+        cmd.arg("mcp").arg("--config").arg(&self.config).arg("--index-dir").arg(&self.index_dir);
+        cmd
+    }
+}
+
+/// A running `keen mcp`. Killed on drop so a failed test leaves no process.
+struct Client {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    lines: Receiver<String>,
+    next_id: u64,
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Client {
+    /// Spawn without any handshake.
+    fn spawn(cmd: &mut Command) -> Client {
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn keen mcp");
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                if line.map(|l| tx.send(l)).is_err() {
+                    break;
+                }
+            }
+        });
+        Client { child, stdin, lines, next_id: 1 }
+    }
+
+    /// Spawn and complete the initialize handshake.
+    fn start(env: &Env) -> Client {
+        let mut c = Client::spawn(&mut env.command());
+        c.initialize("2025-06-18");
+        c
+    }
+
+    fn initialize(&mut self, version: &str) -> Value {
+        let r = self.request(
+            "initialize",
+            json!({ "protocolVersion": version, "capabilities": {}, "clientInfo": { "name": "test", "version": "0" } }),
+        );
+        self.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+        r
+    }
+
+    fn send_raw(&mut self, line: &[u8]) {
+        let stdin = self.stdin.as_mut().expect("stdin open");
+        stdin.write_all(line).unwrap();
+        stdin.write_all(b"\n").unwrap();
+        stdin.flush().unwrap();
+    }
+
+    fn send(&mut self, msg: &Value) {
+        self.send_raw(msg.to_string().as_bytes());
+    }
+
+    /// Next line from the server, parsed. Panics on timeout or EOF.
+    fn recv(&mut self) -> Value {
+        match self.lines.recv_timeout(TIMEOUT) {
+            Ok(l) => serde_json::from_str(&l).unwrap_or_else(|e| panic!("server wrote non-JSON {l:?}: {e}")),
+            Err(RecvTimeoutError::Timeout) => panic!("no reply within {TIMEOUT:?}"),
+            Err(RecvTimeoutError::Disconnected) => panic!("server closed stdout"),
+        }
+    }
+
+    /// Whether the server writes anything within `wait`.
+    fn silent_for(&mut self, wait: Duration) -> bool {
+        matches!(self.lines.recv_timeout(wait), Err(RecvTimeoutError::Timeout))
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
+        let reply = self.recv();
+        assert_eq!(reply["id"], id, "reply for another request: {reply}");
+        reply
+    }
+
+    /// `tools/call` that must reach the tool: returns its `result`.
+    fn call(&mut self, tool: &str, args: Value) -> Value {
+        let reply = self.request("tools/call", json!({ "name": tool, "arguments": args }));
+        assert!(reply.get("error").is_none(), "{tool} {args}: protocol error {reply}");
+        reply["result"].clone()
+    }
+
+    /// Close stdin and wait for the process to exit.
+    fn finish(&mut self) -> std::process::ExitStatus {
+        self.stdin = None;
+        let start = Instant::now();
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "keen mcp did not exit after stdin EOF");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+/// The payload of a successful tool result, after checking its shape: exactly
+/// one text block that is the complete JSON document, mirrored in
+/// `structuredContent`.
+fn payload(result: &Value) -> Value {
+    assert_eq!(result["isError"], false, "{result}");
+    let content = result["content"].as_array().expect("content array");
+    assert_eq!(content.len(), 1, "one block only: {result}");
+    assert_eq!(content[0]["type"], "text");
+    let text: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).expect("content[0] is JSON");
+    assert_eq!(text, result["structuredContent"], "content[0] must equal structuredContent");
+    text
+}
+
+/// The `error` of a failed tool result, after checking its shape.
+fn tool_error(result: &Value) -> String {
+    assert_eq!(result["isError"], true, "{result}");
+    assert_eq!(result["content"].as_array().map(Vec::len), Some(1), "{result}");
+    assert_eq!(result["structuredContent"]["ok"], false, "{result}");
+    let error = result["structuredContent"]["error"].as_str().expect("error text").to_string();
+    let text: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(text, result["structuredContent"]);
+    error
+}
+
+fn hit_paths(payload: &Value) -> Vec<&str> {
+    payload["hits"].as_array().expect("hits").iter().map(|h| h["path"].as_str().unwrap()).collect()
+}
+
+#[test]
+fn initialize_negotiates_the_protocol_version() {
+    let env = Env::new();
+    for (asked, want) in [
+        ("2025-11-25", "2025-11-25"),
+        ("2025-06-18", "2025-06-18"),
+        ("2025-03-26", "2025-03-26"),
+        ("2024-11-05", "2024-11-05"),
+        // An unknown revision gets the newest one with an initialize handshake.
+        ("1999-01-01", "2025-11-25"),
+    ] {
+        let mut c = Client::spawn(&mut env.command());
+        let r = c.initialize(asked);
+        assert_eq!(r["result"]["protocolVersion"], want, "asked {asked}: {r}");
+        assert_eq!(r["result"]["serverInfo"]["name"], "keen");
+        assert_eq!(r["result"]["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
+        assert!(r["result"]["capabilities"]["tools"].is_object(), "{r}");
+        assert!(r["result"]["instructions"].as_str().unwrap().contains("keen_search"));
+        // The negotiated session is usable.
+        assert_eq!(payload(&c.call("keen_status", json!({})))["ok"], true);
+    }
+}
+
+#[test]
+fn tools_list_is_exactly_the_five_read_only_tools_with_bounded_schemas() {
+    let env = Env::new();
+    let mut c = Client::start(&env);
+    let r = c.request("tools/list", json!({}));
+    let tools = r["result"]["tools"].as_array().unwrap();
+    let mut names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    names.sort();
+    assert_eq!(names, TOOLS);
+    for t in tools {
+        assert_eq!(t["annotations"]["readOnlyHint"], true, "{}", t["name"]);
+        assert_eq!(t["annotations"]["destructiveHint"], false, "{}", t["name"]);
+        assert_eq!(t["inputSchema"]["type"], "object", "{}", t["name"]);
+        assert!(t["description"].as_str().unwrap().contains("Read-only") || t["description"].as_str().unwrap().contains("Never writes"));
+    }
+    let schema = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap()["inputSchema"].clone();
+
+    let search = schema("keen_search");
+    let p = &search["properties"];
+    assert_eq!(search["required"], json!(["query"]));
+    assert_eq!((&p["limit"]["minimum"], &p["limit"]["maximum"]), (&json!(1), &json!(50)));
+    assert_eq!((&p["context_chunks"]["minimum"], &p["context_chunks"]["maximum"]), (&json!(0), &json!(3)));
+    assert_eq!((&p["min_score"]["minimum"], &p["min_score"]["maximum"]), (&json!(0), &json!(1)));
+    assert_eq!(p["lex"]["maxItems"], 8);
+    assert_eq!(p["query"]["type"], "string");
+    assert_eq!(p["rerank"]["type"], "boolean");
+    assert!(p["collections"].is_object() && p["collection"].is_object() && p["filter"].is_object());
+
+    let get = schema("keen_get");
+    let p = &get["properties"];
+    assert_eq!(p["ids"]["maxItems"], 50);
+    assert_eq!(p["from_line"]["minimum"], 1);
+    assert_eq!((&p["max_lines"]["minimum"], &p["max_lines"]["maximum"]), (&json!(1), &json!(2000)));
+
+    assert_eq!(schema("keen_metadata")["required"], json!(["collection"]));
+    assert_eq!(schema("keen_status")["properties"], json!({}));
+    assert_eq!(schema("keen_doctor")["properties"], json!({}));
+}
+
+#[test]
+fn every_tool_succeeds_with_one_block_and_structured_content() {
+    let env = Env::new();
+    let mut c = Client::start(&env);
+
+    let search = payload(&c.call("keen_search", json!({ "query": "zebra" })));
+    let hits = search["hits"].as_array().unwrap();
+    assert!(!hits.is_empty(), "{search}");
+    assert!(hits[0]["path"].is_string() && hits[0]["line_start"].is_number() && hits[0]["score"].is_number());
+
+    let chunk_id = hits[0]["chunk_id"].as_str().unwrap();
+    let get = payload(&c.call("keen_get", json!({ "ids": [chunk_id] })));
+    assert_eq!(get["ok"], true);
+    assert_eq!(get["chunks"].as_array().unwrap().len(), 1);
+
+    let status = payload(&c.call("keen_status", json!({})));
+    assert_eq!(status["ok"], true);
+    assert_eq!(status["collections"][0]["name"], "wiki");
+
+    let doctor = payload(&c.call("keen_doctor", json!({})));
+    assert_eq!(doctor["ok"], true, "{doctor}");
+
+    let meta = payload(&c.call("keen_metadata", json!({ "collection": "wiki" })));
+    assert_eq!(meta["documents"], 4);
+    let status_field = meta["fields"]["status"].as_array().unwrap();
+    assert_eq!(status_field.len(), 2, "stable and draft: {meta}");
+
+    // `null` means "not given", as it always has.
+    let r = c.call("keen_search", json!({ "query": "zebra", "limit": null, "rerank": null, "lex": null }));
+    assert!(!hit_paths(&payload(&r)).is_empty());
+}
+
+#[test]
+fn invalid_arguments_are_tool_errors_not_empty_results() {
+    let env = Env::new();
+    let mut c = Client::start(&env);
+    let cases: Vec<(&str, Value, &str)> = vec![
+        ("keen_search", json!({ "query": "zebra", "limit": "5" }), "limit"),
+        ("keen_search", json!({ "query": "zebra", "limit": 0 }), "limit must be between 1 and 50"),
+        ("keen_search", json!({ "query": "zebra", "limit": 51 }), "limit must be between 1 and 50"),
+        ("keen_search", json!({ "query": "zebra", "limit": 2.5 }), "limit"),
+        ("keen_search", json!({ "query": "zebra", "limit": -1 }), "limit"),
+        ("keen_search", json!({ "query": "zebra", "rerank": "yes" }), "rerank"),
+        ("keen_search", json!({ "query": "zebra", "explain": 1 }), "explain"),
+        ("keen_search", json!({ "query": "zebra", "context_chunks": -1 }), "context_chunks"),
+        ("keen_search", json!({ "query": "zebra", "context_chunks": 4 }), "context_chunks must be between 0 and 3"),
+        ("keen_search", json!({ "query": "zebra", "min_score": 2 }), "min_score must be between 0.0 and 1.0"),
+        ("keen_search", json!({ "query": "zebra", "min_score": -0.1 }), "min_score must be between 0.0 and 1.0"),
+        ("keen_search", json!({ "query": "zebra", "min_score": "0.5" }), "min_score"),
+        ("keen_search", json!({ "query": "zebra", "lex": "a" }), "lex"),
+        ("keen_search", json!({ "query": "zebra", "lex": ["a", 1] }), "lex"),
+        ("keen_search", json!({ "query": "zebra", "lex": vec!["h"; 9] }), "at most 8 lex hints"),
+        ("keen_search", json!({ "query": "zebra", "collections": 3 }), "collections"),
+        ("keen_search", json!({ "query": "zebra", "collections": ["wiki", 3] }), "collections"),
+        ("keen_search", json!({ "query": "zebra", "collection": {} }), "collection"),
+        ("keen_search", json!({ "query": "zebra", "filter": 1 }), "filter"),
+        ("keen_search", json!({ "query": 3 }), "query"),
+        ("keen_search", json!({}), "query is required"),
+        ("keen_search", json!({ "query": "  " }), "query is required"),
+        ("keen_get", json!({ "ids": "a" }), "ids"),
+        ("keen_get", json!({ "path": 1 }), "path"),
+        ("keen_get", json!({ "path": "long.md", "max_lines": 0 }), "max_lines must be between 1 and 2000"),
+        ("keen_get", json!({ "path": "long.md", "max_lines": 2001 }), "max_lines must be between 1 and 2000"),
+        ("keen_get", json!({ "path": "long.md", "from_line": 0 }), "from_line must be >= 1"),
+        ("keen_get", json!({ "path": "long.md", "from_line": "2" }), "from_line"),
+        ("keen_get", json!({ "ids": (0..51).map(|i| format!("ck_{i}")).collect::<Vec<_>>() }), "at most 50 distinct ids"),
+        ("keen_get", json!({ "ids": ["ck_1"], "from_line": 2 }), "path lookups only"),
+        ("keen_get", json!({ "ids": ["ck_1"], "path": "long.md" }), "either ids or path, not both"),
+        ("keen_get", json!({}), "either ids or path"),
+        ("keen_metadata", json!({ "collection": 1 }), "collection"),
+        ("keen_metadata", json!({ "collection": "wiki", "key": 1 }), "key"),
+        ("keen_metadata", json!({}), "collection is required"),
+        ("keen_metadata", json!({ "collection": "" }), "collection is required"),
+    ];
+    for (tool, args, want) in cases {
+        let error = tool_error(&c.call(tool, args.clone()));
+        assert!(error.starts_with("invalid params: "), "{tool} {args}: {error}");
+        assert!(error.contains(want), "{tool} {args}: wanted `{want}` in `{error}`");
+    }
+    // The server is still serving after every refusal.
+    assert_eq!(payload(&c.call("keen_status", json!({})))["ok"], true);
+}
+
+#[test]
+fn a_wrong_type_names_the_argument() {
+    let env = Env::new();
+    let mut c = Client::start(&env);
+    let error = tool_error(&c.call("keen_search", json!({ "query": "zebra", "limit": "5" })));
+    assert!(error.starts_with("invalid params: limit: "), "{error}");
+    let error = tool_error(&c.call("keen_search", json!({ "query": "zebra", "collections": 3 })));
+    assert!(error.contains("collections: ") && error.contains("a string or an array of strings"), "{error}");
+}
+
+#[test]
+fn lookups_that_find_nothing_are_tool_errors() {
+    let env = Env::new();
+    let mut c = Client::start(&env);
+    for (tool, args, want) in [
+        ("keen_get", json!({ "path": "nope.md" }), "not_found"),
+        ("keen_get", json!({ "path": "../../etc/passwd" }), "not_found"),
+        ("keen_get", json!({ "path": "../../etc/passwd", "max_lines": 5 }), "not_found"),
+        ("keen_get", json!({ "path": "/etc/passwd" }), "not_found"),
+        ("keen_get", json!({ "ids": ["ck_nope"] }), "not_found"),
+        ("keen_get", json!({ "path": "long.md", "collection": "nosuch" }), "unknown collection `nosuch`"),
+        ("keen_metadata", json!({ "collection": "nosuch" }), "unknown collection `nosuch`"),
+        ("keen_search", json!({ "query": "zebra", "collections": "nosuch" }), "unknown collection `nosuch`"),
+        ("keen_search", json!({ "query": "zebra", "collection": ["nosuch"] }), "unknown collection `nosuch`"),
+        ("keen_search", json!({ "query": "zebra", "filter": "status ==" }), ""),
+    ] {
+        let error = tool_error(&c.call(tool, args.clone()));
+        assert!(error.contains(want) && !error.is_empty(), "{tool} {args}: {error}");
+    }
+}
+
+#[test]
+fn an_unknown_tool_is_a_protocol_error() {
+    let env = Env::new();
+    let mut c = Client::start(&env);
+    let r = c.request("tools/call", json!({ "name": "keen_nosuch", "arguments": {} }));
+    assert_eq!(r["error"]["code"], -32602, "{r}");
+    assert!(r.get("result").is_none());
+    // Still serving.
+    assert_eq!(payload(&c.call("keen_status", json!({})))["ok"], true);
+}
+
+#[test]
+fn a_filter_narrows_the_search() {
+    let env = Env::new();
+    let mut c = Client::start(&env);
+    let all = payload(&c.call("keen_search", json!({ "query": "zebra" })));
+    let all_paths = hit_paths(&all);
+    assert!(all_paths.contains(&"stable.md") && all_paths.contains(&"draft.md"), "{all_paths:?}");
+
+    let stable = payload(&c.call("keen_search", json!({ "query": "zebra", "filter": "status == 'stable'" })));
+    assert_eq!(hit_paths(&stable).iter().copied().collect::<std::collections::BTreeSet<_>>(), ["stable.md"].into());
+
+    let draft = payload(&c.call("keen_search", json!({ "query": "zebra", "collection": "wiki", "filter": "status == 'draft'" })));
+    assert_eq!(hit_paths(&draft).iter().copied().collect::<std::collections::BTreeSet<_>>(), ["draft.md"].into());
+}
+
+#[test]
+fn lex_hints_recall_what_the_query_alone_misses() {
+    let env = Env::new();
+    let mut c = Client::start(&env);
+    // No note says "marsupial"; one says "quokka".
+    let alone = payload(&c.call("keen_search", json!({ "query": "marsupial" })));
+    assert!(!hit_paths(&alone).contains(&"quokka.md"), "{alone}");
+    let hinted = payload(&c.call("keen_search", json!({ "query": "marsupial", "lex": ["quokka"] })));
+    assert!(hit_paths(&hinted).contains(&"quokka.md"), "{hinted}");
+}
+
+#[test]
+fn a_path_window_returns_exactly_those_lines() {
+    let env = Env::new();
+    let mut c = Client::start(&env);
+    let r = payload(&c.call("keen_get", json!({ "path": "long.md", "from_line": 3, "max_lines": 4, "collections": "wiki" })));
+    let chunks = r["chunks"].as_array().unwrap();
+    assert_eq!(chunks.len(), 1, "{r}");
+    assert_eq!(
+        chunks[0]["text"],
+        "line 03 zebra savannah notes\nline 04 zebra savannah notes\nline 05 zebra savannah notes\nline 06 zebra savannah notes"
+    );
+    assert_eq!((&r["window"]["line_start"], &r["window"]["line_end"], &r["window"]["total_lines"]), (&json!(3), &json!(6), &json!(30)));
+    assert_eq!(r["stale"], false);
+    // A whole number written as a float is still an integer.
+    let r = payload(&c.call("keen_get", json!({ "path": "long.md", "from_line": 29.0, "max_lines": 5.0 })));
+    assert_eq!((&r["window"]["line_start"], &r["window"]["line_end"]), (&json!(29), &json!(30)));
+}
+
+#[test]
+fn configured_search_defaults_apply_and_a_float_integer_is_accepted() {
+    let env = Env::new();
+    let mut config = std::fs::read_to_string(&env.config).unwrap();
+    config.push_str("\n[search]\nlimit = 1\nautocut_enabled = false\n");
+    std::fs::write(&env.config, config).unwrap();
+    let mut c = Client::start(&env);
+    let r = payload(&c.call("keen_search", json!({ "query": "zebra" })));
+    assert_eq!(r["hits"].as_array().unwrap().len(), 1, "{r}");
+    let r = payload(&c.call("keen_search", json!({ "query": "zebra", "limit": 5.0 })));
+    assert!(r["hits"].as_array().unwrap().len() > 1, "{r}");
+}
+
+#[test]
+fn a_notification_gets_no_reply() {
+    let env = Env::new();
+    let mut c = Client::spawn(&mut env.command());
+    c.initialize("2025-06-18");
+    // Another notification, then a request: the next line must be the reply
+    // to the request, nothing in between.
+    c.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+    c.send(&json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": 99 } }));
+    c.send(&json!({ "jsonrpc": "2.0", "id": 41, "method": "ping" }));
+    let reply = c.recv();
+    assert_eq!(reply["id"], 41, "{reply}");
+    assert_eq!(reply["result"], json!({}));
+    assert!(c.silent_for(Duration::from_millis(300)));
+}
+
+#[test]
+fn pipelined_requests_are_all_answered_before_the_process_exits() {
+    let env = Env::new();
+    let mut c = Client::spawn(&mut env.command());
+    c.send(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "t", "version": "0" } } }));
+    c.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+    c.send(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }));
+    c.send(&json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "keen_search", "arguments": { "query": "zebra" } } }));
+    c.send(&json!({ "jsonrpc": "2.0", "id": 4, "method": "ping" }));
+    c.stdin = None; // EOF straight after the last request, as `printf ... | keen mcp` does
+    let mut seen: Vec<u64> = (0..4).map(|_| c.recv()["id"].as_u64().unwrap()).collect();
+    seen.sort();
+    assert_eq!(seen, [1, 2, 3, 4]);
+    assert!(c.finish().success());
+}
+
+#[test]
+fn the_process_exits_zero_on_stdin_eof() {
+    let env = Env::new();
+    let mut c = Client::start(&env);
+    assert_eq!(payload(&c.call("keen_status", json!({})))["ok"], true);
+    let status = c.finish();
+    assert_eq!(status.code(), Some(0), "{status:?}");
+}
+
+#[test]
+fn closing_stdin_before_any_message_is_a_clean_exit() {
+    let env = Env::new();
+    let mut c = Client::spawn(&mut env.command());
+    assert_eq!(c.finish().code(), Some(0));
+}
+
+#[test]
+fn a_malformed_line_does_not_end_the_session() {
+    let env = Env::new();
+    let mut c = Client::start(&env);
+    c.send_raw(b"{ this is not json");
+    c.send_raw(b"\xff\xfe not utf-8 \xc3\x28");
+    c.send_raw(b"");
+    assert_eq!(payload(&c.call("keen_status", json!({})))["ok"], true);
+}
+
+#[test]
+fn a_bad_config_path_exits_nonzero_with_the_error_on_stderr() {
+    let env = Env::new();
+    let missing = env.root.join("nope").join("config.toml");
+    let out = Command::new(env!("CARGO_BIN_EXE_keen"))
+        .args(["mcp", "--config"])
+        .arg(&missing)
+        .arg("--index-dir")
+        .arg(&env.index_dir)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert!(out.stdout.is_empty(), "stdout is the protocol channel: {:?}", String::from_utf8_lossy(&out.stdout));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("nope") && stderr.contains("config.toml"), "{stderr}");
+}
+
+#[test]
+fn unknown_flags_and_missing_values_are_errors() {
+    for args in [
+        vec!["--bogus"],
+        vec!["--config"],
+        vec!["--index-dir", "--config", "x"],
+        vec!["extra-positional"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_keen"))
+            .arg("mcp")
+            .args(&args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{args:?}: {out:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        assert!(!out.stderr.is_empty(), "{args:?}");
+    }
+}

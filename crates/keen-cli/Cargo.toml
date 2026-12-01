@@ -10,7 +10,11 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+clap.workspace = true
 keen-core = { path = "../keen-core" }
 serde.workspace = true
 serde_json.workspace = true
 rusqlite.workspace = true
+rmcp.workspace = true
+serde_path_to_error.workspace = true
+tokio.workspace = true
