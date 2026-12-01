@@ -14,6 +14,9 @@ pub struct Doc {
     /// them into file lines a human (or `keen get --from-line`) can use.
     pub body_first_line: usize,
     pub frontmatter: Frontmatter,
+    /// Why the frontmatter was dropped (invalid YAML, or not a mapping). The
+    /// document is still indexed, with empty frontmatter and an unchanged body.
+    pub frontmatter_warning: Option<String>,
     pub mtime: i64,
     pub size: i64,
     pub doc_hash: String,
