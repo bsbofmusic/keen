@@ -182,6 +182,13 @@ pub fn match_exprs(query: &str) -> (Option<String>, Option<String>) {
 /// required), but it lets a 9-character question match a document that shares
 /// six of them.
 pub fn match_exprs_tiered(query: &str) -> ((Option<String>, Option<String>), Option<String>) {
+    match_exprs_tiered_with_pairs(query).0
+}
+
+/// Like [`match_exprs_tiered`], but also returns the individual tier-3 pairs.
+pub fn match_exprs_tiered_with_pairs(
+    query: &str,
+) -> (((Option<String>, Option<String>), Option<String>), Option<Vec<String>>) {
     let mut phrases: Vec<String> = Vec::new();
     let mut segments: Vec<String> = Vec::new();
     for seg in query.split_whitespace() {
@@ -193,24 +200,27 @@ pub fn match_exprs_tiered(query: &str) -> ((Option<String>, Option<String>), Opt
         segments.push(toks);
     }
     if phrases.is_empty() {
-        return ((None, None), None);
+        return (((None, None), None), None);
     }
     let strict = phrases.join(" AND ");
     let loose = phrases.join(" OR ");
 
     // Only one unspaced segment? Then strict == loose modulo AND/OR on a single
     // item, and a bigram fallback is the only thing that can help.
-    let long_cjk = if segments.len() == 1 {
-        bigram_fallback(&segments[0])
-    } else {
-        None
-    };
-    ((Some(strict), Some(loose)), long_cjk)
+    let pairs = if segments.len() == 1 { bigram_pairs(&segments[0]) } else { None };
+    let long_cjk = pairs.as_ref().map(|p| p.join(" OR "));
+    (((Some(strict), Some(loose)), long_cjk), pairs)
 }
 
-/// Build an OR-of-character-bigrams expression from a space-separated CJK
-/// token stream. Returns `None` when the segment is too short to benefit.
-fn bigram_fallback(token_stream: &str) -> Option<String> {
+/// The ordered character-bigram phrases of a long unspaced CJK query.
+///
+/// Exposed separately from the joined expression because the fallback is
+/// applied *widening*: a bigram OR over a 200k-chunk collection matches tens of
+/// thousands of rows and FTS5 then has to BM25-score every one of them (measured
+/// 1.5–2.8 s per collection). Starting from the most selective pairs and only
+/// adding more while the result is short keeps the common case fast without
+/// changing what "tier 3" means.
+pub fn bigram_pairs(token_stream: &str) -> Option<Vec<String>> {
     let toks: Vec<&str> = token_stream.split_whitespace().collect();
     // Need enough characters that a phrase is implausible to appear verbatim.
     if toks.len() < 6 {
@@ -226,6 +236,9 @@ fn bigram_fallback(token_stream: &str) -> Option<String> {
         // terms, which are usually the most specific part of the query.
         return None;
     }
+    if toks.len() < 2 {
+        return None;
+    }
     let mut pairs = Vec::with_capacity(toks.len() - 1);
     for w in toks.windows(2) {
         pairs.push(format!("\"{} {}\"", w[0], w[1]));
@@ -233,7 +246,7 @@ fn bigram_fallback(token_stream: &str) -> Option<String> {
     if pairs.len() < 2 {
         return None;
     }
-    Some(pairs.join(" OR "))
+    Some(pairs)
 }
 
 fn is_cjk_char(c: char) -> bool {

@@ -3,7 +3,7 @@ members = ["crates/keen-core", "crates/keen-cli"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 rust-version = "1.75"
@@ -13,12 +13,12 @@ anyhow = "1.0"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 hex = "0.4"
 regex = "1.10"
-rusqlite = { version = "0.31", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 sqlite-vec = "=0.1.9"
-ureq = { version = "2.9", default-features = false, features = ["tls"] }
+ureq = { version = "3.5", features = ["json", "platform-verifier"] }
 walkdir = "2.4"
 toml = "0.8"
 

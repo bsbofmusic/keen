@@ -91,7 +91,11 @@ impl<'a> Engine<'a> {
         let mut bm25_norm: HashMap<String, f32> = HashMap::new();
         let mut bm25_raw: HashMap<String, f32> = HashMap::new();
         let mut vec_sim: HashMap<String, f32> = HashMap::new();
-        let mut chunk_mtime: HashMap<String, i64> = HashMap::new();
+        // Business date per chunk, resolved from frontmatter/path and only
+        // finally from mtime. A bulk re-clean (`.wxclean`) rewrites old files
+        // with a fresh mtime, so using mtime directly would make a 2022 chat
+        // and a 2026 chat tie on recency.
+        let mut chunk_date: HashMap<String, crate::dates::BusinessDate> = HashMap::new();
         let mut proximity: HashMap<String, f32> = HashMap::new();
         let mut chunk_half_life: HashMap<String, Option<f32>> = HashMap::new();
 
@@ -109,10 +113,14 @@ impl<'a> Engine<'a> {
         };
 
         let query_vec = if let Some(e) = &embedder {
+            // The key carries the *effective* instruction state, so toggling
+            // `provider.query_instruction.enabled` cannot serve a vector that
+            // was produced under the other setting.
             let cache_key = crate::qcache::key(
                 "openai-compatible",
                 e.model_id(),
                 e.native_dims(),
+                e.instruction_template(),
                 req.query,
             );
             let cached = cache.as_ref().and_then(|c| c.get(&cache_key, e.native_dims()));
@@ -141,16 +149,30 @@ impl<'a> Engine<'a> {
             notes.push("query_cache_hit".into());
         }
 
-        let alpha = match intent.alpha() {
-            Some(a) if query_vec.is_some() => a,
-            _ => 0.0,
-        };
-        routing.alpha = alpha;
-
+        // `alpha` is decided per collection below, because a collection built
+        // without vectors contributes nothing to the vector arm. Reporting the
+        // configured alpha for a BM25-only collection claims semantic ranking
+        // that never happened; the collection's share is dropped instead.
         let now_secs = chrono::Utc::now().timestamp();
         let t_total = Instant::now();
         let mut bm25_elapsed = std::time::Duration::ZERO;
         let mut vec_elapsed = std::time::Duration::ZERO;
+        // Effective vector weight: the intent alpha, but only if at least one
+        // searched collection actually answered from its vector arm.
+        let alpha: f32;
+        let mut any_vector_evidence = false;
+        // Whether the candidate's own collection can answer from a vector arm.
+        //
+        // A single run-level alpha applies one weight to hits from collections
+        // that embed *and* to hits from collections that do not. For the latter
+        // the vector arm contributed `vec_sim = 0`, so `(1-alpha) * bm25` quietly
+        // demotes an exact lexical match in a reference corpus purely because
+        // another collection in the same request happens to be embedded. The
+        // weight a candidate is scored with must describe the arm that produced
+        // it, so it is tracked per candidate and reported per hit.
+        let mut chunk_vec_capable: HashMap<String, bool> = HashMap::new();
+        let mut vectorless: Vec<String> = Vec::new();
+        let mut alpha_note: Option<String> = None;
         for name in &names {
             let Some(collection) = self.cfg.collection(name) else {
                 notes.push(format!("unknown_collection:{name}"));
@@ -179,6 +201,17 @@ impl<'a> Engine<'a> {
                 notes.push(format!("profile_mismatch:{name}: {err:#}"));
             }
 
+            // Cheap existence probe, not a count: these tables hold hundreds of
+            // thousands of rows and the answer is only "any at all".
+            let has_vectors = collection.embed
+                && conn
+                    .query_row("SELECT 1 FROM vec LIMIT 1", [], |_| Ok(()))
+                    .is_ok();
+
+            if !has_vectors {
+                vectorless.push(name.clone());
+            }
+
             if self.cfg.search.proximity_boost {
                 if let Ok(near) = crate::proximity::near_hits(&conn, req.query, filter_sql.as_ref(), 80) {
                     for (cid, rank) in near {
@@ -196,17 +229,21 @@ impl<'a> Engine<'a> {
                         notes.push(format!("lexical_or_fallback:{name}"));
                     }
                     for h in hits {
+                        chunk_vec_capable.insert(h.chunk_id.clone(), has_vectors);
                         combined.keyword.push((h.chunk_id.clone(), h.rank));
                         bm25_norm.insert(h.chunk_id.clone(), h.bm25_norm);
                         bm25_raw.insert(h.chunk_id.clone(), h.bm25_raw);
                         chunk_half_life.insert(h.chunk_id.clone(), collection.recency_half_life_days);
-                        if let Ok(m) = conn.query_row(
-                            "SELECT d.mtime FROM chunks c JOIN docs d ON d.path = c.path
-                             WHERE c.chunk_id = ?1",
+                        if let Ok((m, meta, p)) = conn.query_row(
+                            "SELECT d.mtime, c.meta_json, c.path FROM chunks c
+                             JOIN docs d ON d.path = c.path WHERE c.chunk_id = ?1",
                             [h.chunk_id.as_str()],
-                            |r| r.get::<_, i64>(0),
+                            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
                         ) {
-                            chunk_mtime.insert(h.chunk_id, m);
+                            chunk_date.insert(
+                                h.chunk_id.clone(),
+                                crate::dates::resolve(&p, &meta, m),
+                            );
                         }
                     }
                 }
@@ -219,6 +256,9 @@ impl<'a> Engine<'a> {
                 vec_elapsed += t_v.elapsed();
                 match vec_result {
                     Ok(rows) => {
+                        if !rows.is_empty() {
+                            any_vector_evidence = true;
+                        }
                         for (rank, (rowid, distance)) in rows.iter().enumerate() {
                             let cid: Option<String> = conn
                                 .query_row(
@@ -228,19 +268,23 @@ impl<'a> Engine<'a> {
                                 )
                                 .ok();
                             if let Some(cid) = cid {
+                                chunk_vec_capable.insert(cid.clone(), has_vectors);
                                 combined.vector.push((cid.clone(), rank + 1));
                                 vec_sim.insert(cid.clone(), vector::distance_to_sim(*distance));
                                 chunk_half_life
                                     .entry(cid.clone())
                                     .or_insert(collection.recency_half_life_days);
-                                if !chunk_mtime.contains_key(&cid) {
-                                    if let Ok(m) = conn.query_row(
-                                        "SELECT d.mtime FROM chunks c JOIN docs d ON d.path = c.path
-                                         WHERE c.chunk_id = ?1",
+                                if !chunk_date.contains_key(&cid) {
+                                    if let Ok((m, meta, p)) = conn.query_row(
+                                        "SELECT d.mtime, c.meta_json, c.path FROM chunks c
+                                         JOIN docs d ON d.path = c.path WHERE c.chunk_id = ?1",
                                         [cid.as_str()],
-                                        |r| r.get::<_, i64>(0),
+                                        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
                                     ) {
-                                        chunk_mtime.insert(cid, m);
+                                        chunk_date.insert(
+                                            cid,
+                                            crate::dates::resolve(&p, &meta, m),
+                                        );
                                     }
                                 }
                             }
@@ -259,6 +303,76 @@ impl<'a> Engine<'a> {
         }
         let _ = t_total;
 
+        // A collection whose index holds zero vectors cannot answer from the
+        // vector arm, and `alpha * 0.0` is indistinguishable from "semantic
+        // ranking found nothing". Collapse to pure BM25 and say so, instead of
+        // advertising an alpha the run never used.
+        match (intent.alpha(), query_vec.is_some()) {
+            (Some(a), true) if any_vector_evidence => alpha = a,
+            (Some(_), true) => {
+                alpha = 0.0;
+                alpha_note = Some(format!("alpha_zero:no_vectors_in:{}", names.join(",")));
+            }
+            _ => {
+                alpha = 0.0;
+                if query_vec.is_none() && intent.alpha().unwrap_or(0.0) > 0.0 {
+                    alpha_note = Some("alpha_zero:no_provider".into());
+                }
+            }
+        }
+        // Mixed request: state it once, so a low score on a lexical-only
+        // collection is not mistaken for weak evidence.
+        if alpha > 0.0 && !vectorless.is_empty() {
+            notes.push(format!("alpha_zero_per_collection:{}", vectorless.join(",")));
+        }
+        if let Some(n) = alpha_note.take() {
+            notes.push(n);
+        }
+        routing.alpha = alpha;
+
+        // Decide the off-topic band from the candidate arms, before pruning:
+        // `low` answers "did the corpus actually contain this", and pruning can
+        // only remove evidence, never add it. A vector arm that returned
+        // neighbours is not evidence of coverage — every query gets k of them —
+        // so a set with no lexical support at all is labelled `low`.
+        let top_vec_sim = combined
+            .vector
+            .iter()
+            .filter_map(|(cid, _)| vec_sim.get(cid).copied())
+            .fold(None::<f32>, |acc, v| match acc {
+                Some(prev) if prev >= v => Some(prev),
+                _ => Some(v),
+            })
+            .filter(|v| *v > 0.0);
+        let off_topic = crate::autocut::off_topic_verdict(
+            top_vec_sim,
+            !combined.keyword.is_empty(),
+            &self.cfg.provider.off_topic,
+        );
+
+        // No lexical support at all: the vector arm is returning the k nearest
+        // chunks whether or not the corpus covers the topic. Combined with a
+        // `low` band that is "we have nothing", and padding the answer with
+        // near-neighbours is worse than saying so. An exact lexical hit on the
+        // same query is untouched, because that set does have support.
+        if combined.keyword.is_empty()
+            && !combined.vector.is_empty()
+            && off_topic == Some(crate::autocut::Band::Low)
+        {
+            notes.push("vector_only_no_lexical_support".into());
+            notes.push("suppressed:low_confidence_vector_only".into());
+            routing.alpha = alpha;
+            routing.off_topic = off_topic.map(|b| b.as_str().to_string());
+            routing.candidates = 0;
+            routing.bm25_ms = bm25_elapsed.as_millis();
+            routing.vector_ms = vec_elapsed.as_millis();
+            routing.cache_hit = cache_hit;
+            return Ok(self.empty_routed(req, names, notes, started, routing));
+        }
+        if combined.keyword.is_empty() && !combined.vector.is_empty() {
+            notes.push("vector_only_no_lexical_support".into());
+        }
+
         if !combined.vector.is_empty() && combined.vector.len() < 3 {
             // A vector arm that returns almost nothing usually means the index
             // was built without embeddings, not that nothing is relevant.
@@ -268,7 +382,12 @@ impl<'a> Engine<'a> {
         routing.candidates = fused.len();
         if fused.is_empty() {
             notes.push("no_candidates".into());
-            return Ok(self.empty(req, names, notes, started));
+            routing.alpha = alpha;
+            routing.off_topic = off_topic.map(|b| b.as_str().to_string());
+            routing.bm25_ms = bm25_elapsed.as_millis();
+            routing.vector_ms = vec_elapsed.as_millis();
+            routing.cache_hit = cache_hit;
+            return Ok(self.empty_routed(req, names, notes, started, routing));
         }
 
         // Score every candidate, then decide about reranking.
@@ -277,16 +396,27 @@ impl<'a> Engine<'a> {
             let bm = *bm25_norm.get(&cand.chunk_id).unwrap_or(&0.0);
             let vs = *vec_sim.get(&cand.chunk_id).unwrap_or(&0.0);
             let raw = *bm25_raw.get(&cand.chunk_id).unwrap_or(&0.0);
+            let bdate = chunk_date.get(&cand.chunk_id);
             let recency = fuse::recency_bonus(
-                *chunk_mtime.get(&cand.chunk_id).unwrap_or(&0),
+                bdate.map(|d| d.secs).unwrap_or(0),
                 now_secs,
                 *chunk_half_life.get(&cand.chunk_id).unwrap_or(&None),
             );
             let prox = *proximity.get(&cand.chunk_id).unwrap_or(&0.0);
             let bonus = fuse::clamp_bonus(recency + prox);
-            let (score, mut bd) = fuse::finalize(alpha, raw, bm, vs, bonus, cand.rrf);
+            let cand_alpha = if alpha > 0.0 && *chunk_vec_capable.get(&cand.chunk_id).unwrap_or(&false) {
+                alpha
+            } else {
+                0.0
+            };
+            let (score, mut bd) = fuse::finalize(cand_alpha, raw, bm, vs, bonus, cand.rrf);
             bd.recency_boost = recency;
             bd.proximity_boost = prox;
+            // Which input produced the recency figure. Without this an
+            // operator cannot tell "old note" from "old note with a fresh
+            // mtime", and the two need opposite fixes.
+            bd.recency_date_source = bdate.map(|d| d.source.as_str().to_string());
+            bd.recency_date = bdate.map(|d| d.text.clone());
             scored.push(Hit {
                 chunk_id: cand.chunk_id.clone(),
                 path: String::new(),
@@ -431,13 +561,7 @@ impl<'a> Engine<'a> {
         }
         let hits = pruned;
 
-        routing.off_topic = crate::autocut::off_topic_band(
-            hits.first().and_then(|h| {
-                h.score_breakdown.as_ref().map(|b| b.vec_sim)
-            }).filter(|v| *v > 0.0),
-            &self.cfg.provider.off_topic,
-        )
-        .map(|b| b.as_str().to_string());
+        routing.off_topic = off_topic.map(|b| b.as_str().to_string());
         routing.cache_hit = cache_hit;
         routing.total_ms = started.elapsed().as_millis();
         Ok(SearchResponse {
@@ -447,6 +571,7 @@ impl<'a> Engine<'a> {
             hits,
             notes,
             took_ms: started.elapsed().as_millis(),
+            off_topic: off_topic.map(|b| b.as_str().to_string()),
             routing: if req.explain { Some(routing) } else { None },
         })
     }
@@ -458,6 +583,22 @@ impl<'a> Engine<'a> {
         notes: Vec<String>,
         started: Instant,
     ) -> SearchResponse {
+        self.empty_routed(req, collections, notes, started, Routing::default())
+    }
+
+    /// Same as [`Engine::empty`], but keeps the routing record so `--explain`
+    /// can still report *why* nothing came back. An empty response without a
+    /// routing block is the one case where "no results" and "no diagnostics"
+    /// become indistinguishable to the caller.
+    fn empty_routed(
+        &self,
+        req: &SearchRequest<'_>,
+        collections: Vec<String>,
+        notes: Vec<String>,
+        started: Instant,
+        mut routing: Routing,
+    ) -> SearchResponse {
+        routing.total_ms = started.elapsed().as_millis();
         SearchResponse {
             ok: true,
             query: req.query.to_string(),
@@ -465,7 +606,8 @@ impl<'a> Engine<'a> {
             hits: Vec::new(),
             notes,
             took_ms: started.elapsed().as_millis(),
-            routing: None,
+            off_topic: routing.off_topic.clone(),
+            routing: if req.explain { Some(routing) } else { None },
         }
     }
 
@@ -665,6 +807,214 @@ include_by_default = true
         let mut r0 = req("现金流", 5);
         r0.context_chunks = 1;
         let _ = e.search(&r0).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod alpha_and_suppression {
+    use super::*;
+    use crate::chunk::ChunkOptions;
+    use crate::scan::ScanOptions;
+    use crate::writer::{index_collection, IndexPlan};
+    use std::fs;
+
+    fn build(name: &str, docs: &[(&str, &str)]) -> (std::path::PathBuf, Config) {
+        let root = std::env::temp_dir().join(format!("keen-alpha-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        for (f, body) in docs {
+            fs::write(vault.join(f), body).unwrap();
+        }
+        let idx = root.join("state");
+        fs::create_dir_all(idx.join("collections")).unwrap();
+        let db = idx.join("collections/c.sqlite");
+        let plan = IndexPlan {
+            vault_root: &vault,
+            db_path: &db,
+            collection: "c",
+            scan: ScanOptions::default(),
+            chunk: ChunkOptions::default(),
+            dims: 8,
+            quant: "int8",
+            provider_id: "none",
+            model_id: "",
+            embed: None,
+        };
+        index_collection(&plan).unwrap();
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[provider]
+kind = "none"
+
+[[collections]]
+name = "c"
+path = "{}"
+include_by_default = true
+"#,
+            vault.display()
+        ))
+        .unwrap();
+        (idx, cfg)
+    }
+
+    fn run(cfg: &Config, idx: std::path::PathBuf, q: &str, limit: usize) -> crate::model::SearchResponse {
+        Engine::new(cfg, idx)
+            .search(&SearchRequest {
+                query: q,
+                collections: vec!["c".into()],
+                limit,
+                min_score: 0.0,
+                filter: None,
+                context_chunks: 0,
+                rerank: Some(false),
+                explain: true,
+                lex_hints: Vec::new(),
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn a_collection_with_no_vectors_reports_alpha_zero() {
+        let (idx, cfg) = build("novec", &[("a.md", "# 现金流\n\n现金流是时间序列。\n")]);
+        let r = run(&cfg, idx, "现金流", 5);
+        let routing = r.routing.expect("explain=true");
+        assert_eq!(routing.alpha, 0.0, "BM25-only collection cannot claim vector weight");
+        assert!(
+            r.notes.iter().any(|n| n.starts_with("alpha_zero")),
+            "the reason must be stated: {:?}",
+            r.notes
+        );
+    }
+
+    #[test]
+    fn off_topic_is_reported_even_when_the_result_set_is_empty() {
+        // No provider at all -> no band is meaningful, but the routing record
+        // must still exist so a caller can tell "nothing" from "no diagnostics".
+        let (idx, cfg) = build("empty", &[("a.md", "# 现金流\n\n现金流。\n")]);
+        let r = run(&cfg, idx, "完全不存在的词语组合", 5);
+        assert!(r.hits.is_empty());
+        assert!(r.routing.is_some(), "empty responses keep their routing record");
+    }
+
+    #[test]
+    fn an_exact_lexical_hit_is_never_suppressed() {
+        let (idx, cfg) = build("exact", &[("a.md", "# 现金流\n\n现金流决定自由度。\n")]);
+        let r = run(&cfg, idx, "现金流", 5);
+        assert!(!r.hits.is_empty(), "notes={:?}", r.notes);
+        assert_eq!(r.hits[0].path, "a.md");
+    }
+}
+
+#[cfg(test)]
+mod business_date_recency {
+    use super::*;
+    use crate::chunk::ChunkOptions;
+    use crate::scan::ScanOptions;
+    use crate::writer::{index_collection, IndexPlan};
+    use std::fs;
+
+    /// Build a one-collection vault where an OLD document was rewritten
+    /// recently (fresh mtime) and a NEW document has an older mtime. That is
+    /// exactly what a bulk re-clean does to historical WeChat exports.
+    fn build_restamped(name: &str) -> (std::path::PathBuf, Config) {
+        let root = std::env::temp_dir().join(format!("keen-bdate-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        fs::create_dir_all(vault.join("2022/某人")).unwrap();
+        fs::create_dir_all(vault.join("2026/某人")).unwrap();
+        // Identical bodies: only the date can separate them.
+        let body = "# 聊天\n\n\n## 2022-12-01\n- 亚马逊 选品 讨论 供应商 报价\n";
+        fs::write(vault.join("2022/某人/2022-12.md"), body).unwrap();
+        fs::write(vault.join("2026/某人/2026-11.md"), body).unwrap();
+
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(800 * 86_400);
+        let f = fs::File::options().write(true).open(vault.join("2026/某人/2026-11.md")).unwrap();
+        f.set_modified(old).unwrap();
+        drop(f);
+
+        let idx = root.join("state");
+        fs::create_dir_all(idx.join("collections")).unwrap();
+        let db = idx.join("collections/c.sqlite");
+        let plan = IndexPlan {
+            vault_root: &vault,
+            db_path: &db,
+            collection: "c",
+            scan: ScanOptions::default(),
+            chunk: ChunkOptions::default(),
+            dims: 8,
+            quant: "int8",
+            provider_id: "none",
+            model_id: "",
+            embed: None,
+        };
+        index_collection(&plan).unwrap();
+
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[provider]
+kind = "none"
+
+[[collections]]
+name = "c"
+path = "{}"
+include_by_default = true
+recency_half_life_days = 365
+"#,
+            vault.display()
+        ))
+        .unwrap();
+        (idx, cfg)
+    }
+
+    fn search(cfg: &Config, idx: std::path::PathBuf) -> crate::model::SearchResponse {
+        Engine::new(cfg, idx)
+            .search(&SearchRequest {
+                query: "亚马逊 选品 供应商 报价",
+                collections: vec!["c".into()],
+                limit: 5,
+                min_score: 0.0,
+                filter: None,
+                context_chunks: 0,
+                rerank: Some(false),
+                explain: true,
+                lex_hints: Vec::new(),
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn a_restamped_old_document_does_not_earn_fresh_recency() {
+        let (idx, cfg) = build_restamped("restamp");
+        let r = search(&cfg, idx);
+        assert!(!r.hits.is_empty(), "notes={:?}", r.notes);
+        let old_doc = r.hits.iter().find(|h| h.path.contains("2022-12")).expect("2022 hit");
+        let bd = old_doc.score_breakdown.as_ref().unwrap();
+        assert_eq!(
+            bd.recency_date_source.as_deref(),
+            Some("path"),
+            "the date must come from the path, not the restamped mtime"
+        );
+        assert_eq!(bd.recency_date.as_deref(), Some("2022-12"));
+        // 2022-12 is ~3 years before 2026-11 at a 365d half-life: the bonus must
+        // be a small fraction of the 0.05 budget, not the full amount.
+        assert!(
+            bd.recency_boost < 0.02,
+            "a 2022 chat must not get near-full recency: {}",
+            bd.recency_boost
+        );
+    }
+
+    #[test]
+    fn the_newer_conversation_outranks_the_restamped_older_one() {
+        let (idx, cfg) = build_restamped("order");
+        let r = search(&cfg, idx);
+        let first = &r.hits[0];
+        assert!(
+            first.path.contains("2026-11"),
+            "2026 must outrank 2022 despite the 2026 file having the older mtime; got {}",
+            first.path
+        );
     }
 }
 

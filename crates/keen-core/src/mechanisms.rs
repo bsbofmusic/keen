@@ -137,8 +137,10 @@ pub fn global(cfg: &Config) -> Vec<Mechanism> {
         name: "cjk_long_query_fallback".into(),
         layer: "default-on".into(),
         enabled: true,
-        value: "tier 3: character bigrams, only when tiers 1-2 return zero".into(),
-        note: "an unspaced Chinese sentence is one phrase; without this it matches nothing".into(),
+        value: "tier 3: character bigrams, rarest-first widening, only when tiers 1-2 return zero".into(),
+        note: "an unspaced Chinese sentence is one phrase; without this it matches nothing. \
+               Pair document frequencies come from the FTS index, so the widening stops before \
+               BM25-scoring tens of thousands of rows that match one common bigram".into(),
     });
 
     out.push(Mechanism {
@@ -174,6 +176,24 @@ pub fn global(cfg: &Config) -> Vec<Mechanism> {
     });
 
     out.push(Mechanism {
+        name: "business_date_recency".into(),
+        layer: "default-on".into(),
+        enabled: true,
+        value: "frontmatter.date -> path date -> frontmatter.updated -> mtime".into(),
+        note: "a bulk re-clean rewrites old files with a fresh mtime; decaying on mtime would \
+               make a 2022 chat tie with a 2026 one. The resolved source is reported per hit".into(),
+    });
+
+    out.push(Mechanism {
+        name: "off_topic_lexical_grounding".into(),
+        layer: "default-on".into(),
+        enabled: cfg.provider.off_topic.enabled,
+        value: "no lexical support -> band `low` regardless of cosine".into(),
+        note: "a vector arm always returns k neighbours; cosine alone cannot separate \
+               `best passage` from `least unrelated passage`".into(),
+    });
+
+    out.push(Mechanism {
         name: "query_embedding_cache".into(),
         layer: "default-on".into(),
         enabled: cfg.search.query_cache_enabled && cfg.vectors_enabled(),
@@ -182,7 +202,7 @@ pub fn global(cfg: &Config) -> Vec<Mechanism> {
         } else {
             "off".into()
         },
-        note: "keyed on provider|model|dims|query, so switching models cannot serve a stale vector".into(),
+        note: "keyed on provider|model|dims|instruction-state|query, so switching models or toggling the query instruction cannot serve a stale vector".into(),
     });
 
     out.push(Mechanism {

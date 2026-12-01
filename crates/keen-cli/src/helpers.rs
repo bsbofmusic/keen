@@ -6,9 +6,65 @@ use std::path::PathBuf;
 
 /// Fetch chunk text by ids or by path window. One implementation, called from
 /// `keen get` and from the `keen_get` MCP tool.
-pub fn get(cfg: &Config, index_dir: &PathBuf, ids: Vec<String>, path: Option<&str>) -> Value {
+/// `from_line` / `max_lines` window the *text* returned for a path lookup, not
+/// the set of chunks: chunk boundaries come from the index and must not move.
+/// They exist because a caller reading a 5,000-line manuscript to find one
+/// paragraph otherwise pays for the whole file in its context window.
+pub fn get_windowed(
+    cfg: &Config,
+    index_dir: &PathBuf,
+    ids: Vec<String>,
+    path: Option<&str>,
+    from_line: Option<usize>,
+    max_lines: Option<usize>,
+    collections: &[String],
+) -> Value {
+    let mut v = get(cfg, index_dir, ids, path, collections);
+    let (Some(from), _) = (from_line, ()) else { return v };
+    let from = from.max(1);
+    let until = max_lines.map(|n| from.saturating_add(n.saturating_sub(1)));
+    let mut kept = Vec::new();
+    for chunk in v.get_mut("chunks").and_then(|c| c.as_array_mut()).into_iter().flatten() {
+        let ls = chunk["line_start"].as_u64().unwrap_or(0) as usize;
+        let le = chunk["line_end"].as_u64().unwrap_or(0) as usize;
+        // Drop chunks that end before the window opens, or start after it closes.
+        if le < from || until.is_some_and(|u| ls > u) {
+            continue;
+        }
+        if let Some(text) = chunk["text"].as_str() {
+            let lines: Vec<&str> = text.split_inclusive('\n').collect();
+            // Trim to the intersection of [from, until] and this chunk's range.
+            let lo = from.saturating_sub(ls);
+            let hi = until.map(|u| u.saturating_sub(ls)).unwrap_or_else(|| lines.len().saturating_sub(1));
+            if lo < lines.len() && hi >= lo {
+                let slice: String = lines[lo..=hi.min(lines.len() - 1)].concat();
+                chunk["text"] = json!(slice);
+            }
+        }
+        kept.push(chunk.clone());
+    }
+    v["chunks"] = json!(kept);
+    v["window"] = json!({ "from_line": from, "max_lines": max_lines });
+    v
+}
+
+/// Fetch chunk text by ids or by path window. One implementation, called from
+/// `keen get` and from the `keen_get` MCP tool.
+pub fn get(
+    cfg: &Config,
+    index_dir: &PathBuf,
+    ids: Vec<String>,
+    path: Option<&str>,
+    collections: &[String],
+) -> Value {
     let mut chunks = Vec::new();
     for c in &cfg.collections {
+        // An explicit collection list is a restriction, not a hint: reading a
+        // path from a collection the caller excluded would make `--collections`
+        // meaningless for the one verb that returns document text.
+        if !collections.is_empty() && !collections.iter().any(|n| n == &c.name) {
+            continue;
+        }
         let db = index_dir.join("collections").join(format!("{}.sqlite", c.name));
         if !db.exists() {
             continue;

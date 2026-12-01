@@ -58,9 +58,29 @@ pub struct EmbedPass<'a> {
     pub concurrency: usize,
 }
 
+/// Version of the *derived* chunk/vector semantics.
+///
+/// Bump this whenever a change alters what a stored chunk row means — chunk
+/// boundaries, the text a chunk contains, or the line numbers it reports — but
+/// not when only the reader changes. The incremental pass trusts
+/// `(mtime, size)` to skip a file, and `doc_hash` to skip a rewrite, and both are
+/// blind to "the indexer now produces different rows for the same bytes": after
+/// a parser fix every document is byte-identical to what was indexed before, so
+/// without a format revision the stale rows survive forever and the fix appears
+/// to do nothing.
+///
+/// Vectors are keyed on chunk text hash, so a revision re-reads and re-chunks
+/// every document while re-embedding only the chunks whose text actually
+/// changed. That keeps a correctness fix from turning into a full re-embed.
+pub const FORMAT_REV: &str = "2";
+
 pub fn index_collection(plan: &IndexPlan<'_>) -> Result<IndexReport> {
     let mut report = IndexReport::default();
     let conn = open_rw(plan.db_path, plan.dims)?;
+
+    // A format revision invalidates the *content* shortcuts, not the profile:
+    // the same provider/model can still answer, it just has to be re-chunked.
+    let format_changed = get_meta(&conn, "format_rev").as_deref() != Some(FORMAT_REV);
 
     let want_profile = profile_hash(plan.provider_id, plan.model_id, plan.dims, plan.quant);
     if let Some(existing) = get_meta(&conn, "profile_hash") {
@@ -121,7 +141,7 @@ pub fn index_collection(plan: &IndexPlan<'_>) -> Result<IndexReport> {
         let size = meta.len() as i64;
 
         if let Some((hash, kmtime, ksize)) = known.get(&f.rel) {
-            if *kmtime == mtime && *ksize == size {
+            if *kmtime == mtime && *ksize == size && !format_changed {
                 report.unchanged += 1;
                 continue;
             }
@@ -138,7 +158,7 @@ pub fn index_collection(plan: &IndexPlan<'_>) -> Result<IndexReport> {
         let doc = parse_document(&f.rel, &raw, mtime, size);
 
         if let Some((hash, _, _)) = known.get(&f.rel) {
-            if *hash == doc.doc_hash {
+            if *hash == doc.doc_hash && !format_changed {
                 // Content identical: refresh mtime only, keep all embeddings.
                 if let Ok(tx) = conn.unchecked_transaction() {
                     let _ = tx.execute(
@@ -180,6 +200,11 @@ pub fn index_collection(plan: &IndexPlan<'_>) -> Result<IndexReport> {
         report.embedded = embed_missing(&conn, pass, plan.dims, plan.quant, &mut report)?;
     }
 
+    // Record the revision only after the whole pass succeeded. A crash midway
+    // leaves the old value, so the next run redoes the migration instead of
+    // trusting a half-rebuilt collection.
+    upsert_meta(&conn, "format_rev", FORMAT_REV)?;
+
     Ok(report)
 }
 
@@ -191,7 +216,16 @@ fn write_document(
     chunk_opts: &ChunkOptions,
     plan: &IndexPlan<'_>,
 ) -> Result<(usize, usize)> {
-    let chunks = chunk_body_for(&doc.path, &doc.body, *chunk_opts);
+    let mut chunks = chunk_body_for(&doc.path, &doc.body, *chunk_opts);
+    // Chunk offsets are body-relative; shift them into file coordinates so a
+    // reported `line_start` can actually be opened at that line.
+    let shift = doc.body_first_line.saturating_sub(1);
+    if shift > 0 {
+        for c in &mut chunks {
+            c.line_start += shift;
+            c.line_end += shift;
+        }
+    }
 
     let mut reused = 0usize;
     let mut written = 0usize;
@@ -220,6 +254,37 @@ fn write_document(
             now_iso()
         ],
     )?;
+
+    // Stash this document's own vectors before deleting them.
+    //
+    // Reuse below is keyed on `vhash` (a hash of the chunk text), and the rows
+    // holding those hashes belong to *this* path — which is exactly what the
+    // delete is about to remove. Without this step a re-chunked document can only
+    // reuse vectors from *another* document with identical text, so a change to
+    // one chunk's text re-embeds the whole file. Collect first, then delete.
+    let mut own_vectors: std::collections::HashMap<String, Vec<u8>> =
+        std::collections::HashMap::new();
+    if plan.embed_enabled() {
+        let wanted: Vec<String> = chunks
+            .iter()
+            .map(|c| vector_hash(plan, &c.text_hash))
+            .collect();
+        if !wanted.is_empty() {
+            let mut stmt = tx.prepare(
+                "SELECT v.vhash, e.embedding
+                   FROM vectors v
+                   JOIN chunks c ON c.chunk_id = v.chunk_id
+                   JOIN vec e ON e.rowid = v.rowid
+                  WHERE c.path = ?1",
+            )?;
+            let rows = stmt.query_map([doc.path.as_str()], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })?;
+            for row in rows.flatten() {
+                own_vectors.insert(row.0, row.1);
+            }
+        }
+    }
 
     // Remove previous rows for this path. FTS is contentless, so it must be
     // deleted explicitly and *before* the chunk rows so the join still works.
@@ -276,12 +341,50 @@ fn write_document(
                 )?;
                 if plan.embed_enabled() {
                     // Copy the stored vector blob rather than re-embedding.
-                    tx.execute(
+                    //
+                    // `.ok()` used to hide a failure here: the chunk was still
+                    // reported as `reused`, but the `vec` row never appeared, so
+                    // the vector arm could never return it and the only symptom
+                    // was a silently degraded answer. Fail loudly instead.
+                    let copy_sql = format!(
                         "INSERT INTO vec(rowid, embedding)
-                         SELECT ?1, embedding FROM vec WHERE rowid = ?2",
-                        params![rowid, src],
-                    )
-                    .ok();
+                         SELECT ?1, {} FROM vec WHERE rowid = ?2",
+                        crate::vector::stored_expr_for(plan.quant, "embedding")
+                    );
+                    let copied = tx
+                        .execute(&copy_sql, params![rowid, src])
+                        .with_context(|| {
+                            format!("copy vector for chunk {}", chunk.chunk_id)
+                        })?;
+                    if copied == 0 {
+                        anyhow::bail!(
+                            "vector row {src} for chunk {} vanished before it could be reused",
+                            chunk.chunk_id
+                        );
+                    }
+                }
+                reused += 1;
+            }
+            None if own_vectors.get(&vhash).is_some() => {
+                // Same text as this document's own previous chunk: the vector is
+                // still correct even though the row is gone.
+                tx.execute(
+                    "INSERT OR REPLACE INTO vectors(rowid, chunk_id, vhash) VALUES(?1, ?2, ?3)",
+                    params![rowid, chunk.chunk_id, vhash],
+                )?;
+                if let Some(blob) = own_vectors.get(&vhash) {
+                    // Same rule as the cross-document copy above: a failed blob
+                    // write must never be counted as a successful reuse, and the
+                    // stored blob has to be re-typed with `vec_int8`; a bare
+                    // blob would be read as float32 and rejected.
+                    let restore_sql = format!(
+                        "INSERT INTO vec(rowid, embedding) VALUES(?1, {})",
+                        crate::vector::stored_expr_for(plan.quant, "?2")
+                    );
+                    tx.execute(&restore_sql, params![rowid, blob.as_slice()])
+                        .with_context(|| {
+                            format!("restore own vector for chunk {}", chunk.chunk_id)
+                        })?;
                 }
                 reused += 1;
             }
@@ -624,5 +727,182 @@ mod tests {
         index_collection(&mk("model-a")).unwrap();
         let err = index_collection(&mk("model-b")).unwrap_err();
         assert!(format!("{err:#}").contains("profile"), "{err:#}");
+    }
+
+    #[test]
+    fn changing_one_chunk_keeps_every_other_vector() {
+        // Content-addressed vectors exist so that editing one paragraph does not
+        // invalidate the vectors of the paragraphs that did not change. The
+        // failure this guards against is the opposite of a stale vector: the
+        // reuse branch used to swallow its own write error, so a chunk was
+        // reported as `reused` while its `vec` row silently never appeared and
+        // the vector arm could never return it.
+        let root = tmpdir("reuse");
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        let body = |last: &str| {
+            format!(
+                "# 现金流笔记\n\n## 一\n\n资金流入与流出的时间序列要按周对齐，口径和账期一起看，不能只看余额。\n\n\
+                 ## 二\n\n沉没成本已经发生且不可回收，只比较未来的增量收益与增量成本。\n\n\
+                 ## 三\n\n{last}\n"
+            )
+        };
+        fs::write(vault.join("a.md"), body("检索底座的向量分层决定回填成本。")).unwrap();
+        let db = root.join("c.sqlite");
+
+        let plan = IndexPlan {
+            vault_root: &vault,
+            db_path: &db,
+            collection: "c",
+            scan: ScanOptions::default(),
+            chunk: ChunkOptions {
+                target_chars: 60,
+                overlap_chars: 0,
+                min_chars: 10,
+                breadcrumbs: true,
+            },
+            dims: 8,
+            quant: "int8",
+            provider_id: "test",
+            model_id: "fake-embed",
+            embed: None, // structural pass only; the vectors are seeded below
+        };
+        let first = index_collection(&plan).unwrap();
+        assert_eq!(first.errors, 0, "{}", first.first_error.clone().unwrap_or_default());
+        let total = first.chunks_written;
+        assert!(total >= 2, "the fixture must split into several chunks, got {total}");
+
+        // Seed one vector per chunk exactly the way the embed pass would, then
+        // assert the table really holds them so a dropped write cannot hide
+        // behind a passing assertion later.
+        {
+            let conn = open_rw(&db, 8).unwrap();
+            let mut stmt = conn
+                .prepare("SELECT id, chunk_id, text_hash FROM chunks WHERE path = 'a.md' ORDER BY id")
+                .unwrap();
+            let rows: Vec<(i64, String, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .unwrap();
+            drop(stmt);
+            for (rowid, chunk_id, text_hash) in rows {
+                let vhash = vector_hash(&plan, &text_hash);
+                conn.execute(
+                    "INSERT OR REPLACE INTO vectors(rowid, chunk_id, vhash) VALUES(?1, ?2, ?3)",
+                    params![rowid, chunk_id, vhash],
+                )
+                .unwrap();
+                let v: Vec<f32> = (0..8).map(|i| ((rowid + i as i64) as f32).sin()).collect();
+                crate::vector::put(&conn, rowid, &crate::vector::f32_blob(&v), 8, "int8").unwrap();
+            }
+        }
+        let vec_before: i64 = {
+            let conn = crate::schema::open_ro(&db).unwrap();
+            conn.query_row("SELECT COUNT(*) FROM vec", [], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(vec_before, total as i64, "every chunk must start with a vector");
+
+        // Rewrite the last section only, at the same length so the chunker
+        // cannot legitimately move a boundary: the test is about vector reuse,
+        // not about chunk-layout stability.
+        // The incremental pass compares mtime at one-second resolution, so the
+        // rewrite has to land in a later second or it looks "unchanged".
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        fs::write(vault.join("a.md"), body("检索底座的向量分层决定回填开销。")).unwrap();
+
+        let second = index_collection(&plan).unwrap();
+        assert_eq!(second.errors, 0, "{}", second.first_error.clone().unwrap_or_default());
+        assert_eq!(second.updated, 1);
+        assert_eq!(second.chunks_written, total, "the chunk layout must not drift");
+        assert_eq!(
+            second.chunks_reused,
+            total - 1,
+            "only the rewritten chunk may need a new embedding: {second:?}"
+        );
+
+        let conn = crate::schema::open_ro(&db).unwrap();
+        let vec_after: i64 = conn.query_row("SELECT COUNT(*) FROM vec", [], |r| r.get(0)).unwrap();
+        assert_eq!(
+            vec_after,
+            vec_before - 1,
+            "reuse must keep every untouched vector; only the rewritten chunk loses one"
+        );
+        let orphan_vectors: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM vec e JOIN vectors v ON v.rowid = e.rowid
+                  WHERE v.chunk_id NOT IN (SELECT chunk_id FROM chunks)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(orphan_vectors, 0, "a vector row may never outlive its chunk");
+    }
+}
+
+#[cfg(test)]
+mod format_revision_tests {
+    use super::*;
+    use crate::chunk::ChunkOptions;
+    use crate::scan::ScanOptions;
+    use std::fs;
+
+    fn setup(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!("keen-fmt-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        fs::write(vault.join("a.md"), "---\nx: 1\n---\n# T\n\nbody line\n").unwrap();
+        let db = root.join("c.sqlite");
+        (vault, db)
+    }
+
+    fn index(vault: &std::path::Path, db: &std::path::Path) -> IndexReport {
+        let plan = IndexPlan {
+            vault_root: vault,
+            db_path: db,
+            collection: "c",
+            scan: ScanOptions::default(),
+            chunk: ChunkOptions::default(),
+            dims: 8,
+            quant: "int8",
+            provider_id: "none",
+            model_id: "",
+            embed: None,
+        };
+        index_collection(&plan).unwrap()
+    }
+
+    #[test]
+    fn a_second_run_skips_unchanged_documents() {
+        let (vault, db) = setup("stable");
+        let first = index(&vault, &db);
+        assert_eq!(first.indexed, 1);
+        let second = index(&vault, &db);
+        assert_eq!(second.unchanged, 1, "nothing changed, so nothing is rewritten");
+        assert_eq!(second.updated, 0);
+        let _ = fs::remove_dir_all(vault.parent().unwrap());
+    }
+
+    #[test]
+    fn a_format_revision_forces_a_rechunk_even_when_bytes_are_identical() {
+        // This is the failure that hid the frontmatter line-number fix: the file
+        // is byte-identical, mtime is identical, doc_hash is identical, so every
+        // incremental shortcut says "unchanged" and the stale rows survive.
+        let (vault, db) = setup("rev");
+        let first = index(&vault, &db);
+        assert_eq!(first.indexed, 1);
+
+        // Simulate an index built by an older revision.
+        {
+            let conn = open_rw(&db, 8).unwrap();
+            upsert_meta(&conn, "format_rev", "1").unwrap();
+        }
+        let second = index(&vault, &db);
+        assert_eq!(second.unchanged, 0, "a revision bump must re-read every document");
+        assert!(second.updated >= 1, "the document must be rebuilt, got {second:?}");
+        let conn = open_rw(&db, 8).unwrap();
+        assert_eq!(get_meta(&conn, "format_rev").as_deref(), Some(FORMAT_REV));
+        let _ = fs::remove_dir_all(vault.parent().unwrap());
     }
 }

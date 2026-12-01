@@ -20,13 +20,32 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 
 /// Cache key: everything that changes the meaning of a query vector.
-pub fn key(provider: &str, model: &str, dims: usize, effective_query: &str) -> String {
+///
+/// `instruction` is the *effective* query-instruction template (`None` when the
+/// feature is off), not merely the rendered text. Two configurations can render
+/// the same string — an empty template and a disabled one, or two templates that
+/// differ only in whitespace — and a cache keyed on the rendered text alone
+/// would then serve a vector produced under a different contract. Hashing the
+/// state makes "toggling `query_instruction` cannot hit an old entry" a
+/// structural property instead of a coincidence of the template.
+pub fn key(
+    provider: &str,
+    model: &str,
+    dims: usize,
+    instruction: Option<&str>,
+    effective_query: &str,
+) -> String {
     let mut h = Sha256::new();
     h.update(provider.as_bytes());
     h.update(b"\0");
     h.update(model.as_bytes());
     h.update(b"\0");
     h.update(dims.to_string().as_bytes());
+    h.update(b"\0");
+    h.update(match instruction {
+        Some(t) => t.as_bytes(),
+        None => b"<no-instruction>",
+    });
     h.update(b"\0");
     h.update(effective_query.as_bytes());
     hex::encode(h.finalize())
@@ -158,7 +177,7 @@ mod tests {
     fn roundtrip_hit_and_miss() {
         let p = tmp("rt");
         let c = QueryCache::open(&p, 16).unwrap();
-        let k = key("openai-compatible", "m", 8, "现金流");
+        let k = key("openai-compatible", "m", 8, None, "现金流");
         assert!(c.get(&k, 8).is_none(), "cold cache must miss");
         c.put(&k, 8, &[0.1, 0.2, 0.3]).unwrap();
         assert_eq!(c.get(&k, 8).unwrap(), vec![0.1f32, 0.2, 0.3]);
@@ -168,21 +187,32 @@ mod tests {
 
     #[test]
     fn key_separates_models_and_dimensions() {
-        let a = key("p", "model-a", 1024, "q");
-        let b = key("p", "model-b", 1024, "q");
-        let c = key("p", "model-a", 512, "q");
-        let d = key("p", "model-a", 1024, "q2");
+        let a = key("p", "model-a", 1024, None, "q");
+        let b = key("p", "model-b", 1024, None, "q");
+        let c = key("p", "model-a", 512, None, "q");
+        let d = key("p", "model-a", 1024, None, "q2");
         assert_ne!(a, b);
         assert_ne!(a, c);
         assert_ne!(a, d);
-        assert_eq!(a, key("p", "model-a", 1024, "q"));
+        assert_eq!(a, key("p", "model-a", 1024, None, "q"));
+    }
+
+    #[test]
+    fn instruction_state_is_part_of_the_key() {
+        // Same provider/model/dims/query, different instruction contract.
+        let off = key("p", "m", 8, None, "现金流");
+        let on = key("p", "m", 8, Some("Instruct: {q}"), "现金流");
+        let other = key("p", "m", 8, Some("Instruct: find passages\nQuery: {q}"), "现金流");
+        assert_ne!(off, on, "toggling query_instruction must miss the cache");
+        assert_ne!(on, other, "changing the template must miss the cache");
+        assert_eq!(on, key("p", "m", 8, Some("Instruct: {q}"), "现金流"));
     }
 
     #[test]
     fn dimension_mismatch_invalidates_the_row() {
         let p = tmp("dims");
         let c = QueryCache::open(&p, 16).unwrap();
-        let k = key("p", "m", 8, "q");
+        let k = key("p", "m", 8, None, "q");
         c.put(&k, 8, &[1.0; 8]).unwrap();
         assert!(c.get(&k, 16).is_none(), "must not return a vector of the wrong width");
         assert_eq!(c.len(), 0, "the poisoned row must be removed");
@@ -194,7 +224,7 @@ mod tests {
         let p = tmp("lru");
         let c = QueryCache::open(&p, 16).unwrap();
         for i in 0..40 {
-            c.put(&key("p", "m", 4, &format!("q{i}")), 4, &[i as f32; 4]).unwrap();
+            c.put(&key("p", "m", 4, None, &format!("q{i}")), 4, &[i as f32; 4]).unwrap();
         }
         assert!(c.len() <= 16, "cache grew to {}", c.len());
         let _ = std::fs::remove_file(&p);
@@ -204,13 +234,13 @@ mod tests {
     fn recently_used_entries_survive_eviction() {
         let p = tmp("recent");
         let c = QueryCache::open(&p, 16).unwrap();
-        let hot = key("p", "m", 4, "hot");
-        let cold = key("p", "m", 4, "cold");
+        let hot = key("p", "m", 4, None, "hot");
+        let cold = key("p", "m", 4, None, "cold");
         c.put(&cold, 4, &[1.0; 4]).unwrap();
         c.put(&hot, 4, &[9.0; 4]).unwrap();
         // Fill exactly to the budget: 14 more entries, no eviction yet.
         for i in 0..14 {
-            c.put(&key("p", "m", 4, &format!("c{i}")), 4, &[i as f32; 4]).unwrap();
+            c.put(&key("p", "m", 4, None, &format!("c{i}")), 4, &[i as f32; 4]).unwrap();
         }
         assert_eq!(c.len(), 16, "at budget");
         // Touch `hot`, making it the most recent.
@@ -218,7 +248,7 @@ mod tests {
         // Now overflow by 5. The 5 least-recently-used entries must go; `cold`
         // (never touched) is among them, `hot` is not.
         for i in 14..19 {
-            c.put(&key("p", "m", 4, &format!("c{i}")), 4, &[i as f32; 4]).unwrap();
+            c.put(&key("p", "m", 4, None, &format!("c{i}")), 4, &[i as f32; 4]).unwrap();
         }
         assert!(c.get(&hot, 4).is_some(), "the touched entry must survive");
         assert!(c.get(&cold, 4).is_none(), "the never-touched entry must be evicted");

@@ -227,6 +227,16 @@ fn err(id: Value, code: i64, message: String) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
+/// One MCP tool result carrying the whole payload.
+///
+/// Exactly one `content` item, and that item is the complete JSON document —
+/// the same bytes a CLI caller sees, `notes` included. An earlier version
+/// appended a second text item holding only the degradation notes, so a client
+/// that displays the last `content` block (or concatenates them into a preview)
+/// showed `notes: lexical_or_fallback:wechat` and no hits at all, even though
+/// the hits were present in the first item and in `structuredContent`. Notes
+/// belong *inside* the payload, where they are already serialized; duplicating
+/// them as a sibling block only creates a second, partial view of the answer.
 fn text_result(value: &Value) -> Value {
     json!({
         "content": [{ "type": "text", "text": serde_json::to_string_pretty(value).unwrap_or_default() }],
@@ -246,11 +256,12 @@ fn call_tool(cfg: &Config, index_dir: &PathBuf, id: Value, req: &Value) -> Value
             if query.trim().is_empty() {
                 Err(anyhow::anyhow!("query is required"))
             } else {
-                let collections: Vec<String> = args
-                    .get("collections")
-                    .and_then(|v| v.as_array())
-                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
-                    .unwrap_or_default();
+                // Accept both spellings and both shapes: an array (the
+                // schema) and a comma-separated string (what a human types).
+                // Silently falling back to every collection on a shape
+                // mismatch is how a caller ends up searching six collections
+                // it explicitly excluded.
+                let collections = parse_collections(&args);
                 let rerank = args.get("rerank").and_then(|v| v.as_bool());
                 engine
                     .search(&SearchRequest {
@@ -287,7 +298,15 @@ fn call_tool(cfg: &Config, index_dir: &PathBuf, id: Value, req: &Value) -> Value
             if ids.is_empty() && path.is_none() {
                 Err(anyhow::anyhow!("either ids or path is required"))
             } else {
-                Ok(crate::helpers::get(cfg, index_dir, ids, path))
+                Ok(crate::helpers::get_windowed(
+                    cfg,
+                    index_dir,
+                    ids,
+                    path,
+                    args.get("from_line").and_then(|v| v.as_u64()).map(|v| v as usize),
+                    args.get("max_lines").and_then(|v| v.as_u64()).map(|v| v as usize),
+                    &parse_collections(&args),
+                ))
             }
         }
         "keen_status" => {
@@ -321,29 +340,51 @@ fn call_tool(cfg: &Config, index_dir: &PathBuf, id: Value, req: &Value) -> Value
     };
 
     match result {
-        Ok(v) => {
-            let mut r = text_result(&v);
-            // Degradation must be visible without changing the payload shape
-            // that clients reading content[0] already understand.
-            if let Some(notes) = v.get("notes").and_then(|n| n.as_array()) {
-                if !notes.is_empty() {
-                    let joined = notes
-                        .iter()
-                        .filter_map(|n| n.as_str())
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    if let Some(arr) = r.get_mut("content").and_then(|c| c.as_array_mut()) {
-                        arr.push(json!({ "type": "text", "text": format!("notes: {joined}") }));
+        Ok(v) => ok(id, text_result(&v)),
+        Err(e) => {
+            // A tool-level failure is reported as an error result, not as a
+            // successful call whose body happens to say `ok: false`. MCP
+            // clients branch on `isError`; without it a broken query and an
+            // empty result are indistinguishable.
+            let payload = json!({ "ok": false, "error": format!("{e:#}") });
+            let mut r = text_result(&payload);
+            r["isError"] = json!(true);
+            ok(id, r)
+        }
+    }
+}
+
+/// Read the collection restriction out of tool arguments.
+///
+/// Both spellings (`collections`, `collection`) and both shapes (array, or a
+/// comma-separated string — what a human types into a JSON tool field) are
+/// accepted. Accepting only one shape used to mean a caller who passed a string
+/// silently got **every** collection, which is the opposite of what they asked
+/// for.
+fn parse_collections(args: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |s: &str| {
+        for part in s.split(',') {
+            let t = part.trim();
+            if !t.is_empty() && !out.iter().any(|o| o == t) {
+                out.push(t.to_string());
+            }
+        }
+    };
+    for key in ["collections", "collection"] {
+        match args.get(key) {
+            Some(Value::Array(a)) => {
+                for x in a {
+                    if let Some(s) = x.as_str() {
+                        push(s);
                     }
                 }
             }
-            ok(id, r)
-        }
-        Err(e) => {
-            let payload = json!({ "ok": false, "error": format!("{e:#}") });
-            ok(id, text_result(&payload))
+            Some(Value::String(s)) => push(s),
+            _ => {}
         }
     }
+    out
 }
 
 fn tool_defs() -> Value {
@@ -356,7 +397,14 @@ fn tool_defs() -> Value {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "Natural language or keyword query." },
-                    "collections": { "type": "array", "items": { "type": "string" }, "description": "Restrict to these collections (default: all include_by_default)." },
+                    "collections": {
+                        "oneOf": [
+                            { "type": "array", "items": { "type": "string" } },
+                            { "type": "string" }
+                        ],
+                        "description": "Restrict to these collections (default: all include_by_default). Accepts an array or a comma-separated string."
+                    },
+                    "collection": { "type": "string", "description": "Alias of `collections` for a single collection name." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 },
                     "min_score": { "type": "number", "description": "Drop results below this normalized score (0..1)." },
                     "filter": { "type": "string", "description": "Metadata filter, e.g. status == 'stable' && tag == 'rust'. Supports == != > >= < <= contains startswith and `field between 'A'..'B'`." },
@@ -408,4 +456,87 @@ fn tool_defs() -> Value {
             }
         }
     ])
+}
+
+#[cfg(test)]
+mod result_shape_tests {
+    use super::*;
+
+    fn payload() -> Value {
+        json!({
+            "ok": true,
+            "query": "火花",
+            "hits": [
+                { "chunk_id": "ck_1", "path": "a.md", "line_start": 1, "line_end": 9, "score": 0.9 },
+                { "chunk_id": "ck_2", "path": "b.md", "line_start": 3, "line_end": 12, "score": 0.8 }
+            ],
+            "notes": ["query_cache_hit", "lexical_or_fallback:wechat"],
+            "took_ms": 42
+        })
+    }
+
+    #[test]
+    fn a_result_carries_exactly_one_content_block() {
+        // The previous shape appended a second text item holding only the
+        // degradation notes. A client that renders the last block, or joins
+        // them, showed `notes: ...` and lost every hit.
+        let r = text_result(&payload());
+        let items = r["content"].as_array().expect("content array");
+        assert_eq!(items.len(), 1, "one block only, got {items:?}");
+        assert_eq!(items[0]["type"], "text");
+    }
+
+    #[test]
+    fn the_content_block_is_the_complete_payload() {
+        let r = text_result(&payload());
+        let text = r["content"][0]["text"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(text).expect("content[0] must be JSON");
+        assert_eq!(parsed, payload(), "content[0] must equal structuredContent");
+        assert_eq!(parsed["hits"].as_array().unwrap().len(), 2);
+        assert_eq!(parsed["notes"].as_array().unwrap().len(), 2);
+        assert_eq!(r["structuredContent"], payload());
+    }
+
+    #[test]
+    fn hits_keep_path_line_and_score() {
+        let r = text_result(&payload());
+        let parsed: Value = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
+        let h = &parsed["hits"][0];
+        assert_eq!(h["path"], "a.md");
+        assert_eq!(h["line_start"], 1);
+        assert_eq!(h["line_end"], 9);
+        assert!(h["score"].as_f64().unwrap() > 0.0);
+    }
+
+    #[test]
+    fn the_tool_list_contains_all_five_read_only_tools() {
+        let defs = tool_defs();
+        let names: Vec<&str> = defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["keen_search", "keen_get", "keen_status", "keen_doctor", "keen_metadata"]
+        );
+        for d in defs.as_array().unwrap() {
+            assert_eq!(d["annotations"]["readOnlyHint"], true, "{}", d["name"]);
+        }
+    }
+
+    #[test]
+    fn collections_accepts_array_and_comma_string() {
+        // Both shapes must narrow the request; neither may silently widen to
+        // every collection.
+        let mut args = json!({ "collections": ["wiki", "brain"] });
+        assert_eq!(super::parse_collections(&args), vec!["wiki", "brain"]);
+        args = json!({ "collections": "wiki,brain" });
+        assert_eq!(super::parse_collections(&args), vec!["wiki", "brain"]);
+        args = json!({ "collection": "sessions" });
+        assert_eq!(super::parse_collections(&args), vec!["sessions"]);
+        args = json!({});
+        assert!(super::parse_collections(&args).is_empty());
+    }
 }

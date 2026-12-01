@@ -54,6 +54,29 @@ pub fn off_topic_band(top_sim: Option<f32>, cfg: &OffTopic) -> Option<Band> {
     }
 }
 
+/// The evidence a result set is actually grounded in the corpus.
+///
+/// Cosine similarity is *always* positive for something: an embedded index
+/// returns its k nearest neighbours even for a query about a topic it has never
+/// seen. `sim >= 0.5` therefore cannot by itself distinguish "the best passage
+/// on this subject" from "the least unrelated passage in the vault".
+///
+/// Lexical evidence can: FTS5 only returns rows whose tokens actually occur. So
+/// a set with **no** lexical support at all is vector padding, and calling that
+/// `low` is a statement of fact rather than a heuristic.
+pub fn off_topic_verdict(
+    top_sim: Option<f32>,
+    has_lexical_evidence: bool,
+    cfg: &OffTopic,
+) -> Option<Band> {
+    let band = off_topic_band(top_sim, cfg)?;
+    if !has_lexical_evidence && band != Band::Low {
+        // No token of the query occurs anywhere in the searched collections.
+        return Some(Band::Low);
+    }
+    Some(band)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct AutoCutOptions {
     pub enabled: bool,
@@ -206,6 +229,26 @@ mod off_topic_tests {
     #[test]
     fn no_vectors_means_no_band() {
         assert_eq!(off_topic_band(None, &cfg(true, 0.62, 0.35)), None);
+        assert_eq!(off_topic_verdict(None, true, &cfg(true, 0.62, 0.35)), None);
+    }
+
+    #[test]
+    fn no_lexical_evidence_forces_low() {
+        // A vector arm always returns k neighbours, even for a topic the corpus
+        // has never seen. Cosine 0.50 with zero lexical support is not
+        // "medium confidence"; it is "these are the least unrelated passages".
+        let c = cfg(true, 0.62, 0.35);
+        assert_eq!(off_topic_verdict(Some(0.50), false, &c), Some(Band::Low));
+        assert_eq!(off_topic_verdict(Some(0.70), false, &c), Some(Band::Low));
+    }
+
+    #[test]
+    fn lexical_evidence_keeps_the_similarity_band() {
+        let c = cfg(true, 0.62, 0.35);
+        assert_eq!(off_topic_verdict(Some(0.70), true, &c), Some(Band::High));
+        assert_eq!(off_topic_verdict(Some(0.50), true, &c), Some(Band::Medium));
+        // Lexical support cannot mask a genuinely low similarity.
+        assert_eq!(off_topic_verdict(Some(0.10), true, &c), Some(Band::Low));
     }
 
     #[test]

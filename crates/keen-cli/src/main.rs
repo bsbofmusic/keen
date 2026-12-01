@@ -80,45 +80,113 @@ fn print_usage() {
 
 // ---------------------------------------------------------------- arg parsing
 
+/// Parsed flags for one verb.
+///
+/// Two rules, both learned from a real failure:
+///
+/// 1. **Every flag a verb accepts is declared.** An undeclared flag is a hard
+///    error, never a silent no-op. `keen search --collection wiki` used to parse
+///    cleanly, ignore the filter, and search all six collections — a wrong
+///    answer that looks like a right one.
+/// 2. **Repeatable flags accumulate.** `--collections a --collections b` and
+///    `--collections a,b` mean the same thing, so a caller never has to know
+///    which spelling the implementation happened to pick. `--collection` and
+///    `--collections` are aliases because `keen index` uses the singular and
+///    `keen search` the plural; making the caller remember that is a trap.
+#[derive(Debug)]
 struct Args {
-    flags: std::collections::HashMap<String, String>,
+    flags: std::collections::HashMap<String, Vec<String>>,
     switches: std::collections::HashSet<String>,
+    /// Which flags this invocation is allowed to see.
+    known: &'static [&'static str],
 }
 
+/// Flags that take no value.
+const SWITCHES: &[&str] = &["json", "explain", "force", "dry-run"];
+
 impl Args {
-    fn parse(argv: &[String]) -> Result<Self> {
-        let mut flags = std::collections::HashMap::new();
+    fn parse(argv: &[String], known: &'static [&'static str]) -> Result<Self> {
+        let _ = known;
+        let mut flags: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
         let mut switches = std::collections::HashSet::new();
         let mut i = 0usize;
         while i < argv.len() {
             let a = &argv[i];
             if !a.starts_with("--") {
-                bail!("unexpected positional argument `{a}`");
+                bail!("unexpected positional argument `{a}` (expected --flag VALUE)");
             }
-            let key = a.trim_start_matches("--").to_string();
-            if let Some((k, v)) = key.split_once('=') {
-                flags.insert(k.to_string(), v.to_string());
-                i += 1;
-                continue;
+            let raw = a.trim_start_matches("--").to_string();
+            if raw.is_empty() {
+                bail!("empty flag name");
             }
-            // A switch is a flag with no following value.
-            let known_switches = ["json", "explain", "force", "dry-run"];
-            if known_switches.contains(&key.as_str()) {
+            let (key, inline) = match raw.split_once('=') {
+                Some((k, v)) => (normalize(k).to_string(), Some(v.to_string())),
+                None => (normalize(&raw).to_string(), None),
+            };
+            if !known.contains(&key.as_str()) {
+                let mut hint = known.to_vec();
+                hint.sort_unstable();
+                bail!(
+                    "unknown flag `--{}`. This verb accepts: {}",
+                    raw,
+                    hint.iter().map(|k| format!("--{k}")).collect::<Vec<_>>().join(", ")
+                );
+            }
+            if SWITCHES.contains(&key.as_str()) {
+                if inline.is_some() {
+                    bail!("`--{key}` is a switch and takes no value");
+                }
                 switches.insert(key);
                 i += 1;
                 continue;
             }
-            let Some(val) = argv.get(i + 1) else {
-                bail!("flag --{key} requires a value");
-            };
-            flags.insert(key, val.clone());
-            i += 2;
+            match inline {
+                // `--flag=value` consumes exactly one argv entry.
+                Some(v) => {
+                    flags.entry(key).or_default().push(v);
+                    i += 1;
+                }
+                None => {
+                    let Some(v) = argv.get(i + 1) else {
+                        bail!("flag --{key} requires a value");
+                    };
+                    // A following flag is a missing value, not a value that
+                    // happens to start with `--`.
+                    if v.starts_with("--") && v.len() > 2 {
+                        bail!("flag --{key} requires a value (found `{v}`)");
+                    }
+                    flags.entry(key).or_default().push(v.clone());
+                    i += 2;
+                }
+            }
         }
-        Ok(Self { flags, switches })
+        Ok(Self { flags, switches, known })
     }
 
+    /// Last value wins. Used for single-valued flags.
     fn get(&self, key: &str) -> Option<&str> {
-        self.flags.get(key).map(|s| s.as_str())
+        self.flags.get(key).and_then(|v| v.last()).map(|s| s.as_str())
+    }
+
+    /// Every value, any spelling, split on commas. Used for list flags.
+    ///
+    /// `--collection a,b --collections c` and `--collections a --collections b`
+    /// both yield `[a, b, c]`-style sets with duplicates removed, so a repeated
+    /// or aliased flag can never silently narrow *or* silently widen a search.
+    fn list(&self, keys: &[&str]) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for keyspec in keys {
+            for v in self.flags.get(*keyspec).into_iter().flatten() {
+                for part in v.split(',') {
+                    let t = part.trim();
+                    if !t.is_empty() && !out.iter().any(|x| x == t) {
+                        out.push(t.to_string());
+                    }
+                }
+            }
+        }
+        out
     }
 
     fn get_usize(&self, key: &str, default: usize) -> usize {
@@ -130,7 +198,20 @@ impl Args {
     }
 
     fn switch(&self, key: &str) -> bool {
+        let _ = self.known;
         self.switches.contains(key)
+    }
+}
+
+/// Flag aliases that mean the same thing on every verb.
+///
+/// `collection` / `collections` / `collection(s)` all name the same set; the
+/// engine only ever wanted "which collections", so accepting every spelling is
+/// correct rather than lenient.
+fn normalize(key: &str) -> &str {
+    match key {
+        "collection" | "collections" | "collection(s)" => "collections",
+        other => other,
     }
 }
 
@@ -153,18 +234,23 @@ fn print_json(v: &Value) {
 
 // ------------------------------------------------------------------- commands
 
+/// Flags `keen index` accepts.
+const INDEX_FLAGS: &[&str] = &["config", "index-dir", "collections", "vault", "json"];
+
 fn cmd_index(argv: &[String]) -> Result<()> {
-    let args = Args::parse(argv)?;
+    let args = Args::parse(argv, INDEX_FLAGS)?;
     let (cfg, index_dir) = load_config(&args)?;
 
-    let only: Option<Vec<String>> = args.get("collection").map(|s| {
-        if s == "all" {
-            cfg.collections.iter().map(|c| c.name.clone()).collect()
-        } else {
-            s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()
-        }
-    });
-    let names = only.unwrap_or_else(|| cfg.default_collections());
+    // `all` is a keyword, not a collection name; keep it spelled the same way
+    // on every verb even though `search` has no use for it.
+    let requested = args.list(&["collections"]);
+    let names: Vec<String> = if requested.is_empty() {
+        cfg.default_collections()
+    } else if requested.iter().any(|n| n == "all") {
+        cfg.collections.iter().map(|c| c.name.clone()).collect()
+    } else {
+        requested
+    };
     if names.is_empty() {
         bail!("no collections to index");
     }
@@ -241,17 +327,21 @@ fn cmd_index(argv: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Flags `keen search` accepts. `--collection` and `--collections` are the
+/// same flag; the parser normalizes both before validation.
+const SEARCH_FLAGS: &[&str] = &[
+    "config", "index-dir", "query", "collections", "limit", "min-score",
+    "filter", "context-chunks", "rerank", "explain", "json", "lex",
+];
+
 fn cmd_search(argv: &[String]) -> Result<()> {
-    let args = Args::parse(argv)?;
+    let args = Args::parse(argv, SEARCH_FLAGS)?;
     let (cfg, index_dir) = load_config(&args)?;
     let query = args.get("query").unwrap_or("").to_string();
     if query.trim().is_empty() {
         bail!("--query is required");
     }
-    let collections: Vec<String> = args
-        .get("collections")
-        .map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
-        .unwrap_or_default();
+    let collections = args.list(&["collections"]);
 
     let rerank = match args.get("rerank") {
         Some("on") | Some("true") => Some(true),
@@ -276,8 +366,12 @@ fn cmd_search(argv: &[String]) -> Result<()> {
     Ok(())
 }
 
+const GET_FLAGS: &[&str] = &[
+    "config", "index-dir", "ids", "path", "from-line", "max-lines", "json", "collections",
+];
+
 fn cmd_get(argv: &[String]) -> Result<()> {
-    let args = Args::parse(argv)?;
+    let args = Args::parse(argv, GET_FLAGS)?;
     let (cfg, index_dir) = load_config(&args)?;
     let ids: Vec<String> = args
         .get("ids")
@@ -287,23 +381,34 @@ fn cmd_get(argv: &[String]) -> Result<()> {
     if ids.is_empty() && path.is_none() {
         bail!("either --ids or --path is required");
     }
-    let v = helpers::get(&cfg, &index_dir, ids, path);
+    let from_line = args.get_usize("from-line", 0);
+    let max_lines = args.get_usize("max-lines", 0);
+    let v = helpers::get_windowed(
+        &cfg,
+        &index_dir,
+        ids,
+        path,
+        if from_line == 0 { None } else { Some(from_line) },
+        if max_lines == 0 { None } else { Some(max_lines) },
+        &args.list(&["collections"]),
+    );
     print_json(&v);
     Ok(())
 }
 
+const MISS_FLAGS: &[&str] = &[
+    "config", "index-dir", "query", "path", "collections", "filter", "json",
+];
+
 fn cmd_miss(argv: &[String]) -> Result<()> {
-    let args = Args::parse(argv)?;
+    let args = Args::parse(argv, MISS_FLAGS)?;
     let (cfg, index_dir) = load_config(&args)?;
     let query = args.get("query").unwrap_or("");
     let path = args.get("path").unwrap_or("");
     if query.trim().is_empty() || path.trim().is_empty() {
         bail!("--query and --path are both required");
     }
-    let collections: Vec<String> = args
-        .get("collections")
-        .map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
-        .unwrap_or_default();
+    let collections = args.list(&["collections"]);
     let report = keen_core::miss::analyze(
         &cfg,
         &index_dir,
@@ -318,8 +423,10 @@ fn cmd_miss(argv: &[String]) -> Result<()> {
     Ok(())
 }
 
+const STATUS_FLAGS: &[&str] = &["config", "index-dir", "json"];
+
 fn cmd_status(argv: &[String]) -> Result<()> {
-    let args = Args::parse(argv)?;
+    let args = Args::parse(argv, STATUS_FLAGS)?;
     let (cfg, index_dir) = load_config(&args)?;
     let engine = Engine::new(&cfg, index_dir.clone());
     let stats = engine.status();
@@ -334,8 +441,10 @@ fn cmd_status(argv: &[String]) -> Result<()> {
     Ok(())
 }
 
+const DOCTOR_FLAGS: &[&str] = &["config", "index-dir", "smoke-query", "json"];
+
 fn cmd_doctor(argv: &[String]) -> Result<()> {
-    let args = Args::parse(argv)?;
+    let args = Args::parse(argv, DOCTOR_FLAGS)?;
     let (cfg, index_dir) = load_config(&args)?;
     let mut checks = Vec::new();
 
@@ -393,4 +502,101 @@ fn cmd_doctor(argv: &[String]) -> Result<()> {
         "smoke": smoke,
     }));
     Ok(())
+}
+
+#[cfg(test)]
+mod arg_tests {
+    use super::*;
+
+    fn args(v: &[&str], known: &'static [&'static str]) -> Result<Args> {
+        let owned: Vec<String> = v.iter().map(|s| s.to_string()).collect();
+        Args::parse(&owned, known)
+    }
+
+    #[test]
+    fn singular_and_plural_collection_are_the_same_flag() {
+        let a = args(&["--query", "x", "--collection", "wiki"], SEARCH_FLAGS).unwrap();
+        let b = args(&["--query", "x", "--collections", "wiki"], SEARCH_FLAGS).unwrap();
+        assert_eq!(a.list(&["collections"]), vec!["wiki".to_string()]);
+        assert_eq!(a.list(&["collections"]), b.list(&["collections"]));
+    }
+
+    #[test]
+    fn repeated_and_comma_separated_values_accumulate() {
+        let a = args(
+            &["--query", "x", "--collections", "wiki", "--collections", "brain", "--collection", "sessions"],
+            SEARCH_FLAGS,
+        )
+        .unwrap();
+        assert_eq!(a.list(&["collections"]), vec!["wiki", "brain", "sessions"]);
+        let b = args(&["--query", "x", "--collections", "wiki,brain,sessions"], SEARCH_FLAGS).unwrap();
+        assert_eq!(b.list(&["collections"]), vec!["wiki", "brain", "sessions"]);
+        // Duplicates must collapse instead of widening the request.
+        let c = args(&["--query", "x", "--collections", "wiki,wiki"], SEARCH_FLAGS).unwrap();
+        assert_eq!(c.list(&["collections"]), vec!["wiki"]);
+    }
+
+    #[test]
+    fn a_value_that_looks_like_a_flag_is_not_swallowed() {
+        // `--query --limit` must fail rather than search for the literal
+        // string "--limit" and drop the real limit.
+        assert!(args(&["--query", "--limit", "5"], SEARCH_FLAGS).is_err());
+    }
+
+    #[test]
+    fn unknown_flags_are_a_hard_error() {
+        let e = args(&["--query", "x", "--collection-name", "wiki"], SEARCH_FLAGS).unwrap_err();
+        let msg = format!("{e:#}");
+        assert!(msg.contains("unknown flag"), "{msg}");
+        assert!(msg.contains("--collections"), "the error must list what is accepted: {msg}");
+    }
+
+    #[test]
+    fn a_flag_valid_for_another_verb_is_still_unknown_here() {
+        // `--vault` belongs to `index`; `search` must not silently accept it.
+        assert!(args(&["--vault", "/tmp"], SEARCH_FLAGS).is_err());
+    }
+
+    #[test]
+    fn inline_values_parse_the_same_way() {
+        let a = args(&["--query=x", "--limit=3"], SEARCH_FLAGS).unwrap();
+        assert_eq!(a.get("query"), Some("x"));
+        assert_eq!(a.get_usize("limit", 10), 3);
+    }
+
+    #[test]
+    fn switches_take_no_value() {
+        assert!(args(&["--explain"], SEARCH_FLAGS).unwrap().switch("explain"));
+        assert!(args(&["--explain=true"], SEARCH_FLAGS).is_err());
+    }
+
+    #[test]
+    fn missing_value_is_reported_against_the_right_flag() {
+        let e = args(&["--query"], SEARCH_FLAGS).unwrap_err();
+        assert!(format!("{e:#}").contains("--query requires a value"));
+    }
+
+    #[test]
+    fn positional_arguments_are_rejected() {
+        assert!(args(&["wiki"], SEARCH_FLAGS).is_err());
+    }
+}
+
+#[cfg(test)]
+mod get_flags_tests {
+    use super::*;
+
+    #[test]
+    fn get_accepts_the_collection_alias() {
+        let owned: Vec<String> =
+            ["--path", "a.md", "--collection", "wiki"].iter().map(|s| s.to_string()).collect();
+        let a = Args::parse(&owned, GET_FLAGS).unwrap();
+        assert_eq!(a.list(&["collections"]), vec!["wiki".to_string()]);
+    }
+
+    #[test]
+    fn get_still_rejects_a_flag_it_does_not_implement() {
+        let owned: Vec<String> = ["--vault", "/tmp"].iter().map(|s| s.to_string()).collect();
+        assert!(Args::parse(&owned, GET_FLAGS).is_err());
+    }
 }

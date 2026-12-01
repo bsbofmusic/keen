@@ -350,7 +350,9 @@ pub fn default_config_path() -> PathBuf {
     if let Ok(p) = std::env::var("KEEN_CONFIG") {
         return PathBuf::from(p);
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/agent".into());
+    // Never hardcode a user directory: an unset HOME falls back to a neutral
+    // relative root, and KEEN_CONFIG / `--config` still win over it.
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
     PathBuf::from(home).join(".config/keen/config.toml")
 }
 
@@ -358,7 +360,8 @@ pub fn default_index_dir() -> PathBuf {
     if let Ok(p) = std::env::var("KEEN_INDEX_DIR") {
         return PathBuf::from(p);
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/agent".into());
+    // Same rule as `default_config_path`: no personal path baked into the binary.
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
     PathBuf::from(home).join(".local/state/keen")
 }
 

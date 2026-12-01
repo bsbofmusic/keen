@@ -8,6 +8,11 @@ pub struct Doc {
     pub path: String,
     pub title: Option<String>,
     pub body: String,
+    /// 1-based line in the original file where `body` starts.
+    ///
+    /// Chunk line numbers are relative to `body`; this is the offset that turns
+    /// them into file lines a human (or `keen get --from-line`) can use.
+    pub body_first_line: usize,
     pub frontmatter: Frontmatter,
     pub mtime: i64,
     pub size: i64,
@@ -102,6 +107,13 @@ pub struct ScoreBreakdown {
     pub title_boost: f32,
     pub tag_boost: f32,
     pub recency_boost: f32,
+    /// Where `recency_boost` got its date: `frontmatter.date`, `path`,
+    /// `frontmatter.updated` or `mtime`. `None` when decay is off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recency_date_source: Option<String>,
+    /// The literal date text that was resolved (`2022-12`, `2026-11-02`, ...).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recency_date: Option<String>,
     pub proximity_boost: f32,
     pub metadata_boost: f32,
     pub rerank: f32,
@@ -143,6 +155,14 @@ pub struct SearchResponse {
     pub hits: Vec<Hit>,
     pub notes: Vec<String>,
     pub took_ms: u128,
+    /// Absolute confidence band for the whole result set.
+    ///
+    /// Reported even when `routing` is absent: a caller who asked for no
+    /// diagnostics still has to know whether the vault answered the question or
+    /// merely returned its nearest neighbours. `low` on an empty `hits` array is
+    /// an answer — "the corpus does not cover this" — not a failure.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub off_topic: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub routing: Option<Routing>,
 }

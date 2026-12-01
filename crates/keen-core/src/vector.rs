@@ -27,6 +27,20 @@ pub fn encode_expr(dims: usize, quant: &str) -> String {
     }
 }
 
+/// SQL expression that re-materialises a vector that is *already stored* in the
+/// column's own encoding, reading `source` (a blob column or a `?n` placeholder).
+///
+/// sqlite-vec reads a bare blob as float32, so `VALUES(?1, ?2)` fails on an
+/// `int8[N]` column with "expected to be of type int8, but a float32 vector was
+/// provided". Copying a stored vector therefore has to name its type explicitly.
+/// `quant` picks the constructor that matches the column: `int8[N]` or `bit[N]`.
+pub fn stored_expr_for(quant: &str, source: &str) -> String {
+    match quant {
+        "bit" => format!("vec_bit({source})"),
+        _ => format!("vec_int8({source})"),
+    }
+}
+
 /// Insert or replace a vector for `rowid`.
 pub fn put(conn: &Connection, rowid: i64, blob: &[u8], dims: usize, quant: &str) -> Result<()> {
     let expr = encode_expr(dims, quant);

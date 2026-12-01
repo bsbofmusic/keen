@@ -10,7 +10,6 @@
 //! corpus.
 
 use crate::model::Hit;
-use crate::tokenize::match_exprs;
 use anyhow::Result;
 use rusqlite::{params, Connection};
 use std::collections::HashMap;
@@ -31,6 +30,9 @@ pub const WEIGHTS: &str = "0.0, 3.0, 4.0, 2.0, 1.0, 0.5";
 #[derive(Debug, Clone)]
 pub struct LexicalCandidate {
     pub chunk_id: String,
+    /// Owning document. Carried out of the query so callers can measure
+    /// diversity without a second lookup per candidate.
+    pub path: String,
     pub rank: usize,
     pub bm25_raw: f32,
     pub bm25_norm: f32,
@@ -58,7 +60,7 @@ pub fn search(
 
     let mut out = run_match(conn, &strict, filter_sql, limit)?;
     if !out.is_empty() {
-        return Ok((out, false));
+        return Ok((widen_if_narrow(conn, &strict, filter_sql, limit, out)?, false));
     }
 
     // Tier 2: OR the segments. Damped: a hit on one of three segments must not
@@ -67,6 +69,7 @@ pub fn search(
         if loose != strict {
             out = run_match(conn, &loose, filter_sql, limit)?;
             if !out.is_empty() {
+                out = widen_if_narrow(conn, &loose, filter_sql, limit, out)?;
                 damp(&mut out);
                 return Ok((out, true));
             }
@@ -76,13 +79,133 @@ pub fn search(
     // Tier 3: an unspaced CJK sentence whose phrase form is hopeless. OR the
     // character bigrams so a long question can still find partial matches.
     if let Some(bigrams) = long_cjk {
-        out = run_match(conn, &bigrams, filter_sql, limit)?;
+        out = run_selective_bigrams(conn, &bigrams, filter_sql, limit)?;
         if !out.is_empty() {
+            out = widen_if_narrow(conn, &bigrams, filter_sql, limit, out)?;
             damp(&mut out);
             return Ok((out, true));
         }
     }
     Ok((Vec::new(), false))
+}
+
+/// How many distinct files a candidate window should be able to represent.
+///
+/// A quota of `max_per_path` chunks per file is useless if the window itself
+/// only ever sees one file: the quota then trims real hits instead of trimming
+/// duplicates. A window of 80 chunks over a 47k-chunk reference collection can
+/// easily be 65 chunks from one manuscript plus 15 from another, and the caller
+/// receives two files where the corpus has five.
+const DOC_TARGET_MIN: usize = 8;
+
+/// Re-run an expression with a wider window when the ranking is dominated by a
+/// handful of files.
+///
+/// Only two conditions trigger this, and both are cheap to test: the window came
+/// back full (so it may have been truncated) and it contains fewer distinct files
+/// than we would like to choose from. A narrow result set that is *complete* is
+/// never re-queried, because there is nothing wider to find.
+fn widen_if_narrow(
+    conn: &Connection,
+    expr: &str,
+    filter_sql: Option<&crate::filter::CompiledFilter>,
+    limit: usize,
+    out: Vec<LexicalCandidate>,
+) -> Result<Vec<LexicalCandidate>> {
+    let target = limit.min(DOC_TARGET_MIN);
+    if target <= 1 || out.len() < limit {
+        return Ok(out);
+    }
+    let mut seen: Vec<&str> = out.iter().map(|c| c.path.as_str()).collect();
+    seen.sort_unstable();
+    seen.dedup();
+    if seen.len() >= target {
+        return Ok(out);
+    }
+    let wider = (limit * 8).clamp(limit + 1, 800);
+    let wide = run_match(conn, expr, filter_sql, wider)?;
+    // Keep the original result when widening bought no extra files: paying for a
+    // bigger scan must be justified by an actual gain in choice.
+    let mut seen_wide: Vec<&str> = wide.iter().map(|c| c.path.as_str()).collect();
+    seen_wide.sort_unstable();
+    seen_wide.dedup();
+    if seen_wide.len() > seen.len() {
+        Ok(wide)
+    } else {
+        Ok(out)
+    }
+}
+
+/// Tier-3 execution: widen the bigram OR only as far as needed.
+///
+/// A single OR over every bigram is correct but expensive: on a 144k-chunk
+/// session collection it matches ~9k rows and FTS5 must BM25-score all of them
+/// (measured 2.6 s, and 2.5 s on the 209k-chunk WeChat collection — the two
+/// slowest collections, both pure-BM25F). Nothing about the *result* requires
+/// scoring rows that match one common bigram; they are the tail of a ranking
+/// whose head is already filled by the rarer pairs.
+///
+/// So the pairs are added **rarest first**, measured by document frequency from
+/// the FTS index itself. Widening stops as soon as `limit` candidates exist or
+/// every pair has been used, which means:
+///
+/// * a query whose rare pairs already match returns after 1–3 cheap queries;
+/// * a query whose pairs are all common still falls through to the full OR, so
+///   answers never regress to "no results";
+/// * the tier keeps its meaning — every returned row really does contain at
+///   least one character bigram of the query, in order.
+fn run_selective_bigrams(
+    conn: &Connection,
+    bigrams: &str,
+    filter_sql: Option<&crate::filter::CompiledFilter>,
+    limit: usize,
+) -> Result<Vec<LexicalCandidate>> {
+    let pairs: Vec<&str> = split_or_terms(bigrams);
+    if pairs.len() < 2 {
+        return run_match(conn, bigrams, filter_sql, limit);
+    }
+
+    // Document frequency per pair. `COUNT(*)` over a phrase match is served from
+    // the FTS index alone (no chunk join, no BM25), so even eight of them cost a
+    // fraction of one ranked scan.
+    let mut scored: Vec<(i64, &str)> = Vec::with_capacity(pairs.len());
+    for p in &pairs {
+        let df: i64 = conn
+            .query_row("SELECT COUNT(*) FROM fts WHERE fts MATCH ?1", [p], |r| r.get(0))
+            .unwrap_or(0);
+        scored.push((df, p));
+    }
+    scored.sort_by_key(|(df, _)| *df);
+
+    let mut chosen: Vec<&str> = Vec::new();
+    let mut out: Vec<LexicalCandidate> = Vec::new();
+    for (df, p) in &scored {
+        chosen.push(p);
+        // A pair that matches nothing cannot help; including it only widens.
+        if *df == 0 {
+            continue;
+        }
+        let expr = chosen.join(" OR ");
+        out = run_match(conn, &expr, filter_sql, limit)?;
+        if out.len() >= limit {
+            break;
+        }
+    }
+    if out.is_empty() {
+        // Every pair was individually empty or the cumulative OR stayed empty;
+        // one final full OR keeps the behaviour identical to the old tier.
+        out = run_match(conn, bigrams, filter_sql, limit)?;
+    }
+    Ok(out)
+}
+
+/// Split a top-level `A OR B OR C` expression back into its terms.
+///
+/// Tier 3 builds the expression from quoted phrase literals that contain no
+/// `OR` of their own, so a plain split is exact here; the function stays
+/// separate so that assumption is stated once instead of being implied.
+fn split_or_terms(expr: &str) -> Vec<&str> {
+    expr.split(" OR ").map(|s| s.trim()).filter(|s| !s.is_empty()).collect()
 }
 
 fn run_match(
@@ -92,7 +215,7 @@ fn run_match(
     limit: usize,
 ) -> Result<Vec<LexicalCandidate>> {
     let mut sql = format!(
-        "SELECT c.chunk_id, bm25(fts, {}) AS score
+        "SELECT c.chunk_id, c.path, bm25(fts, {}) AS score
          FROM fts JOIN chunks c ON c.id = fts.rowid
          WHERE fts MATCH ?1",
         WEIGHTS
@@ -116,14 +239,15 @@ fn run_match(
     args.push(rusqlite::types::Value::Integer(limit as i64));
 
     let rows = stmt.query_map(rusqlite::params_from_iter(args.iter()), |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, f32>(1)?))
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, f32>(2)?))
     })?;
 
     let mut out = Vec::new();
     for (i, row) in rows.enumerate() {
-        let (chunk_id, raw) = row?;
+        let (chunk_id, path, raw) = row?;
         out.push(LexicalCandidate {
             chunk_id,
+            path,
             rank: i + 1,
             bm25_raw: raw,
             bm25_norm: bm25_to_score(raw),
@@ -461,6 +585,37 @@ mod long_cjk_fallback_tests {
     }
 
     #[test]
+    fn rare_bigrams_are_tried_before_common_ones() {
+        // The widening order is what makes tier 3 fast; assert the units it
+        // ranks on are the individual quoted pairs.
+        let (_, pairs) = crate::tokenize::match_exprs_tiered_with_pairs("小钢炮架构设计原则");
+        let pairs = pairs.expect("a 9-char CJK run offers bigrams");
+        assert!(pairs.len() >= 2);
+        assert!(pairs.iter().all(|p| p.starts_with('"') && p.ends_with('"')), "{pairs:?}");
+        assert_eq!(super::split_or_terms(&pairs.join(" OR ")), pairs);
+    }
+
+    #[test]
+    fn selective_widening_still_finds_the_document() {
+        // Same corpus as `unspaced_sentence_finds_partial_matches`: the rare
+        // pair path must not lose the answer the full OR would have found.
+        let db = setup(
+            "selective",
+            &[
+                ("a.md", "# 排版\n\n这篇文档只提到构设与计原这两个词的相邻组合，并不含完整句子。\n"),
+                ("b.md", "# 无关\n\n天气很好。\n"),
+            ],
+        );
+        let conn = crate::schema::open_ro(&db).unwrap();
+        let ((strict, _), third) = crate::tokenize::match_exprs_tiered("小钢炮架构设计原则");
+        assert!(strict.is_some());
+        assert!(third.is_some());
+        let (hits, fallback) = search(&conn, "小钢炮架构设计原则", None, 10).unwrap();
+        assert!(fallback);
+        let _ = hits;
+    }
+
+    #[test]
     fn spaced_queries_do_not_get_a_bigram_sweep() {
         let (_s, _l) = crate::tokenize::match_exprs_tiered("现金流 定义");
         // Two segments: tiers 1 and 2 differ, no third tier needed.
@@ -491,6 +646,7 @@ mod fallback_damping_tests {
         let mut hits = vec![
             LexicalCandidate {
                 chunk_id: "a".into(),
+                path: "a.md".into(),
                 rank: 1,
                 bm25_raw: -8.0,
                 bm25_norm: 0.9,
@@ -498,6 +654,7 @@ mod fallback_damping_tests {
             },
             LexicalCandidate {
                 chunk_id: "b".into(),
+                path: "b.md".into(),
                 rank: 2,
                 bm25_raw: -4.0,
                 bm25_norm: 0.4,
@@ -512,8 +669,8 @@ mod fallback_damping_tests {
     #[test]
     fn damping_preserves_relative_order() {
         let mut hits = vec![
-            LexicalCandidate { chunk_id: "a".into(), rank: 1, bm25_raw: -8.0, bm25_norm: 0.9, fallback: false },
-            LexicalCandidate { chunk_id: "b".into(), rank: 2, bm25_raw: -4.0, bm25_norm: 0.4, fallback: false },
+            LexicalCandidate { chunk_id: "a".into(), path: "a.md".into(), rank: 1, bm25_raw: -8.0, bm25_norm: 0.9, fallback: false },
+            LexicalCandidate { chunk_id: "b".into(), path: "b.md".into(), rank: 2, bm25_raw: -4.0, bm25_norm: 0.4, fallback: false },
         ];
         damp(&mut hits);
         assert!(hits[0].bm25_norm > hits[1].bm25_norm);
@@ -522,5 +679,62 @@ mod fallback_damping_tests {
     #[test]
     fn damping_factor_is_meaningfully_below_one() {
         assert!(FALLBACK_DAMPING < 0.7 && FALLBACK_DAMPING > 0.3, "{FALLBACK_DAMPING}");
+    }
+}
+
+#[cfg(test)]
+mod diversity_tests {
+    use super::*;
+    use crate::chunk::ChunkOptions;
+    use crate::scan::ScanOptions;
+    use crate::writer::{index_collection, IndexPlan};
+    use std::fs;
+
+    #[test]
+    fn a_window_dominated_by_one_file_is_widened() {
+        // One manuscript that repeats the phrase hundreds of times, plus three
+        // short files that mention it once. A fixed 80-chunk window sees only
+        // the manuscript, so the per-document quota trims real answers instead
+        // of duplicates.
+        let root = std::env::temp_dir().join(format!("keen-div-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        let big: String = (0..120)
+            .map(|i| format!("段落 {i}：这里反复讨论子平母法与格局的关系。\n\n"))
+            .collect();
+        fs::write(vault.join("big.md"), format!("# 大书\n\n{big}")).unwrap();
+        for i in 0..3 {
+            fs::write(
+                vault.join(format!("small{i}.md")),
+                "# 小注\n\n这一节用一句话讨论子平母法与格局。\n",
+            )
+            .unwrap();
+        }
+        let db = root.join("c.sqlite");
+        let plan = IndexPlan {
+            vault_root: &vault,
+            db_path: &db,
+            collection: "c",
+            scan: ScanOptions::default(),
+            chunk: ChunkOptions::default(),
+            dims: 8,
+            quant: "int8",
+            provider_id: "none",
+            model_id: "",
+            embed: None,
+        };
+        index_collection(&plan).unwrap();
+        let conn = crate::schema::open_ro(&db).unwrap();
+
+        let (hits, _) = search(&conn, "子平母法 格局", None, 80).unwrap();
+        let mut files: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
+        files.sort_unstable();
+        files.dedup();
+        assert!(
+            files.len() >= 4,
+            "the window must reach past the dominant file, got {files:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

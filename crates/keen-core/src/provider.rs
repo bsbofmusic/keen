@@ -19,6 +19,45 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 use serde_json::json;
 
+/// Cap on an embeddings response body.
+///
+/// 32 MiB covers a `batch_size=64` reply from a 3072-dim f32 model with an order
+/// of magnitude to spare; the limit exists so a mis-routed endpoint returning a
+/// huge HTML error page cannot exhaust memory.
+const MAX_EMBED_BODY: u64 = 32 * 1024 * 1024;
+/// Cap on a rerank response body: one score per candidate, so 8 MiB is ample.
+const MAX_RERANK_BODY: u64 = 8 * 1024 * 1024;
+
+/// Build a ureq 3 agent with the configured timeout and environment proxy.
+///
+/// `ureq` 3 reads `ALL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY` only when asked,
+/// so we ask explicitly when one is set: an operator behind a corporate proxy
+/// gets working requests without keen inventing its own proxy configuration,
+/// and a host with no proxy variables behaves exactly as before.
+fn http_agent(timeout: std::time::Duration) -> ureq::Agent {
+    let mut config = ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .user_agent(concat!("keen/", env!("CARGO_PKG_VERSION")));
+    if let Some(proxy) = ureq::Proxy::try_from_env() {
+        config = config.proxy(Some(proxy));
+    }
+    config.build().into()
+}
+
+/// Turn a ureq error into the same message shape the rest of the engine uses.
+///
+/// A non-2xx status is not an `Err(ureq::Error)` the way it was in ureq 2: by
+/// default 3.x returns the response and only `StatusCode` for the explicit
+/// non-success configuration. Reading the body of a `StatusCode` error is
+/// therefore impossible here, so the status alone is reported; callers already
+/// treat a failed call as a degradation note rather than a fatal error.
+fn http_error(err: &ureq::Error, stage: &str) -> anyhow::Error {
+    match err {
+        ureq::Error::StatusCode(code) => anyhow!("{stage} HTTP {code}"),
+        other => anyhow!("{stage} transport: {other}"),
+    }
+}
+
 pub struct Embedder {
     base_url: String,
     model: String,
@@ -81,6 +120,15 @@ impl Embedder {
     /// Native output dimension, used to validate responses.
     pub fn native_dims(&self) -> usize {
         self.dims
+    }
+
+    /// The effective query-instruction template, `None` when the switch is off.
+    ///
+    /// The query cache keys on this rather than on the rendered text: an empty
+    /// template and a disabled feature both render to the raw query, and a
+    /// vector produced under one must not be served for the other.
+    pub fn instruction_template(&self) -> Option<&str> {
+        self.instruction.as_deref()
     }
 
     /// Embed documents. No instruction prefix is applied: the model card states
@@ -155,28 +203,19 @@ impl Embedder {
     }
 
     fn post_json(&self, url: &str, body: &serde_json::Value) -> Result<Vec<u8>> {
-        let agent = ureq::AgentBuilder::new()
-            .timeout(self.timeout)
-            .build();
-        let mut req = agent.post(url).set("Content-Type", "application/json");
+        let agent = http_agent(self.timeout);
+        let mut req = agent.post(url).header("Content-Type", "application/json");
         if let Some(k) = &self.api_key {
-            req = req.set("Authorization", &format!("Bearer {k}"));
+            req = req.header("Authorization", &format!("Bearer {k}"));
         }
-        let resp = req.send_string(&body.to_string());
-        match resp {
-            Ok(r) => {
-                let mut buf = Vec::new();
-                r.into_reader()
-                    .take(32 * 1024 * 1024)
-                    .read_to_end(&mut buf)
-                    .context("read embeddings body")?;
-                Ok(buf)
-            }
-            Err(ureq::Error::Status(code, r)) => {
-                let body = r.into_string().unwrap_or_default();
-                Err(anyhow!("HTTP {code}: {}", body.chars().take(300).collect::<String>()))
-            }
-            Err(e) => Err(anyhow!("transport: {e}")),
+        match req.send_json(body) {
+            Ok(mut r) => Ok(r
+                .body_mut()
+                .with_config()
+                .limit(MAX_EMBED_BODY)
+                .read_to_vec()
+                .context("read embeddings body")?),
+            Err(e) => Err(http_error(&e, "embeddings")),
         }
     }
 }
@@ -233,26 +272,19 @@ impl RerankerClient {
             "top_n": documents.len(),
             "return_documents": false,
         });
-        let agent = ureq::AgentBuilder::new().timeout(self.timeout).build();
-        let mut req = agent.post(&url).set("Content-Type", "application/json");
+        let agent = http_agent(self.timeout);
+        let mut req = agent.post(&url).header("Content-Type", "application/json");
         if let Some(k) = &self.api_key {
-            req = req.set("Authorization", &format!("Bearer {k}"));
+            req = req.header("Authorization", &format!("Bearer {k}"));
         }
-        let resp = req.send_string(&body.to_string());
-        let bytes = match resp {
-            Ok(r) => {
-                let mut buf = Vec::new();
-                r.into_reader()
-                    .take(8 * 1024 * 1024)
-                    .read_to_end(&mut buf)
-                    .context("read rerank body")?;
-                buf
-            }
-            Err(ureq::Error::Status(code, r)) => {
-                let body = r.into_string().unwrap_or_default();
-                bail!("rerank HTTP {code}: {}", body.chars().take(300).collect::<String>())
-            }
-            Err(e) => bail!("rerank transport: {e}"),
+        let bytes = match req.send_json(&body) {
+            Ok(mut r) => r
+                .body_mut()
+                .with_config()
+                .limit(MAX_RERANK_BODY)
+                .read_to_vec()
+                .context("read rerank body")?,
+            Err(e) => return Err(http_error(&e, "rerank")),
         };
         let parsed: RerankResponse =
             serde_json::from_slice(&bytes).with_context(|| "parse rerank response")?;
@@ -266,7 +298,6 @@ impl RerankerClient {
     }
 }
 
-use std::io::Read;
 
 /// Join a base URL and an endpoint path with exactly one slash.
 fn normalize_path(p: &str, fallback: &str) -> String {

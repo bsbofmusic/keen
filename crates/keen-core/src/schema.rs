@@ -18,9 +18,13 @@ static VEC_INIT: Once = Once::new();
 
 fn register_sqlite_vec() {
     VEC_INIT.call_once(|| unsafe {
+        // `libsqlite3-sys 0.40` (rusqlite 0.43) widens `pzErrMsg` to
+        // `*mut *mut c_char`. The extra layer of mutability is a bindgen
+        // correction, not an ABI change: the callback still receives the
+        // same three pointers.
         type AutoExt = unsafe extern "C" fn(
             *mut rusqlite::ffi::sqlite3,
-            *mut *const i8,
+            *mut *mut std::ffi::c_char,
             *const rusqlite::ffi::sqlite3_api_routines,
         ) -> i32;
         let f = std::mem::transmute::<*const (), AutoExt>(

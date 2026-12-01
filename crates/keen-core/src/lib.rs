@@ -7,6 +7,7 @@
 pub mod autocut;
 pub mod chunk;
 pub mod config;
+pub mod dates;
 pub mod filter;
 pub mod fuse;
 pub mod lexical;

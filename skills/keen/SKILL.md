@@ -127,6 +127,7 @@ Read `notes[]` before trusting a thin or empty result:
 | `collection_not_built:<coll>` | no SQLite file yet | `keen index --collection <coll>` |
 | `collection_not_embedded:<coll>` | built, but `embed = true` with no vectors | re-index with a provider, or accept BM25 |
 | `vector_sparse:<n> hits` | vector arm returned almost nothing | usually means the index was built without embeddings |
+| `chunks` > `vectors` in `keen status` | that many chunks hold no stored vector yet (fresh text, or an interrupted embed pass) | `keen index --collection <coll>` closes the gap; unchanged chunks never re-embed |
 | `autocut:<n>` | the score curve fell off a cliff and `n` tail hits were dropped | expected; lower `limit` or raise `autocut_ratio` only if recall suffers |
 | `rerank_disabled_by_request` | the caller forced `rerank: false` | informational, not an error |
 | `query_cache_hit` | the query embedding came from the LRU cache | informational; a stale cache entry is impossible (key includes model and dims) |
@@ -134,6 +135,13 @@ Read `notes[]` before trusting a thin or empty result:
 `--explain` also gives `routing.alpha`: `0.0` means pure BM25 (no provider, or an
 exact-intent query), higher values mean more vector weight. Rerank skip shows up
 as `rerank_skipped` / `rerank_skip_reason` when the margin bypass fired.
+
+Reuse is content-addressed and type-exact. Editing a note rewrites only the
+chunks whose text changed: unchanged chunks keep their stored `int8` vector
+(`chunks_reused == total - 1` for a one-chunk edit) and only the new text is
+embedded. Since v0.1.1 a failed vector write is an index error instead of a
+silent `reused`, so "reported as reused but the vector arm never returns it" is
+a bug to report, not a setting to tune.
 
 ## Hard rules
 
