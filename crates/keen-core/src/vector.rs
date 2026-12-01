@@ -21,8 +21,7 @@ pub fn encode_expr(dims: usize, quant: &str) -> String {
     let sliced = format!("vec_normalize(vec_slice(vec_f32(?{{BLOB}}), 0, {dims}))");
     match quant {
         "int8" => format!("vec_quantize_int8({sliced}, 'unit')"),
-        // `f32` still goes through the int8 column when the table was created
-        // for int8; callers must keep table width and quantization in sync.
+        // `f32` is stored as-is in a `float[N]` column (`schema::vec_column_type`).
         _ => sliced,
     }
 }
@@ -33,10 +32,10 @@ pub fn encode_expr(dims: usize, quant: &str) -> String {
 /// sqlite-vec reads a bare blob as float32, so `VALUES(?1, ?2)` fails on an
 /// `int8[N]` column with "expected to be of type int8, but a float32 vector was
 /// provided". Copying a stored vector therefore has to name its type explicitly.
-/// `quant` picks the constructor that matches the column: `int8[N]` or `bit[N]`.
+/// `quant` picks the constructor that matches the column: `int8[N]` or `float[N]`.
 pub fn stored_expr_for(quant: &str, source: &str) -> String {
     match quant {
-        "bit" => format!("vec_bit({source})"),
+        "f32" => format!("vec_f32({source})"),
         _ => format!("vec_int8({source})"),
     }
 }
@@ -200,7 +199,7 @@ mod tests {
     #[test]
     fn put_and_knn_roundtrip_through_int8() {
         let p = tmpdb("rt");
-        let conn = open_rw(&p, 8).unwrap();
+        let conn = open_rw(&p, 8, "int8").unwrap();
         // Two orthogonal-ish vectors; the query matches the first.
         let a = vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         let b = vec![0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
@@ -210,6 +209,27 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].0, 1, "exact match must rank first: {hits:?}");
         assert!(hits[0].1 < hits[1].1);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn f32_quantization_writes_reuses_and_searches() {
+        let p = tmpdb("f32");
+        let conn = open_rw(&p, 8, "f32").unwrap();
+        let a = vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let b = vec![0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        assert_eq!(write_embeddings(&conn, 8, "f32", &[(1, a.clone()), (2, b)]).unwrap(), 2);
+        // The reuse path copies a stored vector in its own encoding.
+        let n = conn
+            .execute(
+                &format!("INSERT INTO vec(rowid, embedding) SELECT 3, {} FROM vec WHERE rowid = 1", stored_expr_for("f32", "embedding")),
+                [],
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+        let hits = knn(&conn, &a, 8, "f32", 3).unwrap();
+        assert_eq!(hits.len(), 3);
+        assert!(hits[0].1 < 1e-5 && hits[1].1 < 1e-5, "{hits:?}");
         let _ = std::fs::remove_file(&p);
     }
 

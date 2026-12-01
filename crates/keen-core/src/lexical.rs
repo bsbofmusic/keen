@@ -222,13 +222,14 @@ fn run_match(
     );
     if let Some(f) = filter_sql {
         sql.push_str(" AND (");
-        sql.push_str(&f.sql);
+        // `?1` is the MATCH expression, so the filter's own `?N` move up by one.
+        sql.push_str(&f.sql_at(1));
         sql.push(')');
     }
     sql.push_str(" ORDER BY score ASC LIMIT ?2");
 
-    // Filter args are numbered from 2 because ?1 is the MATCH expression, so
-    // the LIMIT placeholder must come after them.
+    // Filter args are bound from ?2 (`sql_at(1)` above) because ?1 is the
+    // MATCH expression, so the LIMIT placeholder must come after them.
     let mut args: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::Text(expr.to_string())];
     if let Some(f) = filter_sql {
         args.extend(f.args.iter().cloned());
@@ -479,7 +480,7 @@ mod weight_alignment_tests {
     fn weight_count_matches_physical_column_count() {
         let p = std::env::temp_dir().join(format!("keen-wa-{}.sqlite", std::process::id()));
         let _ = std::fs::remove_file(&p);
-        let conn = crate::schema::open_rw(&p, 8).unwrap();
+        let conn = crate::schema::open_rw(&p, 8, "int8").unwrap();
         let cols: Vec<String> = {
             let mut stmt = conn.prepare("PRAGMA table_info(fts)").unwrap();
             let rows = stmt.query_map([], |r| r.get::<_, String>(1)).unwrap();
@@ -501,7 +502,7 @@ mod weight_alignment_tests {
     fn title_beats_body_mention() {
         let p = std::env::temp_dir().join(format!("keen-tb-{}.sqlite", std::process::id()));
         let _ = std::fs::remove_file(&p);
-        let conn = crate::schema::open_rw(&p, 8).unwrap();
+        let conn = crate::schema::open_rw(&p, 8, "int8").unwrap();
         conn.execute(
             "INSERT INTO chunks(chunk_id, path, seq, line_start, line_end, heading, meta_json, text, text_hash)
              VALUES('c1','concepts/复利.md',0,1,5,'复利','{}','复利是长期滚动增长的机制','h1')",

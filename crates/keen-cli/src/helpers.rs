@@ -1,15 +1,158 @@
 //! Shared tool helpers used by both the CLI verbs and the MCP tools.
+//!
+//! Every range check lives here once, so `keen search --limit 0` and
+//! `keen_search {"limit": 0}` fail with the same reason instead of one surface
+//! clamping and the other erroring.
 
+use anyhow::{anyhow, bail, Context, Result};
 use keen_core::config::Config;
+use keen_core::model::CollectionStats;
+use keen_core::search::{Engine, MAX_LEX_HINTS};
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-/// Fetch chunk text by ids or by path window. One implementation, called from
-/// `keen get` and from the `keen_get` MCP tool.
-/// `from_line` / `max_lines` window the *text* returned for a path lookup, not
-/// the set of chunks: chunk boundaries come from the index and must not move.
-/// They exist because a caller reading a 5,000-line manuscript to find one
-/// paragraph otherwise pays for the whole file in its context window.
+/// Largest `limit` a search may ask for.
+pub const MAX_LIMIT: usize = 50;
+/// Largest `context_chunks` a search may ask for.
+pub const MAX_CONTEXT_CHUNKS: usize = 3;
+/// Most distinct chunk ids one `get` may fetch.
+pub const MAX_GET_IDS: usize = 50;
+/// Largest line window one `get` may return.
+pub const MAX_WINDOW_LINES: usize = 2000;
+/// Window size when only `from_line` is given.
+pub const DEFAULT_WINDOW_LINES: usize = 400;
+/// Vector column width for a collection that never stores a vector.
+///
+/// The schema always creates a `vec0` table and the profile hash includes its
+/// width, so a collection indexed without an embedder still needs some width;
+/// 8 keeps the empty table tiny.
+pub const PLACEHOLDER_DIMS: usize = 8;
+
+/// Range checks shared by `keen search` and the `keen_search` tool.
+pub fn validate_search(limit: usize, context_chunks: usize, min_score: f32, lex: &[String]) -> Result<()> {
+    if !(1..=MAX_LIMIT).contains(&limit) {
+        bail!("limit must be between 1 and {MAX_LIMIT}, got {limit}");
+    }
+    if context_chunks > MAX_CONTEXT_CHUNKS {
+        bail!("context_chunks must be between 0 and {MAX_CONTEXT_CHUNKS}, got {context_chunks}");
+    }
+    if !min_score.is_finite() || !(0.0..=1.0).contains(&min_score) {
+        bail!("min_score must be between 0.0 and 1.0, got {min_score}");
+    }
+    if lex.len() > MAX_LEX_HINTS {
+        bail!("at most {MAX_LEX_HINTS} lex hints are allowed, got {}", lex.len());
+    }
+    Ok(())
+}
+
+/// Checks shared by `keen get` and the `keen_get` tool. Returns the ids
+/// deduplicated in first-seen order.
+pub fn validate_get(
+    ids: Vec<String>,
+    path: Option<&str>,
+    from_line: Option<usize>,
+    max_lines: Option<usize>,
+) -> Result<Vec<String>> {
+    let mut unique: Vec<String> = Vec::new();
+    for id in ids {
+        let id = id.trim();
+        if !id.is_empty() && !unique.iter().any(|u| u == id) {
+            unique.push(id.to_string());
+        }
+    }
+    let has_path = path.is_some_and(|p| !p.trim().is_empty());
+    if unique.is_empty() && !has_path {
+        bail!("either ids or path is required");
+    }
+    if !unique.is_empty() && has_path {
+        bail!("pass either ids or path, not both");
+    }
+    if !unique.is_empty() && (from_line.is_some() || max_lines.is_some()) {
+        bail!("from_line/max_lines apply to path lookups only");
+    }
+    if unique.len() > MAX_GET_IDS {
+        bail!("at most {MAX_GET_IDS} distinct ids are allowed, got {}", unique.len());
+    }
+    if from_line == Some(0) {
+        bail!("from_line must be >= 1, got 0");
+    }
+    if let Some(n) = max_lines {
+        if !(1..=MAX_WINDOW_LINES).contains(&n) {
+            bail!("max_lines must be between 1 and {MAX_WINDOW_LINES}, got {n}");
+        }
+    }
+    Ok(unique)
+}
+
+/// Vector width to create a collection with.
+///
+/// Offline mode (`[provider] kind = "none"`) and `embed = false` collections
+/// store no vectors, so a missing dimension is not an error for them.
+pub fn storage_dims(configured: usize, embeds: bool, name: &str) -> Result<usize> {
+    if configured > 0 {
+        return Ok(configured);
+    }
+    if !embeds {
+        return Ok(PLACEHOLDER_DIMS);
+    }
+    bail!(
+        "collection `{name}` resolves to 0 dimensions: set provider.native_dims \
+         or collection.mrl_dimensions"
+    )
+}
+
+/// One `doctor` check for one collection. A collection that is missing or
+/// unreadable fails, with the action that fixes it.
+pub fn collection_check(s: &CollectionStats) -> Value {
+    let (ok, detail) = if let Some(err) = &s.error {
+        (false, format!("unreadable: {err}"))
+    } else if s.stale {
+        (false, format!("not built: run keen index --collection {}", s.name))
+    } else {
+        (
+            s.chunks > 0,
+            format!(
+                "docs={} chunks={} vectors={} built_at={}",
+                s.docs, s.chunks, s.vectors, s.built_at
+            ),
+        )
+    };
+    json!({ "component": format!("collection:{}", s.name), "ok": ok, "detail": detail })
+}
+
+/// The collections a `get` reads, in config order. Empty means every
+/// configured collection; an unknown name is an error.
+fn selected<'c>(cfg: &'c Config, index_dir: &Path, requested: &[String]) -> Result<Vec<&'c keen_core::config::Collection>> {
+    if !requested.is_empty() {
+        Engine::new(cfg, index_dir.to_path_buf()).resolve_collections(requested)?;
+    }
+    Ok(cfg
+        .collections
+        .iter()
+        .filter(|c| requested.is_empty() || requested.iter().any(|n| n == &c.name))
+        .collect())
+}
+
+fn db_path(index_dir: &Path, name: &str) -> PathBuf {
+    index_dir.join("collections").join(format!("{name}.sqlite"))
+}
+
+fn names(cs: &[&keen_core::config::Collection]) -> String {
+    if cs.is_empty() {
+        return "no collections".into();
+    }
+    cs.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ")
+}
+
+/// Fetch chunk text by ids or by path, optionally as an exact line window of
+/// the source file. One implementation, called from `keen get` and from the
+/// `keen_get` MCP tool. Callers run [`validate_get`] first.
+///
+/// A window reads the file itself rather than slicing chunks: chunks overlap
+/// and their text is trimmed, so stitching them repeated lines and reported
+/// approximate line numbers. The window exists because a caller reading a
+/// 5,000-line manuscript to find one paragraph otherwise pays for the whole
+/// file in its context window.
 pub fn get_windowed(
     cfg: &Config,
     index_dir: &PathBuf,
@@ -18,96 +161,162 @@ pub fn get_windowed(
     from_line: Option<usize>,
     max_lines: Option<usize>,
     collections: &[String],
-) -> Value {
-    let mut v = get(cfg, index_dir, ids, path, collections);
-    let (Some(from), _) = (from_line, ()) else { return v };
-    let from = from.max(1);
-    let until = max_lines.map(|n| from.saturating_add(n.saturating_sub(1)));
-    let mut kept = Vec::new();
-    for chunk in v.get_mut("chunks").and_then(|c| c.as_array_mut()).into_iter().flatten() {
-        let ls = chunk["line_start"].as_u64().unwrap_or(0) as usize;
-        let le = chunk["line_end"].as_u64().unwrap_or(0) as usize;
-        // Drop chunks that end before the window opens, or start after it closes.
-        if le < from || until.is_some_and(|u| ls > u) {
-            continue;
-        }
-        if let Some(text) = chunk["text"].as_str() {
-            let lines: Vec<&str> = text.split_inclusive('\n').collect();
-            // Trim to the intersection of [from, until] and this chunk's range.
-            let lo = from.saturating_sub(ls);
-            let hi = until.map(|u| u.saturating_sub(ls)).unwrap_or_else(|| lines.len().saturating_sub(1));
-            if lo < lines.len() && hi >= lo {
-                let slice: String = lines[lo..=hi.min(lines.len() - 1)].concat();
-                chunk["text"] = json!(slice);
-            }
-        }
-        kept.push(chunk.clone());
+) -> Result<Value> {
+    if from_line.is_none() && max_lines.is_none() {
+        return get(cfg, index_dir, ids, path, collections);
     }
-    v["chunks"] = json!(kept);
-    v["window"] = json!({ "from_line": from, "max_lines": max_lines });
-    v
+    // Cheap, and keeps a direct caller from reaching the slicing below with a
+    // zero-sized or id-based window.
+    validate_get(ids, path, from_line, max_lines)?;
+    let Some(rel) = path else { bail!("either ids or path is required") };
+    let from = from_line.unwrap_or(1).max(1);
+    let max = max_lines.unwrap_or(DEFAULT_WINDOW_LINES);
+    let cs = selected(cfg, index_dir, collections)?;
+    let (c, indexed_hash) = find_document(index_dir, &cs, rel)?;
+
+    let root = Path::new(&c.path)
+        .canonicalize()
+        .with_context(|| format!("collection `{}` root {}", c.name, c.path))?;
+    let file = Path::new(&c.path)
+        .join(rel)
+        .canonicalize()
+        .with_context(|| format!("source file of `{rel}` in collection `{}`", c.name))?;
+    // Indexed paths come from a scan of the root, but a symlink swapped in
+    // since then must not turn `get` into a reader of arbitrary files.
+    if !file.starts_with(&root) || !file.is_file() {
+        bail!("`{rel}` does not resolve to a file inside collection `{}`", c.name);
+    }
+    let size = std::fs::metadata(&file).with_context(|| format!("stat {}", file.display()))?.len();
+    if size > keen_core::writer::MAX_DOC_BYTES {
+        bail!("`{rel}` is {size} bytes, above the {} byte limit", keen_core::writer::MAX_DOC_BYTES);
+    }
+    let bytes = std::fs::read(&file).with_context(|| format!("read {}", file.display()))?;
+    let raw = String::from_utf8(bytes).map_err(|_| anyhow!("`{rel}` is not valid UTF-8"))?;
+    let stale = keen_core::parse::parse_document(rel, &raw, 0, 0).doc_hash != indexed_hash;
+
+    let body = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    // Split on `\n` only, so a CRLF file keeps its `\r`; a final newline does
+    // not start another line.
+    let mut lines: Vec<&str> = if body.is_empty() { Vec::new() } else { body.split('\n').collect() };
+    if body.ends_with('\n') {
+        lines.pop();
+    }
+    let total = lines.len();
+    if from > total {
+        bail!("from_line {from} is past the end of `{rel}` ({total} lines)");
+    }
+    let end = from.saturating_add(max - 1).min(total);
+    let text = lines[from - 1..end].join("\n");
+    Ok(json!({
+        "ok": true,
+        "path": rel,
+        "collection": c.name,
+        "chunks": [{ "collection": c.name, "line_start": from, "line_end": end, "text": text }],
+        "window": {
+            "from_line": from,
+            "max_lines": max,
+            "line_start": from,
+            "line_end": end,
+            "total_lines": total,
+        },
+        "stale": stale,
+    }))
 }
 
-/// Fetch chunk text by ids or by path window. One implementation, called from
-/// `keen get` and from the `keen_get` MCP tool.
+/// The first selected collection holding `rel` as an active document, with
+/// the indexed `doc_hash`. Only an exact path match counts: this lookup is the
+/// guard that keeps `get` from reading anything that is not an indexed note.
+fn find_document<'c>(
+    index_dir: &Path,
+    cs: &[&'c keen_core::config::Collection],
+    rel: &str,
+) -> Result<(&'c keen_core::config::Collection, String)> {
+    let mut unreadable = Vec::new();
+    for c in cs {
+        let db = db_path(index_dir, &c.name);
+        if !db.exists() {
+            continue;
+        }
+        let found = keen_core::schema::open_ro(&db).and_then(|conn| {
+            use rusqlite::OptionalExtension;
+            Ok(conn
+                .query_row(
+                    "SELECT doc_hash FROM docs WHERE path = ?1 AND active = 1",
+                    [rel],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?)
+        });
+        match found {
+            Ok(Some(hash)) => return Ok((c, hash)),
+            Ok(None) => {}
+            Err(e) => unreadable.push(format!("{}: {e:#}", c.name)),
+        }
+    }
+    let mut msg = format!("not_found: `{rel}` is not an indexed document in {}", names(cs));
+    if !unreadable.is_empty() {
+        msg.push_str(&format!(" (unreadable: {})", unreadable.join("; ")));
+    }
+    Err(anyhow!(msg))
+}
+
+/// Fetch indexed chunk text by ids or by path.
 pub fn get(
     cfg: &Config,
     index_dir: &PathBuf,
     ids: Vec<String>,
     path: Option<&str>,
     collections: &[String],
-) -> Value {
+) -> Result<Value> {
+    // An explicit collection list is a restriction, not a hint: reading a
+    // path from a collection the caller excluded would make `--collections`
+    // meaningless for the one verb that returns document text.
+    let cs = selected(cfg, index_dir, collections)?;
+
+    if let Some(p) = path {
+        let (c, _) = find_document(index_dir, &cs, p)?;
+        let conn = keen_core::schema::open_ro(&db_path(index_dir, &c.name))?;
+        let mut stmt = conn.prepare(
+            "SELECT seq, line_start, line_end, heading, text FROM chunks
+             WHERE path = ?1 ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map([p], |r| {
+            Ok(json!({
+                "seq": r.get::<_, i64>(0)?,
+                "line_start": r.get::<_, i64>(1)?,
+                "line_end": r.get::<_, i64>(2)?,
+                "heading": r.get::<_, Option<String>>(3)?,
+                "text": r.get::<_, String>(4)?,
+                "collection": c.name,
+            }))
+        })?;
+        let chunks = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        return Ok(json!({ "ok": true, "path": p, "collection": c.name, "chunks": chunks }));
+    }
+
+    let ids = validate_get(ids, None, None, None)?;
     let mut chunks = Vec::new();
-    for c in &cfg.collections {
-        // An explicit collection list is a restriction, not a hint: reading a
-        // path from a collection the caller excluded would make `--collections`
-        // meaningless for the one verb that returns document text.
-        if !collections.is_empty() && !collections.iter().any(|n| n == &c.name) {
-            continue;
-        }
-        let db = index_dir.join("collections").join(format!("{}.sqlite", c.name));
+    let mut found: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for c in &cs {
+        let db = db_path(index_dir, &c.name);
         if !db.exists() {
             continue;
         }
-        let Ok(conn) = keen_core::schema::open_ro(&db) else { continue };
-        if let Some(p) = path {
-            let mut stmt = match conn.prepare(
-                "SELECT seq, line_start, line_end, heading, text FROM chunks
-                 WHERE path = ?1 ORDER BY seq ASC",
-            ) {
-                Ok(s) => s,
-                Err(_) => continue,
-            };
-            let rows = stmt.query_map([p], |r| {
-                Ok(json!({
-                    "seq": r.get::<_, i64>(0)?,
-                    "line_start": r.get::<_, i64>(1)?,
-                    "line_end": r.get::<_, i64>(2)?,
-                    "heading": r.get::<_, Option<String>>(3)?,
-                    "text": r.get::<_, String>(4)?,
-                    "collection": c.name,
-                }))
-            });
-            if let Ok(rows) = rows {
-                for row in rows.flatten() {
-                    chunks.push(row);
-                }
-            }
-            if !chunks.is_empty() {
-                return json!({ "ok": true, "path": p, "chunks": chunks });
-            }
-            continue;
-        }
+        let conn = keen_core::schema::open_ro(&db)
+            .with_context(|| format!("collection `{}`", c.name))?;
+        let mut stmt = conn.prepare(
+            "SELECT c.path, d.title, c.heading, c.line_start, c.line_end, c.text
+             FROM chunks c LEFT JOIN docs d ON d.path = c.path WHERE c.chunk_id = ?1",
+        )?;
         for id in &ids {
-            let row: Option<(String, Option<String>, Option<String>, i64, i64, String)> = conn
-                .query_row(
-                    "SELECT c.path, d.title, c.heading, c.line_start, c.line_end, c.text
-                     FROM chunks c LEFT JOIN docs d ON d.path = c.path WHERE c.chunk_id = ?1",
-                    [id.as_str()],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
-                )
-                .ok();
+            use rusqlite::OptionalExtension;
+            let row: Option<(String, Option<String>, Option<String>, i64, i64, String)> = stmt
+                .query_row([id.as_str()], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+                })
+                .optional()?;
             if let Some((p, title, heading, ls, le, text)) = row {
+                found.insert(id.clone());
                 chunks.push(json!({
                     "chunk_id": id,
                     "collection": c.name,
@@ -121,82 +330,78 @@ pub fn get(
             }
         }
     }
-    json!({
+    let missing_ids: Vec<&String> = ids.iter().filter(|id| !found.contains(*id)).collect();
+    if found.is_empty() {
+        bail!("not_found: none of the {} requested id(s) exists in {}", ids.len(), names(&cs));
+    }
+    Ok(json!({
         "ok": true,
         "chunks": chunks,
-        "missing": if path.is_some() { 0 } else { ids.len().saturating_sub(chunks.len()) },
-    })
+        "missing": missing_ids.len(),
+        "missing_ids": missing_ids,
+    }))
 }
 
 /// List frontmatter keys and their most common values in a collection.
-pub fn metadata(cfg: &Config, index_dir: &PathBuf, args: &Value) -> Value {
-    let name = args.get("collection").and_then(|v| v.as_str()).unwrap_or("");
-    let only_key = args.get("key").and_then(|v| v.as_str());
-    let Some(_c) = cfg.collection(name) else {
-        return json!({ "ok": false, "error": format!("unknown collection `{name}`") });
-    };
-    let db = index_dir.join("collections").join(format!("{name}.sqlite"));
-    if !db.exists() {
-        return json!({ "ok": false, "error": format!("collection `{name}` is not built") });
+/// Counts are documents, not chunks: every chunk of a note carries the same
+/// `meta_json`, so counting rows made long notes look like many notes.
+pub fn metadata(cfg: &Config, index_dir: &PathBuf, args: &Value) -> Result<Value> {
+    let name = args.get("collection").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+    if name.is_empty() {
+        bail!("collection is required");
     }
-    let Ok(conn) = keen_core::schema::open_ro(&db) else {
-        return json!({ "ok": false, "error": "cannot open collection" });
-    };
+    let only_key = args.get("key").and_then(|v| v.as_str());
+    Engine::new(cfg, index_dir.clone()).resolve_collections(&[name.to_string()])?;
+    let db = db_path(index_dir, name);
+    if !db.exists() {
+        bail!("collection `{name}` is not built: run keen index --collection {name}");
+    }
+    let conn = keen_core::schema::open_ro(&db).with_context(|| format!("collection `{name}`"))?;
 
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     let mut counts: HashMap<String, HashMap<String, usize>> = HashMap::new();
-    let mut stmt = match conn.prepare("SELECT meta_json FROM chunks") {
-        Ok(s) => s,
-        Err(e) => return json!({ "ok": false, "error": format!("{e:#}") }),
-    };
-    let rows = stmt.query_map([], |r| r.get::<_, String>(0));
-    if let Ok(rows) = rows {
-        for mj in rows.flatten() {
-            let Ok(v) = serde_json::from_str::<Value>(&mj) else { continue };
-            if let Some(obj) = v.as_object() {
-                for (k, val) in obj {
-                    if matches!(k.as_str(), "extra") {
-                        if let Some(arr) = val.as_array() {
-                            for pair in arr {
-                                if let Some(p) = pair.as_array() {
-                                    if let (Some(pk), Some(pv)) = (p.first(), p.get(1)) {
-                                        if let (Some(pk), Some(pv)) = (pk.as_str(), pv.as_str()) {
-                                            *counts
-                                                .entry(pk.to_string())
-                                                .or_default()
-                                                .entry(pv.to_string())
-                                                .or_insert(0) += 1;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    if let Some(s) = val.as_str() {
-                        *counts.entry(k.clone()).or_default().entry(s.to_string()).or_insert(0) += 1;
-                    }
-                    if let Some(a) = val.as_array() {
-                        for e in a {
-                            if let Some(s) = e.as_str() {
-                                *counts.entry(k.clone()).or_default().entry(s.to_string()).or_insert(0) += 1;
-                            }
+    // SQLite takes the bare column from the row that holds MIN(seq).
+    let mut stmt = conn.prepare("SELECT meta_json, MIN(seq) FROM chunks GROUP BY path")?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    let mut documents = 0usize;
+    for mj in rows {
+        let mj = mj?;
+        documents += 1;
+        let Ok(v) = serde_json::from_str::<Value>(&mj) else { continue };
+        let Some(obj) = v.as_object() else { continue };
+        let mut pairs: HashSet<(String, String)> = HashSet::new();
+        for (k, val) in obj {
+            if k == "extra" {
+                for pair in val.as_array().into_iter().flatten() {
+                    if let Some([pk, pv]) = pair.as_array().map(|p| p.as_slice()) {
+                        if let (Some(pk), Some(pv)) = (pk.as_str(), pv.as_str()) {
+                            pairs.insert((pk.to_string(), pv.to_string()));
                         }
                     }
                 }
+                continue;
             }
+            if let Some(s) = val.as_str() {
+                pairs.insert((k.clone(), s.to_string()));
+            }
+            for e in val.as_array().into_iter().flatten() {
+                if let Some(s) = e.as_str() {
+                    pairs.insert((k.clone(), s.to_string()));
+                }
+            }
+        }
+        for (k, v) in pairs {
+            *counts.entry(k).or_default().entry(v).or_insert(0) += 1;
         }
     }
 
     let mut out = serde_json::Map::new();
     for (k, vals) in counts {
-        if let Some(want) = only_key {
-            if k != want {
-                continue;
-            }
+        if only_key.is_some_and(|want| k != want) {
+            continue;
         }
         let mut top: Vec<(String, usize)> = vals.into_iter().collect();
-        top.sort_by(|a, b| b.1.cmp(&a.1));
+        top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         top.truncate(20);
         out.insert(
             k,
@@ -206,5 +411,273 @@ pub fn metadata(cfg: &Config, index_dir: &PathBuf, args: &Value) -> Value {
                 .collect::<Vec<_>>()),
         );
     }
-    json!({ "ok": true, "collection": name, "fields": out })
+    Ok(json!({ "ok": true, "collection": name, "documents": documents, "fields": out }))
+}
+
+/// Test fixtures shared by the CLI and MCP tests: a temp vault, an offline
+/// config pointing at it, and an index built through the real writer.
+#[cfg(test)]
+pub(crate) mod testutil {
+    use keen_core::chunk::ChunkOptions;
+    use keen_core::config::Config;
+    use keen_core::writer::{index_collection, IndexPlan};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    pub struct Fixture {
+        pub root: PathBuf,
+        pub vault: PathBuf,
+        pub index_dir: PathBuf,
+        pub config_path: PathBuf,
+        pub cfg: Config,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// A vault with `files`, one offline collection `wiki` over it, and an
+    /// optional second, never-built collection `empty`. Not indexed yet.
+    pub fn fixture(tag: &str, files: &[(&str, &str)], with_unbuilt: bool) -> Fixture {
+        let root = std::env::temp_dir().join(format!(
+            "keen-cli-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        let index_dir = root.join("index");
+        std::fs::create_dir_all(&vault).unwrap();
+        for (rel, body) in files {
+            let p = vault.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, body).unwrap();
+        }
+        let mut toml = format!(
+            "[provider]\nkind = \"none\"\n\n[[collections]]\nname = \"wiki\"\npath = \"{}\"\ninclude_by_default = true\n",
+            vault.display()
+        );
+        if with_unbuilt {
+            let other = root.join("other");
+            std::fs::create_dir_all(&other).unwrap();
+            toml.push_str(&format!("\n[[collections]]\nname = \"empty\"\npath = \"{}\"\n", other.display()));
+        }
+        let config_path = root.join("config.toml");
+        std::fs::write(&config_path, toml).unwrap();
+        let cfg = Config::load(&config_path).unwrap();
+        Fixture { root, vault, index_dir, config_path, cfg }
+    }
+
+    /// Index `wiki` with small, heavily overlapping chunks.
+    pub fn index(f: &Fixture) {
+        let db = f.index_dir.join("collections").join("wiki.sqlite");
+        let plan = IndexPlan {
+            vault_root: Path::new(&f.vault),
+            db_path: &db,
+            collection: "wiki",
+            scan: Default::default(),
+            chunk: ChunkOptions { target_chars: 80, overlap_chars: 30, min_chars: 10, breadcrumbs: true },
+            dims: 8,
+            quant: "int8",
+            provider_id: "none",
+            model_id: "",
+            embed: None,
+        };
+        let r = index_collection(&plan).unwrap();
+        assert_eq!(r.errors, 0, "{:?}", r.first_error);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testutil::{fixture, index};
+    use super::*;
+
+    fn lines_doc(n: usize) -> String {
+        (1..=n).map(|i| format!("line {i:03} alpha beta gamma\n")).collect()
+    }
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn search_ranges_are_enforced() {
+        assert!(validate_search(1, 0, 0.0, &[]).is_ok());
+        assert!(validate_search(50, 3, 1.0, &s(&["a"; 8])).is_ok());
+        for (limit, ctx, min, lex, want) in [
+            (0, 1, 0.0, 0, "limit"),
+            (51, 1, 0.0, 0, "limit"),
+            (10, 4, 0.0, 0, "context_chunks"),
+            (10, 1, 2.0, 0, "min_score"),
+            (10, 1, -0.1, 0, "min_score"),
+            (10, 1, f32::NAN, 0, "min_score"),
+            (10, 1, 0.0, 9, "lex"),
+        ] {
+            let e = validate_search(limit, ctx, min, &vec!["x".to_string(); lex]).unwrap_err();
+            assert!(format!("{e:#}").contains(want), "{want}: {e:#}");
+        }
+    }
+
+    #[test]
+    fn get_ranges_are_enforced() {
+        let ids = validate_get(s(&["a", "b", "a", " "]), None, None, None).unwrap();
+        assert_eq!(ids, s(&["a", "b"]));
+        // 60 ids that collapse to 50 distinct ones are fine.
+        let many: Vec<String> = (0..60).map(|i| format!("ck_{}", i % 50)).collect();
+        assert_eq!(validate_get(many, None, None, None).unwrap().len(), 50);
+        let too_many: Vec<String> = (0..51).map(|i| format!("ck_{i}")).collect();
+        assert!(validate_get(too_many, None, None, None).is_err());
+        assert!(validate_get(vec![], Some("a.md"), Some(0), None).is_err());
+        assert!(validate_get(vec![], Some("a.md"), None, Some(0)).is_err());
+        assert!(validate_get(vec![], Some("a.md"), None, Some(2001)).is_err());
+        assert!(validate_get(vec![], Some("a.md"), Some(1), Some(2000)).is_ok());
+        let e = validate_get(s(&["a"]), None, Some(1), None).unwrap_err();
+        assert!(format!("{e:#}").contains("path lookups only"));
+        assert!(validate_get(vec![], None, None, None).is_err());
+        assert!(validate_get(s(&["a"]), Some("a.md"), None, None).is_err());
+    }
+
+    #[test]
+    fn offline_collections_get_placeholder_dims() {
+        assert_eq!(storage_dims(0, false, "wiki").unwrap(), PLACEHOLDER_DIMS);
+        assert_eq!(storage_dims(512, false, "wiki").unwrap(), 512);
+        assert_eq!(storage_dims(512, true, "wiki").unwrap(), 512);
+        let e = storage_dims(0, true, "wiki").unwrap_err();
+        assert!(format!("{e:#}").contains("0 dimensions"), "{e:#}");
+    }
+
+    #[test]
+    fn window_over_overlapping_chunks_returns_exact_unique_lines() {
+        let doc = lines_doc(40);
+        let f = fixture("window", &[("notes/long.md", &doc)], false);
+        index(&f);
+
+        // The fixture must really produce overlapping chunks, or this test
+        // proves nothing about de-duplication.
+        let plain = get(&f.cfg, &f.index_dir, vec![], Some("notes/long.md"), &[]).unwrap();
+        let spans: usize = plain["chunks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| (c["line_end"].as_u64().unwrap() - c["line_start"].as_u64().unwrap() + 1) as usize)
+            .sum();
+        assert!(spans > 40, "chunks must overlap, spans={spans}");
+
+        let file_lines: Vec<&str> = doc.lines().collect();
+        let v = get_windowed(&f.cfg, &f.index_dir, vec![], Some("notes/long.md"), Some(1), Some(2000), &[]).unwrap();
+        let chunks = v["chunks"].as_array().unwrap();
+        assert_eq!(chunks.len(), 1, "{v}");
+        let text = chunks[0]["text"].as_str().unwrap();
+        assert_eq!(text.lines().collect::<Vec<_>>(), file_lines);
+        assert_eq!(v["window"]["total_lines"], 40);
+        assert_eq!(v["window"]["line_end"], 40);
+        assert_eq!(v["stale"], false);
+        assert_eq!(v["collection"], "wiki");
+
+        let v = get_windowed(&f.cfg, &f.index_dir, vec![], Some("notes/long.md"), Some(7), Some(5), &[]).unwrap();
+        let text = v["chunks"][0]["text"].as_str().unwrap();
+        assert_eq!(text.lines().collect::<Vec<_>>(), file_lines[6..11].to_vec());
+        assert_eq!(v["chunks"][0]["line_start"], 7);
+        assert_eq!(v["chunks"][0]["line_end"], 11);
+
+        // Only max_lines: from defaults to 1. Only from_line: clipped at EOF.
+        let v = get_windowed(&f.cfg, &f.index_dir, vec![], Some("notes/long.md"), None, Some(3), &[]).unwrap();
+        assert_eq!(v["chunks"][0]["text"].as_str().unwrap().lines().count(), 3);
+        assert_eq!(v["window"]["from_line"], 1);
+        let v = get_windowed(&f.cfg, &f.index_dir, vec![], Some("notes/long.md"), Some(38), None, &[]).unwrap();
+        assert_eq!(v["window"]["max_lines"], DEFAULT_WINDOW_LINES);
+        assert_eq!(v["chunks"][0]["text"].as_str().unwrap().lines().collect::<Vec<_>>(), file_lines[37..].to_vec());
+
+        let e = get_windowed(&f.cfg, &f.index_dir, vec![], Some("notes/long.md"), Some(41), None, &[]).unwrap_err();
+        assert!(format!("{e:#}").contains("past the end"), "{e:#}");
+
+        // A changed source file is reported, and the window shows the new text.
+        std::fs::write(f.vault.join("notes/long.md"), lines_doc(41)).unwrap();
+        let v = get_windowed(&f.cfg, &f.index_dir, vec![], Some("notes/long.md"), Some(41), Some(1), &[]).unwrap();
+        assert_eq!(v["stale"], true);
+        assert_eq!(v["chunks"][0]["text"], "line 041 alpha beta gamma");
+    }
+
+    #[test]
+    fn crlf_lines_keep_their_endings() {
+        let f = fixture("crlf", &[("a.md", "one\r\ntwo\r\nthree\r\n")], false);
+        index(&f);
+        let v = get_windowed(&f.cfg, &f.index_dir, vec![], Some("a.md"), Some(1), Some(2), &[]).unwrap();
+        assert_eq!(v["chunks"][0]["text"], "one\r\ntwo\r");
+        assert_eq!(v["window"]["total_lines"], 3);
+    }
+
+    #[test]
+    fn paths_that_are_not_indexed_documents_are_not_found() {
+        let f = fixture("notfound", &[("a.md", "# A\n\nhello world\n")], false);
+        index(&f);
+        for p in ["nope.md", "../../etc/passwd", "/etc/passwd", "./a.md"] {
+            for window in [None, Some(1)] {
+                let e = get_windowed(&f.cfg, &f.index_dir, vec![], Some(p), window, None, &[]).unwrap_err();
+                let msg = format!("{e:#}");
+                assert!(msg.starts_with("not_found:") && msg.contains("wiki"), "{p}: {msg}");
+            }
+        }
+        assert!(get(&f.cfg, &f.index_dir, vec![], Some("a.md"), &[]).is_ok());
+    }
+
+    #[test]
+    fn unknown_collections_are_rejected_by_get() {
+        let f = fixture("unknowncol", &[("a.md", "# A\n\nhello world\n")], false);
+        index(&f);
+        let e = get_windowed(&f.cfg, &f.index_dir, vec![], Some("a.md"), None, None, &s(&["nosuch"])).unwrap_err();
+        assert!(format!("{e:#}").contains("unknown collection `nosuch`"), "{e:#}");
+        assert!(get(&f.cfg, &f.index_dir, vec![], Some("a.md"), &s(&["wiki"])).is_ok());
+    }
+
+    #[test]
+    fn ids_report_partial_and_total_misses() {
+        let f = fixture("ids", &[("a.md", &lines_doc(10))], false);
+        index(&f);
+        let plain = get(&f.cfg, &f.index_dir, vec![], Some("a.md"), &[]).unwrap();
+        let conn = keen_core::schema::open_ro(&f.index_dir.join("collections/wiki.sqlite")).unwrap();
+        let id: String = conn
+            .query_row("SELECT chunk_id FROM chunks WHERE path = 'a.md' ORDER BY seq LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert!(plain["chunks"].as_array().unwrap().len() > 1);
+
+        let v = get(&f.cfg, &f.index_dir, vec![id.clone(), id.clone(), "ck_nope".into()], None, &[]).unwrap();
+        assert_eq!(v["chunks"].as_array().unwrap().len(), 1, "duplicates collapse: {v}");
+        assert_eq!(v["missing"], 1);
+        assert_eq!(v["missing_ids"], json!(["ck_nope"]));
+
+        let e = get(&f.cfg, &f.index_dir, s(&["ck_nope"]), None, &[]).unwrap_err();
+        assert!(format!("{e:#}").starts_with("not_found:"), "{e:#}");
+    }
+
+    #[test]
+    fn metadata_counts_documents_and_rejects_bad_collections() {
+        let long = format!("---\ntags: [rust, cli]\nstatus: stable\n---\n{}", lines_doc(30));
+        let f = fixture(
+            "meta",
+            &[("long.md", &long), ("short.md", "---\ntags: [rust]\n---\n# S\n\nshort note body here\n")],
+            true,
+        );
+        index(&f);
+        let v = metadata(&f.cfg, &f.index_dir, &json!({ "collection": "wiki" })).unwrap();
+        assert_eq!(v["documents"], 2, "{v}");
+        let tags = v["fields"]["tags"].as_array().unwrap();
+        assert_eq!(tags[0], json!({ "value": "rust", "count": 2 }), "{v}");
+        assert_eq!(v["fields"]["status"][0]["count"], 1, "{v}");
+
+        let only = metadata(&f.cfg, &f.index_dir, &json!({ "collection": "wiki", "key": "status" })).unwrap();
+        assert_eq!(only["fields"].as_object().unwrap().len(), 1);
+
+        let e = metadata(&f.cfg, &f.index_dir, &json!({})).unwrap_err();
+        assert!(format!("{e:#}").contains("collection is required"));
+        let e = metadata(&f.cfg, &f.index_dir, &json!({ "collection": "nosuch" })).unwrap_err();
+        assert!(format!("{e:#}").contains("unknown collection `nosuch` (configured: wiki, empty)"), "{e:#}");
+        let e = metadata(&f.cfg, &f.index_dir, &json!({ "collection": "empty" })).unwrap_err();
+        assert!(format!("{e:#}").contains("not built"), "{e:#}");
+    }
 }

@@ -111,49 +111,99 @@ fn collect_breaks(body: &str) -> (Vec<Break>, Vec<usize>) {
     (breaks, heading_starts)
 }
 
-/// The heading path ("A > B > C") in effect at byte `pos`.
-fn heading_at(body: &str, pos: usize) -> Option<String> {
-    let mut stack: Vec<(usize, String)> = Vec::new();
-    let mut offset = 0usize;
-    for line in body.split_inclusive('\n') {
-        // A chunk starting exactly at a heading must inherit that heading, so
-        // the boundary is inclusive: process the line covering `pos` too.
-        if offset > pos {
-            break;
-        }
-        offset += line.len();
-        let t = line.trim_start();
-        if let Some(rest) = t.strip_prefix('#') {
-            let level = 1 + rest.chars().take_while(|c| *c == '#').count();
-            let text = rest.trim_start_matches('#').trim();
-            if text.is_empty() || !(1..=6).contains(&level) {
-                continue;
-            }
-            while stack.last().map(|(l, _)| *l >= level).unwrap_or(false) {
-                stack.pop();
-            }
-            stack.push((level, text.to_string()));
-        }
-    }
-    if stack.is_empty() {
-        None
-    } else {
-        Some(
-            stack
-                .iter()
-                .map(|(_, t)| t.as_str())
-                .collect::<Vec<_>>()
-                .join(" > "),
-        )
-    }
+/// One heading line that changes the heading stack.
+///
+/// The stack is stored as a parent-pointer tree instead of a string snapshot
+/// per heading: a snapshot repeats every ancestor's text, which turns a long
+/// top-level heading followed by many subheadings into quadratic memory.
+struct HeadingNode<'a> {
+    /// Byte offset of the start of the heading's line.
+    line_start: usize,
+    level: usize,
+    text: &'a str,
+    /// Index (into `BodyIndex::headings`) of the stack entry below this one.
+    parent: Option<usize>,
 }
 
-fn line_of(body: &str, byte: usize) -> usize {
-    body.as_bytes()[..byte.min(body.len())]
-        .iter()
-        .filter(|b| **b == b'\n')
-        .count()
-        + 1
+/// Lookup tables built once per body, so that every chunk's line numbers and
+/// heading path cost O(log n) instead of a rescan from byte 0. Rescanning made
+/// indexing quadratic in document size (4 MiB took ~50 s).
+struct BodyIndex<'a> {
+    len: usize,
+    /// Byte offset of every '\n', ascending.
+    newlines: Vec<usize>,
+    /// Every heading the stack walk pushes, in body order (strictly ascending
+    /// `line_start`).
+    headings: Vec<HeadingNode<'a>>,
+}
+
+impl<'a> BodyIndex<'a> {
+    fn new(body: &'a str) -> Self {
+        let newlines = body
+            .bytes()
+            .enumerate()
+            .filter(|(_, b)| *b == b'\n')
+            .map(|(i, _)| i)
+            .collect();
+
+        // The heading rules are deliberately the historical ones (stored rows
+        // depend on them): any line whose trim_start begins with '#' is a
+        // candidate, code fences are NOT respected, and a line is skipped when
+        // its text is empty or its level exceeds 6.
+        let mut headings: Vec<HeadingNode<'a>> = Vec::new();
+        let mut top: Option<usize> = None;
+        let mut offset = 0usize;
+        for line in body.split_inclusive('\n') {
+            let line_start = offset;
+            offset += line.len();
+            let t = line.trim_start();
+            if let Some(rest) = t.strip_prefix('#') {
+                let level = 1 + rest.chars().take_while(|c| *c == '#').count();
+                let text = rest.trim_start_matches('#').trim();
+                if text.is_empty() || !(1..=6).contains(&level) {
+                    continue;
+                }
+                while let Some(i) = top {
+                    if headings[i].level >= level {
+                        top = headings[i].parent;
+                    } else {
+                        break;
+                    }
+                }
+                headings.push(HeadingNode { line_start, level, text, parent: top });
+                top = Some(headings.len() - 1);
+            }
+        }
+        Self { len: body.len(), newlines, headings }
+    }
+
+    /// The heading path ("A > B > C") in effect at byte `pos`.
+    ///
+    /// A chunk starting exactly at a heading must inherit that heading, so the
+    /// boundary is inclusive: every line whose start offset is `<= pos` counts.
+    fn heading_at(&self, pos: usize) -> Option<String> {
+        let n = self.headings.partition_point(|h| h.line_start <= pos);
+        let mut cur = n.checked_sub(1)?;
+        // Levels strictly increase up the stack and are capped at 6.
+        let mut parts: Vec<&str> = Vec::with_capacity(6);
+        loop {
+            let h = &self.headings[cur];
+            parts.push(h.text);
+            match h.parent {
+                Some(p) => cur = p,
+                None => break,
+            }
+        }
+        parts.reverse();
+        Some(parts.join(" > "))
+    }
+
+    /// 1-based line number of byte `byte`: the number of '\n' bytes in
+    /// `body[..min(byte, len)]`, plus one.
+    fn line_of(&self, byte: usize) -> usize {
+        let end = byte.min(self.len);
+        self.newlines.partition_point(|&p| p < end) + 1
+    }
 }
 
 /// Split a document body into chunks.
@@ -176,6 +226,7 @@ pub fn chunk_body_for(path: &str, body: &str, opts: ChunkOptions) -> Vec<Chunk> 
     let nchars = offsets.len() - 1;
 
     let (breaks, _) = collect_breaks(body);
+    let index = BodyIndex::new(body);
 
     let mut chunks = Vec::new();
     let mut start_char = 0usize;
@@ -187,14 +238,19 @@ pub fn chunk_body_for(path: &str, body: &str, opts: ChunkOptions) -> Vec<Chunk> 
         let window_byte = offsets[window_char];
 
         if window_char >= nchars {
-            emit(body, path, start_byte, body.len(), seq, &mut chunks);
+            emit(body, &index, path, start_byte, body.len(), seq, &mut chunks);
             break;
         }
 
         // Best break within (start_byte, window_byte], decayed by squared
-        // distance from the window edge, measured in characters.
+        // distance from the window edge, measured in characters. `breaks` is
+        // strictly ascending by byte (every line is non-empty), so the window
+        // is a contiguous slice; filtering the whole list per chunk was
+        // quadratic. Iteration order is unchanged, so ties resolve the same.
+        let lo = breaks.partition_point(|b| b.byte <= start_byte);
+        let hi = breaks.partition_point(|b| b.byte <= window_byte);
         let mut best: Option<(usize, f32)> = None;
-        for b in breaks.iter().filter(|b| b.byte > start_byte && b.byte <= window_byte) {
+        for b in &breaks[lo..hi] {
             let break_char = match offsets.binary_search(&b.byte) {
                 Ok(i) => i,
                 Err(_) => continue, // not on a char boundary: cannot happen for a line end
@@ -219,7 +275,7 @@ pub fn chunk_body_for(path: &str, body: &str, opts: ChunkOptions) -> Vec<Chunk> 
         // would swallow the entire rest of the document into one chunk.
         let remaining = nchars - cut_char;
         if remaining > 0 && remaining < opts.min_chars {
-            emit(body, path, start_byte, body.len(), seq, &mut chunks);
+            emit(body, &index, path, start_byte, body.len(), seq, &mut chunks);
             break;
         }
         if cut_char.saturating_sub(start_char) < opts.min_chars {
@@ -228,7 +284,7 @@ pub fn chunk_body_for(path: &str, body: &str, opts: ChunkOptions) -> Vec<Chunk> 
             continue;
         }
 
-        emit(body, path, start_byte, cut_byte, seq, &mut chunks);
+        emit(body, &index, path, start_byte, cut_byte, seq, &mut chunks);
         seq += 1;
 
         let next_char = cut_char.saturating_sub(overlap).max(start_char + 1);
@@ -236,18 +292,26 @@ pub fn chunk_body_for(path: &str, body: &str, opts: ChunkOptions) -> Vec<Chunk> 
     }
 
     if chunks.is_empty() && !body.trim().is_empty() {
-        emit(body, path, 0, body.len(), 0, &mut chunks);
+        emit(body, &index, path, 0, body.len(), 0, &mut chunks);
     }
     chunks
 }
 
-fn emit(body: &str, path: &str, start: usize, end: usize, seq: usize, out: &mut Vec<Chunk>) {
+fn emit(
+    body: &str,
+    index: &BodyIndex<'_>,
+    path: &str,
+    start: usize,
+    end: usize,
+    seq: usize,
+    out: &mut Vec<Chunk>,
+) {
     let slice = &body[start..end];
     let text = slice.trim();
     if text.is_empty() {
         return;
     }
-    let heading = heading_at(body, start);
+    let heading = index.heading_at(start);
     let text_hash = {
         let mut h = Sha256::new();
         h.update(text.as_bytes());
@@ -265,8 +329,8 @@ fn emit(body: &str, path: &str, start: usize, end: usize, seq: usize, out: &mut 
             &sha256_hex(format!("{path}\u{0}{seq}\u{0}{text_hash}").as_bytes())[..24]
         ),
         seq,
-        line_start: line_of(body, start),
-        line_end: line_of(body, end),
+        line_start: index.line_of(start),
+        line_end: index.line_of(end),
         heading,
         text: text.to_string(),
         text_hash,
@@ -480,5 +544,436 @@ mod chunk_id_uniqueness {
         let a = chunk_body_for("x.md", body, ChunkOptions::default());
         let b = chunk_body_for("x.md", body, ChunkOptions::default());
         assert_eq!(a[0].chunk_id, b[0].chunk_id);
+    }
+}
+
+#[cfg(test)]
+mod linear_index_oracle {
+    //! `BodyIndex` must reproduce the historical per-chunk rescans exactly:
+    //! stored rows (line numbers, headings, ids, hashes) depend on them, and any
+    //! drift would force a re-index of every collection. The reference below is
+    //! the pre-index implementation, kept verbatim, quirks included.
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    // ---- Reference implementation (quadratic; verbatim pre-index code) ----
+
+    fn heading_at_ref(body: &str, pos: usize) -> Option<String> {
+        let mut stack: Vec<(usize, String)> = Vec::new();
+        let mut offset = 0usize;
+        for line in body.split_inclusive('\n') {
+            if offset > pos {
+                break;
+            }
+            offset += line.len();
+            let t = line.trim_start();
+            if let Some(rest) = t.strip_prefix('#') {
+                let level = 1 + rest.chars().take_while(|c| *c == '#').count();
+                let text = rest.trim_start_matches('#').trim();
+                if text.is_empty() || !(1..=6).contains(&level) {
+                    continue;
+                }
+                while stack.last().map(|(l, _)| *l >= level).unwrap_or(false) {
+                    stack.pop();
+                }
+                stack.push((level, text.to_string()));
+            }
+        }
+        if stack.is_empty() {
+            None
+        } else {
+            Some(
+                stack
+                    .iter()
+                    .map(|(_, t)| t.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" > "),
+            )
+        }
+    }
+
+    fn line_of_ref(body: &str, byte: usize) -> usize {
+        body.as_bytes()[..byte.min(body.len())]
+            .iter()
+            .filter(|b| **b == b'\n')
+            .count()
+            + 1
+    }
+
+    fn emit_ref(body: &str, path: &str, start: usize, end: usize, seq: usize, out: &mut Vec<Chunk>) {
+        let slice = &body[start..end];
+        let text = slice.trim();
+        if text.is_empty() {
+            return;
+        }
+        let heading = heading_at_ref(body, start);
+        let text_hash = {
+            let mut h = Sha256::new();
+            h.update(text.as_bytes());
+            hex::encode(h.finalize())
+        };
+        out.push(Chunk {
+            chunk_id: format!(
+                "ck_{}",
+                &sha256_hex(format!("{path}\u{0}{seq}\u{0}{text_hash}").as_bytes())[..24]
+            ),
+            seq,
+            line_start: line_of_ref(body, start),
+            line_end: line_of_ref(body, end),
+            heading,
+            text: text.to_string(),
+            text_hash,
+        });
+    }
+
+    fn chunk_body_for_ref(path: &str, body: &str, opts: ChunkOptions) -> Vec<Chunk> {
+        let target = opts.target_chars.max(64);
+        let overlap = opts.overlap_chars.min(target / 2);
+        let mut offsets: Vec<usize> = body.char_indices().map(|(b, _)| b).collect();
+        offsets.push(body.len());
+        let nchars = offsets.len() - 1;
+        let (breaks, _) = collect_breaks(body);
+        let mut chunks = Vec::new();
+        let mut start_char = 0usize;
+        let mut seq = 0usize;
+        while start_char < nchars {
+            let start_byte = offsets[start_char];
+            let window_char = (start_char + target).min(nchars);
+            let window_byte = offsets[window_char];
+            if window_char >= nchars {
+                emit_ref(body, path, start_byte, body.len(), seq, &mut chunks);
+                break;
+            }
+            let mut best: Option<(usize, f32)> = None;
+            for b in breaks.iter().filter(|b| b.byte > start_byte && b.byte <= window_byte) {
+                let break_char = match offsets.binary_search(&b.byte) {
+                    Ok(i) => i,
+                    Err(_) => continue,
+                };
+                let dist = (window_char - break_char) as f32;
+                let norm = dist / target as f32;
+                let adjusted = b.score * (1.0 - norm * norm * 0.7);
+                if best.map(|(_, s)| adjusted > s).unwrap_or(true) {
+                    best = Some((b.byte, adjusted));
+                }
+            }
+            let cut_byte = match best {
+                Some((byte, _)) if byte > start_byte => byte,
+                _ => window_byte,
+            };
+            let cut_char = offsets.binary_search(&cut_byte).unwrap_or(window_char);
+            let remaining = nchars - cut_char;
+            if remaining > 0 && remaining < opts.min_chars {
+                emit_ref(body, path, start_byte, body.len(), seq, &mut chunks);
+                break;
+            }
+            if cut_char.saturating_sub(start_char) < opts.min_chars {
+                start_char = cut_char.max(start_char + 1);
+                continue;
+            }
+            emit_ref(body, path, start_byte, cut_byte, seq, &mut chunks);
+            seq += 1;
+            let next_char = cut_char.saturating_sub(overlap).max(start_char + 1);
+            start_char = next_char;
+        }
+        if chunks.is_empty() && !body.trim().is_empty() {
+            emit_ref(body, path, 0, body.len(), 0, &mut chunks);
+        }
+        chunks
+    }
+
+    type Key = (String, usize, usize, usize, Option<String>, String, String);
+
+    fn key(c: &Chunk) -> Key {
+        (
+            c.chunk_id.clone(),
+            c.seq,
+            c.line_start,
+            c.line_end,
+            c.heading.clone(),
+            c.text.clone(),
+            c.text_hash.clone(),
+        )
+    }
+
+    fn assert_same(new: &[Chunk], old: &[Chunk], ctx: &str) {
+        assert_eq!(new.len(), old.len(), "chunk count differs: {ctx}");
+        for (i, (n, o)) in new.iter().zip(old).enumerate() {
+            assert_eq!(key(n), key(o), "chunk {i} differs: {ctx}");
+        }
+    }
+
+    // ---- Deterministic document generator (splitmix64, no dependencies) ----
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+        fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+            items[self.below(items.len())]
+        }
+    }
+
+    const CJK: &[&str] = &[
+        "现", "金", "流", "测", "试", "这", "是", "第", "行", "内", "容", "用", "来", "填", "充",
+        "足", "够", "长", "的", "正", "文", "分", "块", "逻", "辑", "。", "，", "：", "「", "」",
+    ];
+    const ASCII: &[&str] = &[
+        "alpha ", "beta ", "gamma", "delta ", "keen ", "index", "chunk ", "#tag ", "a#b ", "x",
+        " ", "  ", "\t", "## ", "-",
+    ];
+    const EMOJI: &[&str] = &["😀", "🌏", "🎯", "👍🏽", "🇨🇳", "👨‍👩‍👧", "\u{3000}"];
+
+    fn words(rng: &mut Rng, n: usize) -> String {
+        let mut s = String::new();
+        for _ in 0..n {
+            let pool = match rng.below(10) {
+                0..=4 => CJK,
+                5..=8 => ASCII,
+                _ => EMOJI,
+            };
+            s.push_str(rng.pick(pool));
+        }
+        s
+    }
+
+    fn heading_line(rng: &mut Rng) -> String {
+        // U+3000 is Unicode whitespace, so trim_start strips it too.
+        let indent = rng.pick(&["", "", "", " ", "  ", "   ", "\t", "\u{3000}"]);
+        // Levels 7 and 8 must be skipped by the stack walk.
+        let hashes = "#".repeat(1 + rng.below(8));
+        let sep = rng.pick(&[" ", " ", "", "  ", "\t"]);
+        let text = match rng.below(8) {
+            0 => String::new(),
+            1 => "##".to_string(),
+            2 => " ## ".to_string(),
+            3 => {
+                let n = 1 + rng.below(3);
+                format!("{} ##", words(rng, n))
+            }
+            _ => {
+                let n = 1 + rng.below(8);
+                words(rng, n)
+            }
+        };
+        format!("{indent}{hashes}{sep}{text}")
+    }
+
+    fn gen_doc(rng: &mut Rng, approx_bytes: usize) -> String {
+        let eol_mode = rng.below(4); // 0,1: LF; 2: CRLF; 3: mixed
+        let mut out = String::new();
+        let mut in_fence = false;
+        while out.len() < approx_bytes {
+            let line = match rng.below(22) {
+                0..=3 => heading_line(rng),
+                4 => {
+                    let n = 1 + rng.below(4);
+                    format!("#{}", words(rng, n)) // `#tag`-style lines
+                }
+                5 => {
+                    in_fence = !in_fence;
+                    if in_fence {
+                        rng.pick(&["```rust", "```", "~~~", "~~~ text", "  ```py"]).to_string()
+                    } else {
+                        rng.pick(&["```", "~~~", " ```"]).to_string()
+                    }
+                }
+                6 | 7 => {
+                    // Shell/Python comments: look like headings, inside or
+                    // outside a fence; heading_at deliberately ignores fences.
+                    let n = 1 + rng.below(6);
+                    format!("{}# {}", rng.pick(&["", "    ", "  "]), words(rng, n))
+                }
+                8 | 9 => String::new(),
+                10 => rng.pick(&["   ", "\t", "\u{3000}"]).to_string(),
+                11 => rng
+                    .pick(&["---", "***", "___", "- item", "* item", "+ item", "ab", "1.", "#"])
+                    .to_string(),
+                12 => {
+                    let n = 200 + rng.below(1500);
+                    words(rng, n) // very long line
+                }
+                13 => {
+                    let n = 1 + rng.below(30);
+                    (0..n).map(|_| rng.pick(EMOJI)).collect()
+                }
+                _ => {
+                    let n = 1 + rng.below(60);
+                    words(rng, n)
+                }
+            };
+            out.push_str(&line);
+            let eol = match eol_mode {
+                0 | 1 => "\n",
+                2 => "\r\n",
+                _ => rng.pick(&["\n", "\n", "\r\n", "\n\n", "\r", "\r\n\r\n"]),
+            };
+            out.push_str(eol);
+        }
+        if rng.below(3) == 0 {
+            // No trailing newline.
+            while out.ends_with('\n') || out.ends_with('\r') {
+                out.pop();
+            }
+        }
+        out
+    }
+
+    fn option_sets() -> Vec<ChunkOptions> {
+        vec![
+            ChunkOptions::default(),
+            ChunkOptions { target_chars: 64, overlap_chars: 0, min_chars: 5, breadcrumbs: true },
+            // target is clamped up to 64; min 0 never folds a tail.
+            ChunkOptions { target_chars: 10, overlap_chars: 3, min_chars: 0, breadcrumbs: false },
+            // overlap is clamped to target / 2: advances can be a single char.
+            ChunkOptions { target_chars: 120, overlap_chars: 100, min_chars: 30, breadcrumbs: true },
+            // min > target: every window is too short, so it keeps accumulating.
+            ChunkOptions { target_chars: 200, overlap_chars: 20, min_chars: 250, breadcrumbs: true },
+            ChunkOptions { target_chars: 97, overlap_chars: 17, min_chars: 13, breadcrumbs: true },
+            // The writer tests' fixture options.
+            ChunkOptions { target_chars: 60, overlap_chars: 0, min_chars: 10, breadcrumbs: true },
+        ]
+    }
+
+    const EDGE_DOCS: &[&str] = &[
+        "",
+        "\n",
+        "\n\n\n",
+        "   ",
+        "#",
+        "# ",
+        "#\n",
+        "# a",
+        "# a\n",
+        "#a\n##b\n###c\n",
+        "####### seven\n# one\n######## eight\n",
+        "## two first\n# one\n### three\n## two again\n",
+        "# A\n## B\n### C\n## D\n#### E\n# F\n",
+        "# A ##\n##  ##\n## B ## \n",
+        "\u{3000}# 全角缩进\n\t## tab\n",
+        "# A\r\n\r\n## B\r\nbody\r\n",
+        "```\n# not a heading for breaks, but heading_at sees it\n```\nafter\n",
+        "text\n# H",
+        "😀\n# 🎯\n👍🏽",
+        "# 现金流笔记\n\n## 一\n\n资金流入与流出的时间序列要按周对齐，口径和账期一起看，不能只看余额。\n\n\
+         ## 二\n\n沉没成本已经发生且不可回收，只比较未来的增量收益与增量成本。\n\n\
+         ## 三\n\n检索底座的向量分层决定回填成本。\n",
+    ];
+
+    /// Both lookups are piecewise constant: `heading_at` can only change at a
+    /// line start and `line_of` only just past a '\n'. Probing every such
+    /// boundary and its neighbours (plus a stride of interior bytes and the
+    /// out-of-range tail) is therefore as strong as probing every byte.
+    fn check_index(doc: &str, ctx: &str) {
+        let index = BodyIndex::new(doc);
+        let mut probes: Vec<usize> = vec![0, 1, doc.len(), doc.len() + 1, doc.len() + 2, usize::MAX];
+        let mut offset = 0usize;
+        for line in doc.split_inclusive('\n') {
+            probes.extend([offset.saturating_sub(1), offset, offset + 1]);
+            offset += line.len();
+        }
+        for (i, b) in doc.bytes().enumerate() {
+            if b == b'\n' || i % 61 == 0 {
+                probes.extend([i, i + 1]);
+            }
+        }
+        probes.sort_unstable();
+        probes.dedup();
+        for pos in probes {
+            assert_eq!(
+                index.heading_at(pos),
+                heading_at_ref(doc, pos),
+                "heading_at({pos}) differs: {ctx}"
+            );
+            assert_eq!(index.line_of(pos), line_of_ref(doc, pos), "line_of({pos}) differs: {ctx}");
+        }
+    }
+
+    #[test]
+    fn index_matches_reference_at_every_boundary() {
+        for (i, doc) in EDGE_DOCS.iter().enumerate() {
+            check_index(doc, &format!("edge doc {i}: {doc:?}"));
+        }
+        for seed in 0..200u64 {
+            let mut rng = Rng(seed);
+            let size = rng.below(2000);
+            let doc = gen_doc(&mut rng, size);
+            check_index(&doc, &format!("seed {seed}"));
+        }
+    }
+
+    #[test]
+    fn chunks_match_reference_chunker() {
+        let opts = option_sets();
+        let mut compared = 0usize;
+        let mut docs: Vec<(String, String)> = EDGE_DOCS
+            .iter()
+            .enumerate()
+            .map(|(i, d)| (format!("edge doc {i}"), d.to_string()))
+            .collect();
+        for seed in 0..120u64 {
+            let mut rng = Rng(0xC0FFEE ^ seed);
+            let size = match rng.below(10) {
+                0 => rng.below(64),
+                1..=7 => rng.below(1500),
+                _ => 1500 + rng.below(3000),
+            };
+            docs.push((format!("seed {seed}"), gen_doc(&mut rng, size)));
+        }
+        for (di, (name, doc)) in docs.iter().enumerate() {
+            // The path only feeds chunk_id; alternate it instead of doubling
+            // the (quadratic) reference work.
+            let path = if di % 2 == 0 { "" } else { "notes/日志.md" };
+            for (oi, o) in opts.iter().enumerate() {
+                let new = chunk_body_for(path, doc, *o);
+                let old = chunk_body_for_ref(path, doc, *o);
+                assert_same(&new, &old, &format!("{name}, opts #{oi}, path {path:?}"));
+                compared += new.len();
+            }
+        }
+        eprintln!("oracle compared {compared} chunks over {} documents", docs.len());
+        assert!(compared > 5_000, "oracle compared only {compared} chunks");
+    }
+
+    #[test]
+    fn a_larger_document_matches_reference_with_default_options() {
+        let mut rng = Rng(42);
+        let doc = gen_doc(&mut rng, 96 * 1024);
+        let new = chunk_body_for("big.md", &doc, ChunkOptions::default());
+        let old = chunk_body_for_ref("big.md", &doc, ChunkOptions::default());
+        assert!(new.len() > 100, "only {} chunks", new.len());
+        assert_same(&new, &old, "96 KiB doc");
+    }
+
+    #[test]
+    fn four_mib_document_chunks_in_linear_time() {
+        // The rescanning implementation took 3.6 / 9.3 / 50.9 s for 1 / 2 / 4
+        // MiB. Linear chunking is well under a second per MiB even in debug;
+        // the bound is loose for slow shared CI hosts.
+        let mut rng = Rng(7);
+        let doc = gen_doc(&mut rng, 4 << 20);
+        let started = Instant::now();
+        let chunks = chunk_body_for("big.md", &doc, ChunkOptions::default());
+        let elapsed = started.elapsed();
+        eprintln!(
+            "chunked {} bytes into {} chunks in {:?}",
+            doc.len(),
+            chunks.len(),
+            elapsed
+        );
+        assert!(chunks.len() > 5_000, "only {} chunks", chunks.len());
+        let lines = doc.bytes().filter(|b| *b == b'\n').count() + 1;
+        assert!(chunks.iter().all(|c| c.line_start <= c.line_end && c.line_end <= lines));
+        assert!(chunks.windows(2).all(|w| w[0].line_start <= w[1].line_start));
+        assert!(elapsed < Duration::from_secs(20), "4 MiB took {elapsed:?}");
     }
 }

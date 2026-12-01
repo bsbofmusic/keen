@@ -34,8 +34,22 @@ fn register_sqlite_vec() {
     });
 }
 
+/// The vec0 element type for a storage quantization.
+///
+/// The table used to be declared `int8[N]` unconditionally, so the documented
+/// `quantization = "f32"` failed on the first write ("expected int8, but a
+/// float32 vector was provided").
+pub fn vec_column_type(quant: &str) -> Result<&'static str> {
+    match quant {
+        "int8" => Ok("int8"),
+        "f32" => Ok("float"),
+        other => Err(anyhow!("unsupported quantization `{other}` (use int8 or f32)")),
+    }
+}
+
 /// Open a collection database read-write (index path only).
-pub fn open_rw(path: &Path, dims: usize) -> Result<Connection> {
+pub fn open_rw(path: &Path, dims: usize, quant: &str) -> Result<Connection> {
+    let column = vec_column_type(quant)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("mkdir {}", parent.display()))?;
     }
@@ -65,7 +79,7 @@ pub fn open_rw(path: &Path, dims: usize) -> Result<Connection> {
          PRAGMA cache_size=-8000;
          PRAGMA foreign_keys=ON;",
     )?;
-    init_schema(&conn, dims)?;
+    init_schema(&conn, dims, column)?;
     Ok(conn)
 }
 
@@ -105,7 +119,7 @@ pub fn detect_dims(path: &Path) -> Option<usize> {
     sql[start + 1..end].parse().ok()
 }
 
-fn init_schema(conn: &Connection, dims: usize) -> Result<()> {
+fn init_schema(conn: &Connection, dims: usize, column: &str) -> Result<()> {
     conn.execute_batch(&format!(
         r#"
         PRAGMA application_id = {app};
@@ -155,10 +169,11 @@ fn init_schema(conn: &Connection, dims: usize) -> Result<()> {
             contentless_delete = 1
         );
         CREATE VIRTUAL TABLE IF NOT EXISTS vec USING vec0(
-            embedding int8[{dims}] distance_metric=cosine);
+            embedding {column}[{dims}] distance_metric=cosine);
         "#,
         app = APPLICATION_ID,
-        dims = dims
+        dims = dims,
+        column = column
     ))?;
     upsert_meta(conn, "schema_version", SCHEMA_VERSION)?;
     Ok(())
@@ -182,7 +197,8 @@ pub fn get_meta(conn: &Connection, key: &str) -> Option<String> {
 pub fn check_profile(conn: &Connection, want: &str) -> Result<()> {
     match get_meta(conn, "profile_hash") {
         Some(got) if got != want => Err(anyhow!(
-            "index profile mismatch: built with {}, request wants {}. Rebuild the collection.",
+            "index profile mismatch: built with {}, request wants {}. Rebuild the collection \
+             or restore the provider settings it was built with.",
             &got[..12.min(got.len())],
             &want[..12.min(want.len())]
         )),
@@ -212,7 +228,7 @@ mod tests {
         let p = tmp("schema.sqlite");
         let _ = std::fs::remove_file(&p);
         {
-            let c = open_rw(&p, 8).unwrap();
+            let c = open_rw(&p, 8, "int8").unwrap();
             upsert_meta(&c, "profile_hash", "abcdef0123456789").unwrap();
         }
         let c = open_ro(&p).unwrap();
@@ -247,7 +263,7 @@ mod distance_metric_tests {
     fn vec_table_declares_cosine_distance() {
         let p = std::env::temp_dir().join(format!("keen-dm-{}.sqlite", std::process::id()));
         let _ = std::fs::remove_file(&p);
-        let conn = open_rw(&p, 8).unwrap();
+        let conn = open_rw(&p, 8, "int8").unwrap();
         let sql: String = conn
             .query_row("SELECT sql FROM sqlite_master WHERE name='vec'", [], |r| r.get(0))
             .unwrap();
@@ -263,7 +279,7 @@ mod distance_metric_tests {
     fn stored_vectors_report_cosine_scale_distances() {
         let p = std::env::temp_dir().join(format!("keen-dm2-{}.sqlite", std::process::id()));
         let _ = std::fs::remove_file(&p);
-        let conn = open_rw(&p, 8).unwrap();
+        let conn = open_rw(&p, 8, "int8").unwrap();
         let a = vec![1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         let b = vec![0.0f32, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         crate::vector::put(&conn, 1, &crate::vector::f32_blob(&a), 8, "int8").unwrap();

@@ -26,3 +26,6 @@ pub mod schema;
 pub mod search;
 pub mod tokenize;
 pub mod vector;
+
+#[cfg(test)]
+pub(crate) mod testutil;

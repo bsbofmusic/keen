@@ -52,10 +52,13 @@ pub fn near_hits(
     );
     if let Some(f) = filter_sql {
         sql.push_str(" AND (");
-        sql.push_str(&f.sql);
+        // `?1` is the MATCH expression, so the filter's own `?N` move up by one.
+        sql.push_str(&f.sql_at(1));
         sql.push(')');
     }
-    sql.push_str(" LIMIT ?2");
+    // Rank by relevance, not rowid: the boost is derived from this rank, and
+    // without an ORDER BY the first 80 NEAR matches are simply the oldest rows.
+    sql.push_str(&format!(" ORDER BY bm25(fts, {}) LIMIT ?2", crate::lexical::WEIGHTS));
 
     let mut args: Vec<rusqlite::types::Value> =
         vec![rusqlite::types::Value::Text(expr)];

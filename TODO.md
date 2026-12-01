@@ -1,7 +1,7 @@
 # TODO
 
 Live progress ledger. "DONE" means the behaviour is exercised by a test or a
-recorded real run, not that the file exists. Snapshot: v0.1.1, 29 mechanisms
+recorded real run, not that the file exists. Snapshot: v0.1.2, 29 mechanisms
 reported by `keen status`.
 
 ## Shipped
@@ -32,6 +32,11 @@ reported by `keen status`.
 | Release binary + install | DONE | 6.9 MB stripped → `~/.local/bin/keen` |
 | Full 6-collection index | DONE | initial build: 21,181 docs / 469,628 chunks; live counts under "Measured on this host" |
 | Central `keen` Skill | DONE | `skill-proposal-gate --apply` |
+| v0.1.2 precision audit: filters (offset binding, both arms, `extra` keys, `title`, no panic) | DONE | `filter::tests::filters_narrow_real_queries`, `placeholders_shift_past_the_callers_own_parameters`, `an_unterminated_quote_is_an_error_not_a_panic`; `search::vector_arm::the_filter_applies_to_the_vector_arm_too` |
+| v0.1.2: explicit failures (unknown collection, strict flags/args, not_found, doctor exit) | DONE | `search::tests::unknown_collection_is_an_error`; CLI `arg_tests`, MCP validation tests; live gateway re-probe in the release receipt |
+| v0.1.2: index integrity (restored file, propagated deletes, `format_rev` gate, size cap) | DONE | `writer::mock_embedding_tests::editing_one_chunk_re_embeds_exactly_that_chunk` (local `/v1/embeddings` stub: one edit → one input sent, `vec` count unchanged, zero orphans; move away → removed once; move back → re-indexed) |
+| v0.1.2: vector arm honesty (profile gate, key error note, bounded query embed) | DONE | `search::vector_arm::a_profile_mismatch_disables_the_vector_arm_only`, `an_unreadable_key_is_named_…`, `a_dead_endpoint_degrades_quickly_…` |
+| v0.1.2: portable release binary | DONE | `.github/workflows/release.yml`: static musl, no `INTERP`, zero `/nix/store` strings, `--version` on ubuntu/debian/rocky/alpine, offline e2e in ubuntu |
 | `memory-vault-operations` route pointer | DONE | one sentence, no duplicated body |
 
 ## Measured on this host
@@ -87,36 +92,32 @@ exit 1 with the accepted list" cheap to enforce.
 
 ## Known gaps
 
-- **`alpha` is one scalar for the whole search, not per candidate.** When a
-  search mixes a collection with vectors and one without, both sets are scored
-  with the same run-level `alpha`; it only collapses to `0.0` when *no* searched
-  collection supplied vector evidence. Per-candidate effective alpha is not
-  implemented.
-- **`keen get` has no collection selector.** `--collection` / `--collections`
-  work on `search`, `miss` and `index` only; `get` takes `--ids` or `--path`,
-  scans built collections in configuration order, and returns the first path
-  match. Documented rather than changed.
+- **Heading detection ignores code fences.** A `# comment` line inside a fenced
+  block (or a `#tag` line) is treated as a heading for breadcrumbs and titles.
+  Fixing it changes stored chunk rows, so it needs a `FORMAT_REV` bump and a full
+  re-chunk of every collection (vectors are reused, but shifted boundaries in
+  code-heavy notes re-embed). Deferred to a release that schedules that rebuild.
+- **Profile hash does not include the endpoint.** The query cache does (v0.1.2);
+  adding it to `profile_hash` would invalidate every existing index and force a
+  full re-embed, so it waits for the next deliberate rebuild.
 - **No integration test target.** `tests/` is empty; the 163 tests are unit
   tests (`cargo test --workspace`: 150 core, 16 CLI). MCP coverage asserts the
   result *shape*, not the stdio transport; the live `/mcp/keen` route was
   re-probed by hand after the v0.1.1 install (one `content` block, `hits` intact
   in both `text` and `structuredContent`), and that probe is still manual.
-- **Vector/chunk counts can diverge per collection** (`brain` showed 4,263 chunks
-  vs 4,000 vectors at one point, then both 4,263; `wechat` sits at 209,144 chunks
-  vs 197,023 vectors). The divergence is explainable now — a chunk stores a
-  vector only when its `vhash` was embedded, and
-  `crate::vector::chunks_missing_vectors` enumerates the rest — but `status` and
-  `doctor` still print counts instead of that list.
+- **Vector/chunk counts can diverge per collection.** Every chunk owns one `vec`
+  row (identical text is embedded once and *copied*), so a gap is never
+  deduplication: it is chunks still waiting for an embedding. `keen status`
+  reports it as `vectors_pending`. On 2026-12-01 `libraries` (1,726) and `wechat`
+  (12,121) had pending chunks, all at the newest chunk ids, i.e. re-chunked text
+  whose embed pass did not finish; `keen index --collection <name>` closes it.
 - `libraries` still reports a handful of skipped files on a cold build
   (duplicate `chunk_id` from byte-identical release copies); a second pass
   indexes them. Zero errors on steady state.
 
 ## Open follow-ups
 
-- Decide whether `alpha` should be applied per candidate (its own collection's
-  vector evidence) or stay a run-level scalar with a note; today it is the latter.
-- Either add a `--collections` selector to `get` or keep documenting that path
-  lookup is cross-collection.
+- Fence-aware headings with a scheduled `FORMAT_REV` rebuild (see Known gaps).
 - Add one end-to-end test that runs the built binary against a temp index
   (`index` → `search` → `get`) so the CLI contract is exercised, not just parsed.
 - `sqlite-vec` upgrade check when `0.1.10+` / IVF-DiskANN lands; keep the pin

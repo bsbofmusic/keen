@@ -65,9 +65,11 @@ pub fn rrf(input: &RrfInput) -> Vec<FusedCandidate> {
             });
             e.rrf += contrib + bonus;
             if std::ptr::eq(list, &input.keyword) {
-                e.keyword_rank = Some(*rank);
+                // A chunk can appear in several keyword lists (query + lex
+                // hints); report its best rank.
+                e.keyword_rank = Some(e.keyword_rank.map_or(*rank, |r: usize| r.min(*rank)));
             } else {
-                e.vector_rank = Some(*rank);
+                e.vector_rank = Some(e.vector_rank.map_or(*rank, |r: usize| r.min(*rank)));
             }
         }
     }

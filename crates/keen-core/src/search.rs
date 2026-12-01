@@ -17,7 +17,7 @@
 //! Degradation is explicit at every step: a missing vector arm sets `alpha`
 //! to `0.0` and records a note, it does not fail the query.
 
-use crate::config::{Collection, Config};
+use crate::config::Config;
 use crate::filter;
 use crate::fuse::{self, RrfInput};
 use crate::lexical;
@@ -39,16 +39,26 @@ pub struct SearchRequest<'a> {
     pub context_chunks: usize,
     pub rerank: Option<bool>,
     pub explain: bool,
-    /// Explicit typed sub-queries from the caller (lexical text only).
+    /// Caller-supplied lexical expansions (synonyms, translations, spellings).
+    /// Each runs as its own BM25F sub-query in every searched collection and
+    /// joins the keyword arm as a separate ranked list, so RRF credits a chunk
+    /// once per list it appears in. Expansion evidence is weaker than the
+    /// query's own words, so a hint's normalized BM25 is damped like an OR
+    /// fallback. At most [`MAX_LEX_HINTS`] are used.
     pub lex_hints: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
-pub struct SearchDefaults {
-    pub limit: usize,
-    pub min_score: f32,
-    pub context_chunks: usize,
-}
+/// Upper bound on `lex_hints`; each one is a full BM25F pass per collection.
+pub const MAX_LEX_HINTS: usize = 8;
+
+/// How many nearest neighbours to fetch before a metadata filter is applied.
+///
+/// sqlite-vec cannot evaluate the filter inside the KNN scan (chunk metadata is
+/// not a vec0 column), so the arm over-fetches and post-filters. Without the
+/// post-filter a filtered query mixed unfiltered vector hits into the answer.
+const FILTERED_KNN_K: usize = 400;
+/// Candidates each arm contributes per collection.
+const ARM_K: usize = 80;
 
 pub struct Engine<'a> {
     pub cfg: &'a Config,
@@ -64,22 +74,57 @@ impl<'a> Engine<'a> {
         self.index_dir.join("collections").join(format!("{collection}.sqlite"))
     }
 
+    /// The collections a request names, or the defaults when it names none.
+    ///
+    /// An unknown name is an error, never a note: `--collection nosuch` used to
+    /// exit 0 with empty hits, indistinguishable from "searched and found
+    /// nothing", while `keen index` rejected the same name.
+    pub fn resolve_collections(&self, requested: &[String]) -> Result<Vec<String>> {
+        if requested.is_empty() {
+            return Ok(self.cfg.default_collections());
+        }
+        let unknown: Vec<&str> = requested
+            .iter()
+            .filter(|n| self.cfg.collection(n).is_none())
+            .map(|n| n.as_str())
+            .collect();
+        if !unknown.is_empty() {
+            let known: Vec<&str> = self.cfg.collections.iter().map(|c| c.name.as_str()).collect();
+            anyhow::bail!(
+                "unknown collection{} `{}` (configured: {})",
+                if unknown.len() > 1 { "s" } else { "" },
+                unknown.join("`, `"),
+                known.join(", ")
+            );
+        }
+        Ok(requested.to_vec())
+    }
+
     pub fn search(&self, req: &SearchRequest<'_>) -> Result<SearchResponse> {
         let started = Instant::now();
         let mut notes: Vec<String> = Vec::new();
         let mut routing = Routing::default();
 
-        let names = if req.collections.is_empty() {
-            self.cfg.default_collections()
-        } else {
-            req.collections.clone()
-        };
+        let names = self.resolve_collections(&req.collections)?;
         if names.is_empty() {
             notes.push("no collections selected".into());
             return Ok(self.empty(req, names, notes, started));
         }
 
         let intent = fuse::classify_intent(req.query);
+        let mut hints: Vec<&str> = Vec::new();
+        for h in &req.lex_hints {
+            let h = h.trim();
+            if !h.is_empty() && h != req.query.trim() && !hints.contains(&h) {
+                hints.push(h);
+            }
+        }
+        if hints.len() > MAX_LEX_HINTS {
+            anyhow::bail!("at most {MAX_LEX_HINTS} lex hints are allowed, got {}", hints.len());
+        }
+        // Snippets look for the hint terms too, or a hit found only through a
+        // hint would show an arbitrary opening window.
+        let snippet_query: String = std::iter::once(req.query).chain(hints.iter().copied()).collect::<Vec<_>>().join(" ");
         routing.alpha = 0.0;
 
         let filter_sql = match filter::compile(req.filter.as_deref().unwrap_or(""), "c")? {
@@ -99,7 +144,16 @@ impl<'a> Engine<'a> {
         let mut proximity: HashMap<String, f32> = HashMap::new();
         let mut chunk_half_life: HashMap<String, Option<f32>> = HashMap::new();
 
-        let embedder = crate::provider::Embedder::from_config(self.cfg).ok().flatten();
+        // A provider that cannot be constructed (unreadable key, bad mode) is a
+        // degradation, not a failure, but it must be named: swallowing it left
+        // only `profile_mismatch` notes that advised deleting the index.
+        let embedder = match crate::provider::Embedder::from_config(self.cfg) {
+            Ok(e) => e,
+            Err(err) => {
+                notes.push(format!("vector_unavailable: {err:#}"));
+                None
+            }
+        };
 
         let mut cache_hit = false;
         let cache = if self.cfg.search.query_cache_enabled {
@@ -117,7 +171,8 @@ impl<'a> Engine<'a> {
             // `provider.query_instruction.enabled` cannot serve a vector that
             // was produced under the other setting.
             let cache_key = crate::qcache::key(
-                "openai-compatible",
+                e.provider_id(),
+                &e.endpoint(),
                 e.model_id(),
                 e.native_dims(),
                 e.instruction_template(),
@@ -175,8 +230,7 @@ impl<'a> Engine<'a> {
         let mut alpha_note: Option<String> = None;
         for name in &names {
             let Some(collection) = self.cfg.collection(name) else {
-                notes.push(format!("unknown_collection:{name}"));
-                continue;
+                continue; // unreachable: `resolve_collections` validated every name
             };
             let db = self.db_path(name);
             if !db.exists() {
@@ -191,29 +245,44 @@ impl<'a> Engine<'a> {
                 }
             };
             let dims = self.cfg.dims_for(collection);
-            let want = schema::profile_hash(
-                if embedder.is_some() { "openai-compatible" } else { "none" },
-                embedder.as_ref().map(|e| e.model_id()).unwrap_or(""),
-                dims,
-                &collection.quantization,
-            );
-            if let Err(err) = schema::check_profile(&conn, &want) {
-                notes.push(format!("profile_mismatch:{name}: {err:#}"));
-            }
 
             // Cheap existence probe, not a count: these tables hold hundreds of
             // thousands of rows and the answer is only "any at all".
-            let has_vectors = collection.embed
+            let stored_vectors = collection.embed
                 && conn
                     .query_row("SELECT 1 FROM vec LIMIT 1", [], |_| Ok(()))
                     .is_ok();
+            if collection.embed && !stored_vectors {
+                notes.push(format!("collection_not_embedded:{name}"));
+            }
+
+            // The profile pins the vector space, so it only governs the vector
+            // arm: text search is model-independent and stays valid. On a
+            // mismatch the arm is skipped instead of comparing a query vector
+            // from one model with document vectors from another, which yields
+            // plausible nonsense. Offline (no embedder) there is no vector arm
+            // and therefore nothing to mismatch.
+            let mut profile_ok = true;
+            if let Some(e) = &embedder {
+                let want = schema::profile_hash(
+                    e.provider_id(),
+                    e.model_id(),
+                    dims,
+                    &collection.quantization,
+                );
+                if let Err(err) = schema::check_profile(&conn, &want) {
+                    notes.push(format!("profile_mismatch:{name}: {err:#}"));
+                    profile_ok = false;
+                }
+            }
+            let has_vectors = stored_vectors && profile_ok;
 
             if !has_vectors {
                 vectorless.push(name.clone());
             }
 
             if self.cfg.search.proximity_boost {
-                if let Ok(near) = crate::proximity::near_hits(&conn, req.query, filter_sql.as_ref(), 80) {
+                if let Ok(near) = crate::proximity::near_hits(&conn, req.query, filter_sql.as_ref(), ARM_K) {
                     for (cid, rank) in near {
                         proximity.insert(cid, crate::proximity::boost(rank));
                     }
@@ -221,7 +290,7 @@ impl<'a> Engine<'a> {
             }
 
             let t_kw = Instant::now();
-            let kw_result = lexical::search(&conn, req.query, filter_sql.as_ref(), 80);
+            let kw_result = lexical::search(&conn, req.query, filter_sql.as_ref(), ARM_K);
             bm25_elapsed += t_kw.elapsed();
             match kw_result {
                 Ok((hits, fallback)) => {
@@ -250,50 +319,71 @@ impl<'a> Engine<'a> {
                 Err(err) => notes.push(format!("lexical_unavailable:{name}: {err:#}")),
             }
 
-            if let (Some(qv), true) = (&query_vec, collection.embed) {
+            for hint in &hints {
+                let t_kw = Instant::now();
+                let hint_result = lexical::search(&conn, hint, filter_sql.as_ref(), ARM_K);
+                bm25_elapsed += t_kw.elapsed();
+                match hint_result {
+                    Ok((hits, _)) => {
+                        for h in hits {
+                            let damped = h.bm25_norm * lexical::FALLBACK_DAMPING;
+                            chunk_vec_capable.insert(h.chunk_id.clone(), has_vectors);
+                            combined.keyword.push((h.chunk_id.clone(), h.rank));
+                            let e = bm25_norm.entry(h.chunk_id.clone()).or_insert(0.0);
+                            *e = e.max(damped);
+                            bm25_raw.entry(h.chunk_id.clone()).or_insert(h.bm25_raw);
+                            chunk_half_life.insert(h.chunk_id.clone(), collection.recency_half_life_days);
+                            if !chunk_date.contains_key(&h.chunk_id) {
+                                if let Ok((m, meta, p)) = conn.query_row(
+                                    "SELECT d.mtime, c.meta_json, c.path FROM chunks c
+                                     JOIN docs d ON d.path = c.path WHERE c.chunk_id = ?1",
+                                    [h.chunk_id.as_str()],
+                                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+                                ) {
+                                    chunk_date.insert(h.chunk_id.clone(), crate::dates::resolve(&p, &meta, m));
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => notes.push(format!("lex_hint_unavailable:{name}: {err:#}")),
+                }
+            }
+
+            if let (Some(qv), true) = (&query_vec, has_vectors) {
                 let t_v = Instant::now();
-                let vec_result = vector::knn(&conn, qv, dims, &collection.quantization, 80);
+                let k = if filter_sql.is_some() { FILTERED_KNN_K } else { ARM_K };
+                let vec_result = vector::knn(&conn, qv, dims, &collection.quantization, k)
+                    .and_then(|rows| resolve_vector_rows(&conn, rows, filter_sql.as_ref(), ARM_K));
                 vec_elapsed += t_v.elapsed();
                 match vec_result {
                     Ok(rows) => {
                         if !rows.is_empty() {
                             any_vector_evidence = true;
                         }
-                        for (rank, (rowid, distance)) in rows.iter().enumerate() {
-                            let cid: Option<String> = conn
-                                .query_row(
-                                    "SELECT chunk_id FROM vectors WHERE rowid = ?1",
-                                    [rowid],
-                                    |r| r.get(0),
-                                )
-                                .ok();
-                            if let Some(cid) = cid {
-                                chunk_vec_capable.insert(cid.clone(), has_vectors);
-                                combined.vector.push((cid.clone(), rank + 1));
-                                vec_sim.insert(cid.clone(), vector::distance_to_sim(*distance));
-                                chunk_half_life
-                                    .entry(cid.clone())
-                                    .or_insert(collection.recency_half_life_days);
-                                if !chunk_date.contains_key(&cid) {
-                                    if let Ok((m, meta, p)) = conn.query_row(
-                                        "SELECT d.mtime, c.meta_json, c.path FROM chunks c
-                                         JOIN docs d ON d.path = c.path WHERE c.chunk_id = ?1",
-                                        [cid.as_str()],
-                                        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
-                                    ) {
-                                        chunk_date.insert(
-                                            cid,
-                                            crate::dates::resolve(&p, &meta, m),
-                                        );
-                                    }
+                        for (rank, (cid, distance)) in rows.into_iter().enumerate() {
+                            chunk_vec_capable.insert(cid.clone(), has_vectors);
+                            combined.vector.push((cid.clone(), rank + 1));
+                            vec_sim.insert(cid.clone(), vector::distance_to_sim(distance));
+                            chunk_half_life
+                                .entry(cid.clone())
+                                .or_insert(collection.recency_half_life_days);
+                            if !chunk_date.contains_key(&cid) {
+                                if let Ok((m, meta, p)) = conn.query_row(
+                                    "SELECT d.mtime, c.meta_json, c.path FROM chunks c
+                                     JOIN docs d ON d.path = c.path WHERE c.chunk_id = ?1",
+                                    [cid.as_str()],
+                                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+                                ) {
+                                    chunk_date.insert(
+                                        cid,
+                                        crate::dates::resolve(&p, &meta, m),
+                                    );
                                 }
                             }
                         }
                     }
                     Err(err) => notes.push(format!("vector_unavailable:{name}: {err:#}")),
                 }
-            } else if collection.embed {
-                notes.push(format!("collection_not_embedded:{name}"));
             }
         }
         routing.bm25_ms = bm25_elapsed.as_millis();
@@ -412,6 +502,8 @@ impl<'a> Engine<'a> {
             let (score, mut bd) = fuse::finalize(cand_alpha, raw, bm, vs, bonus, cand.rrf);
             bd.recency_boost = recency;
             bd.proximity_boost = prox;
+            bd.keyword_rank = cand.keyword_rank;
+            bd.vector_rank = cand.vector_rank;
             // Which input produced the recency figure. Without this an
             // operator cannot tell "old note" from "old note with a fresh
             // mtime", and the two need opposite fixes.
@@ -500,7 +592,7 @@ impl<'a> Engine<'a> {
             .take(hydrate_budget)
             .map(|h| h.chunk_id.clone())
             .collect();
-        let hydrated = self.hydrate_by_ids(&names, &ids, req.query, 0);
+        let hydrated = self.hydrate_by_ids(&names, &ids, &snippet_query, 0);
 
         let mut filled: Vec<Hit> = Vec::with_capacity(scored.len());
         for h in scored {
@@ -529,11 +621,9 @@ impl<'a> Engine<'a> {
             ratio: self.cfg.search.autocut_ratio,
             min_keep: self.cfg.search.autocut_min_keep,
         };
-        let scores_for_cut: Vec<f32> = pruned.iter().map(|h| h.score).collect();
-        let keep = crate::autocut::keep_count(&scores_for_cut, &autocut);
-        if keep < pruned.len() {
-            pruned.truncate(keep);
-            notes.push(format!("autocut:{}", scores_for_cut.len() - keep));
+        let dropped = apply_autocut(&mut pruned, &autocut);
+        if dropped > 0 {
+            notes.push(format!("autocut:{dropped}"));
         }
 
         // Attach neighbour windows only for the survivors, then restore the
@@ -544,7 +634,7 @@ impl<'a> Engine<'a> {
                 .map(|h| (h.chunk_id.clone(), (h.score, h.score_breakdown.clone())))
                 .collect();
         let survivor_ids: Vec<String> = pruned.iter().map(|h| h.chunk_id.clone()).collect();
-        let with_ctx = self.hydrate_by_ids(&names, &survivor_ids, req.query, req.context_chunks);
+        let with_ctx = self.hydrate_by_ids(&names, &survivor_ids, &snippet_query, req.context_chunks);
         for h in pruned.iter_mut() {
             if let Some(ctx) = with_ctx.get(&h.chunk_id) {
                 h.neighbors = ctx.neighbors.clone();
@@ -673,23 +763,85 @@ impl<'a> Engine<'a> {
                     profile_hash: String::new(),
                     built_at: String::new(),
                     stale: true,
+                    error: None,
                 });
                 continue;
             }
-            let Ok(conn) = schema::open_ro(&db) else { continue };
-            if let Ok(mut s) = crate::writer::collection_stats(&conn, &c.name) {
+            // A collection that cannot be read is reported, not dropped: a
+            // corrupt file used to vanish from `status` and from `doctor`.
+            let stats = schema::open_ro(&db).and_then(|conn| {
+                let mut s = crate::writer::collection_stats(&conn, &c.name)?;
                 s.profile_hash = schema::get_meta(&conn, "profile_hash").unwrap_or_default();
                 s.built_at = schema::get_meta(&conn, "built_at").unwrap_or_default();
-                out.push(s);
-            }
+                Ok(s)
+            });
+            out.push(stats.unwrap_or_else(|err| crate::model::CollectionStats {
+                name: c.name.clone(),
+                docs: 0,
+                chunks: 0,
+                vectors: 0,
+                profile_hash: String::new(),
+                built_at: String::new(),
+                stale: true,
+                error: Some(format!("{err:#}")),
+            }));
         }
         out
     }
 }
 
-/// Build a filter for a set of collections from a natural-language hint.
-pub fn default_filter_for(_c: &Collection) -> Option<String> {
-    None
+/// Drop the tail below the sharpest score cliff; returns how many were dropped.
+///
+/// MMR reorders for diversity, so the hits are not sorted by score and the
+/// cliff has to be found on the sorted curve. Cutting the MMR order by count
+/// dropped a 0.85 hit that MMR had placed after a 0.5 one.
+fn apply_autocut(hits: &mut Vec<Hit>, opts: &crate::autocut::AutoCutOptions) -> usize {
+    let mut sorted: Vec<f32> = hits.iter().map(|h| h.score).collect();
+    sorted.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+    let keep = crate::autocut::keep_count(&sorted, opts);
+    if keep == 0 || keep >= hits.len() {
+        return 0;
+    }
+    let threshold = sorted[keep - 1];
+    let before = hits.len();
+    hits.retain(|h| h.score >= threshold);
+    before - hits.len()
+}
+
+/// Map KNN rows to chunk ids, applying the metadata filter, keeping `want`.
+///
+/// The filter is the same compiled fragment the lexical arm uses, so both arms
+/// answer the same question; ranks are positions among the surviving rows.
+fn resolve_vector_rows(
+    conn: &rusqlite::Connection,
+    rows: Vec<(i64, f32)>,
+    filter_sql: Option<&filter::CompiledFilter>,
+    want: usize,
+) -> Result<Vec<(String, f32)>> {
+    let sql = match filter_sql {
+        Some(f) => format!(
+            "SELECT c.chunk_id FROM vectors v JOIN chunks c ON c.chunk_id = v.chunk_id \
+             WHERE v.rowid = ?1 AND ({})",
+            f.sql_at(1)
+        ),
+        None => "SELECT chunk_id FROM vectors WHERE rowid = ?1".to_string(),
+    };
+    let mut stmt = conn.prepare(&sql)?;
+    let mut out = Vec::new();
+    for (rowid, distance) in rows {
+        let mut args: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::Integer(rowid)];
+        if let Some(f) = filter_sql {
+            args.extend(f.args.iter().cloned());
+        }
+        let mut q = stmt.query(rusqlite::params_from_iter(args.iter()))?;
+        if let Some(r) = q.next()? {
+            out.push((r.get::<_, String>(0)?, distance));
+            if out.len() >= want {
+                break;
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -776,15 +928,44 @@ include_by_default = true
     }
 
     #[test]
-    fn unknown_collection_is_a_note_not_a_failure() {
+    fn unknown_collection_is_an_error() {
+        // It used to be a note on an `ok: true` empty answer, which a caller
+        // cannot tell apart from "searched and found nothing".
         let (idx, cfg) = setup("unknown");
         let e = Engine::new(&cfg, idx);
         let mut r0 = req("现金流", 5);
-        r0.collections = vec!["nope".into()];
+        r0.collections = vec!["wiki".into(), "nope".into()];
+        let err = e.search(&r0).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("unknown collection `nope`") && msg.contains("configured: wiki"), "{msg}");
+    }
+
+    #[test]
+    fn a_metadata_filter_narrows_instead_of_emptying() {
+        let (idx, cfg) = setup("filter");
+        let e = Engine::new(&cfg, idx);
+        let mut r0 = req("现金流", 5);
+        r0.filter = Some("path startswith 'a'".into());
         let r = e.search(&r0).unwrap();
-        assert!(r.ok);
-        assert!(r.hits.is_empty());
-        assert!(r.notes.iter().any(|n| n.contains("unknown_collection")), "{:?}", r.notes);
+        assert_eq!(r.hits.first().map(|h| h.path.as_str()), Some("a.md"), "{:?}", r.notes);
+        assert!(!r.notes.iter().any(|n| n.starts_with("lexical_unavailable")), "{:?}", r.notes);
+        r0.filter = Some("path startswith 'b'".into());
+        assert!(e.search(&r0).unwrap().hits.is_empty());
+    }
+
+    #[test]
+    fn lex_hints_recall_what_the_query_words_cannot() {
+        let (idx, cfg) = setup("lex");
+        let e = Engine::new(&cfg, idx);
+        let mut r0 = req("资金账本", 5);
+        assert!(e.search(&r0).unwrap().hits.is_empty(), "fixture: the query alone must miss");
+        r0.lex_hints = vec!["检索底座".into()];
+        let r = e.search(&r0).unwrap();
+        assert_eq!(r.hits.first().map(|h| h.path.as_str()), Some("b.md"), "{:?}", r.notes);
+        let bd = r.hits[0].score_breakdown.as_ref().unwrap();
+        assert!(bd.keyword_rank.is_some(), "a hint hit is lexical evidence");
+        r0.lex_hints = (0..=MAX_LEX_HINTS).map(|i| format!("词{i}")).collect();
+        assert!(e.search(&r0).is_err(), "more than MAX_LEX_HINTS must be refused");
     }
 
     #[test]
@@ -870,7 +1051,7 @@ include_by_default = true
                 rerank: Some(false),
                 explain: true,
                 lex_hints: Vec::new(),
-            })
+                })
             .unwrap()
     }
 
@@ -979,7 +1160,7 @@ recency_half_life_days = 365
                 rerank: Some(false),
                 explain: true,
                 lex_hints: Vec::new(),
-            })
+                })
             .unwrap()
     }
 
@@ -1091,7 +1272,7 @@ include_by_default = true
                 rerank: Some(false),
                 explain: true,
                 lex_hints: Vec::new(),
-            })
+                })
             .unwrap();
         r.hits.first().map(|h| h.path.clone()).unwrap_or_default()
     }
@@ -1117,11 +1298,188 @@ include_by_default = true
                 rerank: Some(false),
                 explain: true,
                 lex_hints: Vec::new(),
-            })
+                })
             .unwrap();
         for h in &r.hits {
             let bd = h.score_breakdown.as_ref().expect("explain=true");
             assert_eq!(bd.recency_boost, 0.0, "decay must be off for {}", h.path);
         }
+    }
+}
+
+/// The vector arm through the real embedding client, against a local stub.
+#[cfg(test)]
+mod vector_arm {
+    use super::*;
+    use crate::chunk::ChunkOptions;
+    use crate::scan::ScanOptions;
+    use crate::testutil::start_stub;
+    use crate::writer::{index_collection, EmbedPass, IndexPlan};
+    use std::fs;
+
+    fn cfg_for(url: &str, model: &str, vault: &std::path::Path) -> Config {
+        toml::from_str(&format!(
+            r#"
+[provider]
+kind = "openai-compatible"
+base_url = "{url}"
+model = "{model}"
+native_dims = 8
+
+[search]
+autocut_enabled = false
+max_per_path = 0
+
+[[collections]]
+name = "wiki"
+path = "{}"
+include_by_default = true
+"#,
+            vault.display()
+        ))
+        .unwrap()
+    }
+
+    /// Two notes; only `concepts/a.md` contains the query words, so anything
+    /// from `sources/` can only arrive through the vector arm.
+    fn build(name: &str) -> (std::path::PathBuf, std::path::PathBuf, String) {
+        let (url, _log) = start_stub();
+        let root = std::env::temp_dir().join(format!("keen-vec-arm-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        fs::create_dir_all(vault.join("concepts")).unwrap();
+        fs::create_dir_all(vault.join("sources")).unwrap();
+        fs::write(vault.join("concepts/a.md"), "# 现金流\n\n现金流是资金流入与流出的时间序列。\n").unwrap();
+        fs::write(vault.join("sources/b.md"), "# 检索底座\n\n第二大脑的检索底座切换记录。\n").unwrap();
+        let idx = root.join("state");
+        let db = idx.join("collections/wiki.sqlite");
+        let cfg = cfg_for(&url, "mock-embed", &vault);
+        let e = crate::provider::Embedder::from_config(&cfg).unwrap().unwrap();
+        let r = index_collection(&IndexPlan {
+            vault_root: &vault,
+            db_path: &db,
+            collection: "wiki",
+            scan: ScanOptions::default(),
+            chunk: ChunkOptions::default(),
+            dims: 8,
+            quant: "int8",
+            provider_id: e.provider_id(),
+            model_id: e.model_id(),
+            embed: Some(EmbedPass { embedder: &e, dims: 8, quant: "int8", concurrency: 1 }),
+        })
+        .unwrap();
+        assert_eq!(r.errors, 0, "{:?}", r.first_error);
+        assert!(r.embedded >= 2);
+        (idx, vault, url)
+    }
+
+    fn req(q: &str) -> SearchRequest<'_> {
+        SearchRequest {
+            query: q,
+            collections: Vec::new(),
+            limit: 10,
+            min_score: 0.0,
+            filter: None,
+            context_chunks: 0,
+            rerank: Some(false),
+            explain: true,
+            lex_hints: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_filter_applies_to_the_vector_arm_too() {
+        let (idx, vault, url) = build("filter");
+        let cfg = cfg_for(&url, "mock-embed", &vault);
+        let e = Engine::new(&cfg, idx);
+        let open = e.search(&req("现金流")).unwrap();
+        assert!(
+            open.hits.iter().any(|h| h.path == "sources/b.md"),
+            "fixture: unfiltered, the vector arm must surface the other note: {:?}",
+            open.hits.iter().map(|h| &h.path).collect::<Vec<_>>()
+        );
+        let mut r = req("现金流");
+        r.filter = Some("path startswith 'concepts/'".into());
+        let filtered = e.search(&r).unwrap();
+        assert!(!filtered.hits.is_empty(), "{:?}", filtered.notes);
+        assert!(filtered.hits.iter().all(|h| h.path.starts_with("concepts/")), "{:?}",
+            filtered.hits.iter().map(|h| &h.path).collect::<Vec<_>>());
+        assert!(
+            filtered.hits.iter().any(|h| h.score_breakdown.as_ref().unwrap().vector_rank.is_some()),
+            "the vector arm still contributes, restricted to the filter"
+        );
+    }
+
+    #[test]
+    fn a_profile_mismatch_disables_the_vector_arm_only() {
+        let (idx, vault, url) = build("profile");
+        let cfg = cfg_for(&url, "another-model", &vault);
+        let e = Engine::new(&cfg, idx);
+        let r = e.search(&req("现金流")).unwrap();
+        assert!(r.notes.iter().any(|n| n.starts_with("profile_mismatch:wiki")), "{:?}", r.notes);
+        assert_eq!(r.hits.first().map(|h| h.path.as_str()), Some("concepts/a.md"), "BM25 still answers");
+        assert!(
+            r.hits.iter().all(|h| h.score_breakdown.as_ref().unwrap().vector_rank.is_none()),
+            "vectors from another model must never be compared"
+        );
+        assert_eq!(r.routing.unwrap().alpha, 0.0);
+    }
+
+    #[test]
+    fn an_unreadable_key_is_named_and_does_not_claim_a_profile_mismatch() {
+        let (idx, vault, url) = build("key");
+        let mut cfg = cfg_for(&url, "mock-embed", &vault);
+        cfg.provider.api_key_file = Some("/nonexistent/keen.key".into());
+        let e = Engine::new(&cfg, idx);
+        let r = e.search(&req("现金流")).unwrap();
+        assert!(r.notes.iter().any(|n| n.starts_with("vector_unavailable") && n.contains("api_key_file")), "{:?}", r.notes);
+        assert!(!r.notes.iter().any(|n| n.starts_with("profile_mismatch")), "{:?}", r.notes);
+        assert!(!r.notes.iter().any(|n| n.starts_with("collection_not_embedded")), "{:?}", r.notes);
+        assert!(!r.hits.is_empty());
+    }
+
+    #[test]
+    fn a_dead_endpoint_degrades_quickly_and_is_not_called_unembedded() {
+        let (idx, vault, _url) = build("dead");
+        // Port 9 (discard) refuses connections on loopback.
+        let cfg = cfg_for("http://127.0.0.1:9/v1", "mock-embed", &vault);
+        let e = Engine::new(&cfg, idx);
+        let t = Instant::now();
+        let r = e.search(&req("现金流")).unwrap();
+        assert!(t.elapsed() < std::time::Duration::from_secs(5), "{:?}", t.elapsed());
+        assert!(r.notes.iter().any(|n| n.starts_with("vector_unavailable")), "{:?}", r.notes);
+        assert!(!r.notes.iter().any(|n| n.starts_with("collection_not_embedded")), "{:?}", r.notes);
+        assert!(!r.hits.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod autocut_order {
+    use super::*;
+
+    fn hit(id: &str, path: &str, score: f32) -> Hit {
+        Hit {
+            chunk_id: id.into(),
+            path: path.into(),
+            title: None,
+            heading: None,
+            line_start: 1,
+            line_end: 1,
+            score,
+            snippet: String::new(),
+            score_breakdown: None,
+            neighbors: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_cliff_is_found_on_scores_not_on_the_mmr_order() {
+        // MMR placed the second chunk of file A after a weaker file B.
+        let mut hits = vec![hit("a1", "A", 0.9), hit("b1", "B", 0.5), hit("a2", "A", 0.85)];
+        let opts = crate::autocut::AutoCutOptions { enabled: true, ratio: 0.25, min_keep: 1 };
+        let dropped = apply_autocut(&mut hits, &opts);
+        assert_eq!(dropped, 1);
+        let kept: Vec<&str> = hits.iter().map(|h| h.chunk_id.as_str()).collect();
+        assert_eq!(kept, vec!["a1", "a2"], "the 0.85 hit survives, the 0.5 one is the tail");
     }
 }

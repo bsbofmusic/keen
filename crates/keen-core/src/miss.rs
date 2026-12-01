@@ -1,23 +1,44 @@
-//! Miss analysis: trace one document through every elimination stage.
+//! Miss analysis: explain why `search` does or does not return one file.
 //!
-//! "Why didn't it find my note?" is the only question that matters when search
-//! disappoints, and it has eleven possible answers. Guessing wastes hours.
-//! This module re-runs the pipeline for a single target path and records, at
-//! each stage, whether the document survived, what its score was, and — when it
-//! was dropped — which rule dropped it.
+//! "Why didn't it find my note?" has many possible answers, and guessing
+//! wastes hours. Every verdict here is read off [`Engine::search`] itself, so
+//! the report cannot disagree with what a search returns: this module has no
+//! candidate generation or scoring of its own. Only the two questions search
+//! cannot answer are asked with SQL: is the file indexed at all, and does the
+//! metadata filter admit it.
 //!
-//! Stage order is the same list the engine executes, so a reader can line the
-//! report up against `search.rs`.
+//! Three searches answer the rest, in pipeline order:
+//!
+//! - the *pool* run switches off everything after scoring (adjacent dedup,
+//!   per-path quota, MMR, AutoCut, the relevance floor) and asks for every
+//!   fused candidate. Scoring and reranking are untouched, so it shows whether
+//!   either arm produced the file and the exact score the real run gave it
+//!   before pruning;
+//! - the *real* run is the configured search and alone decides `found`;
+//! - the *uncut* run is the real one with AutoCut off, run only when the file
+//!   cleared the floor but was not returned, to tell AutoCut apart from
+//!   pruning and the limit.
 
 use crate::config::Config;
-use crate::filter;
-use crate::fuse::{self, RrfInput};
-use crate::lexical;
+use crate::filter::{self, CompiledFilter};
+use crate::model::{Hit, SearchResponse};
 use crate::schema;
-use crate::vector;
-use anyhow::Result;
+use crate::search::{Engine, SearchRequest};
+use anyhow::{Context, Result};
+use rusqlite::types::Value;
+use rusqlite::Connection;
 use serde::Serialize;
+use std::collections::HashSet;
 use std::path::PathBuf;
+
+/// Hits the pool run asks for. When search reports more fused candidates than
+/// this, the pool run is repeated with the reported count, so it is never
+/// truncated.
+const POOL_LIMIT: usize = 1000;
+
+/// The note `Engine::search` emits when it returns nothing because only the
+/// vector arm answered and its best match fell in the `low` off-topic band.
+const SUPPRESSED_NOTE: &str = "suppressed:low_confidence_vector_only";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct StageReport {
@@ -51,296 +72,703 @@ pub struct MissRequest<'a> {
     pub filter: Option<String>,
 }
 
-/// Run the trace. Never fails the caller for a miss: a miss is the answer.
+/// Run the trace. A miss is an answer, not an error; errors are reserved for
+/// requests search itself would reject (unknown collection, invalid filter)
+/// and for a filter that fails to evaluate.
 pub fn analyze(cfg: &Config, index_dir: &PathBuf, req: &MissRequest<'_>) -> Result<MissReport> {
-    let mut stages: Vec<StageReport> = Vec::new();
-    let mut notes: Vec<String> = Vec::new();
+    let engine = Engine::new(cfg, index_dir.clone());
+    let names = engine.resolve_collections(&req.collections)?;
+    let compiled = filter::compile(req.filter.as_deref().unwrap_or(""), "c")?;
+    let mut t = Trace::new(req);
+    let target = req.target_path;
 
-    let names = if req.collections.is_empty() {
-        cfg.default_collections()
+    // Index presence. A collection that cannot be read is named in the notes
+    // and skipped, as search skips it; it does not abort the analysis.
+    let mut holders: Vec<(String, Connection, usize)> = Vec::new();
+    let mut target_ids: HashSet<String> = HashSet::new();
+    for name in &names {
+        let db = engine.db_path(name);
+        if !db.exists() {
+            t.notes.push(format!("collection_not_built:{name}"));
+            continue;
+        }
+        let opened = schema::open_ro(&db).and_then(|conn| {
+            let ids = chunk_ids_for_path(&conn, target)?;
+            Ok((conn, ids))
+        });
+        match opened {
+            Ok((conn, ids)) => {
+                if !ids.is_empty() {
+                    holders.push((name.clone(), conn, ids.len()));
+                    target_ids.extend(ids);
+                }
+            }
+            Err(err) => t.notes.push(format!("collection_unavailable:{name}: {err:#}")),
+        }
+    }
+    let indexed: usize = holders.iter().map(|(_, _, n)| n).sum();
+    if holders.is_empty() {
+        let searched = if names.is_empty() { "(none)".to_string() } else { names.join(", ") };
+        t.push(
+            "index_presence",
+            false,
+            None,
+            None,
+            format!(
+                "`{target}` has no chunks in the searched collections ({searched}); check that the \
+                 path is vault-relative and that the collection's include and exclude prefixes cover it."
+            ),
+        );
+        return Ok(t.finish(Some("index_presence")));
+    }
+    let homes: Vec<&str> = holders.iter().map(|(n, _, _)| n.as_str()).collect();
+    t.push(
+        "index_presence",
+        true,
+        None,
+        None,
+        format!("`{target}` is indexed as {indexed} chunk(s) in {}.", homes.join(", ")),
+    );
+
+    // Metadata filter, evaluated with the same compiled fragment both arms use.
+    if let (Some(f), Some(expr)) = (&compiled, req.filter.as_deref()) {
+        let mut matching: i64 = 0;
+        for (name, conn, _) in &holders {
+            matching += count_filter_matches(conn, target, f)
+                .with_context(|| format!("evaluate filter `{expr}` in collection `{name}`"))?;
+        }
+        if matching == 0 {
+            t.push(
+                "metadata_filter",
+                false,
+                None,
+                None,
+                format!(
+                    "None of the file's {indexed} indexed chunk(s) match filter `{expr}`, so both \
+                     candidate arms skip it."
+                ),
+            );
+            return Ok(t.finish(Some("metadata_filter")));
+        }
+        t.push(
+            "metadata_filter",
+            true,
+            None,
+            None,
+            format!("{matching} of the file's {indexed} indexed chunk(s) match filter `{expr}`."),
+        );
     } else {
-        req.collections.clone()
-    };
+        t.push(
+            "metadata_filter",
+            true,
+            None,
+            None,
+            "No filter was given, so every indexed chunk is eligible.".into(),
+        );
+    }
+    drop(holders);
 
-    // Stage 1: does the document exist in an index at all?
-    let mut target_chunks: Vec<(String, i64, i64, String, Option<String>)> = Vec::new();
-    let mut home: Option<String> = None;
-    for name in &names {
-        let db = index_dir.join("collections").join(format!("{name}.sqlite"));
-        if !db.exists() {
-            continue;
-        }
-        let Ok(conn) = schema::open_ro(&db) else { continue };
-        let mut stmt = conn.prepare(
-            "SELECT chunk_id, line_start, line_end, text, heading FROM chunks
-             WHERE path = ?1 ORDER BY seq ASC",
-        )?;
-        let rows = stmt.query_map([req.target_path], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, Option<String>>(4)?,
-            ))
-        })?;
-        for row in rows.flatten() {
-            target_chunks.push(row);
-            home.get_or_insert_with(|| name.clone());
-        }
+    // Pool run: real scoring, nothing pruned, no limit in effect.
+    let mut pool_cfg = cfg.clone();
+    pool_cfg.search.autocut_enabled = false;
+    pool_cfg.search.max_per_path = 0;
+    pool_cfg.search.dedup_adjacent = false;
+    pool_cfg.search.mmr_lambda = 1.0;
+    let pool_engine = Engine::new(&pool_cfg, index_dir.clone());
+    let mut pool = pool_engine.search(&search_request(req, &names, POOL_LIMIT, 0.0))?;
+    let fused = pool.routing.as_ref().map_or(0, |r| r.candidates);
+    if fused > POOL_LIMIT && fused > pool.hits.len() {
+        pool = pool_engine.search(&search_request(req, &names, fused, 0.0))?;
     }
 
-    stages.push(StageReport {
-        stage: "index_presence".into(),
-        survived: !target_chunks.is_empty(),
-        score: None,
-        rank: None,
-        detail: if target_chunks.is_empty() {
-            format!(
-                "`{}` has no chunks in any searched collection ({}). Check the path is \
-                 vault-relative, the collection covers it, and `include_prefixes`/\
-                 `exclude_prefixes` do not drop it.",
-                req.target_path,
-                names.join(", ")
-            )
-        } else {
-            format!("{} chunk(s) indexed, collection `{}`", target_chunks.len(), home.clone().unwrap_or_default())
-        },
-    });
-    if target_chunks.is_empty() {
-        return Ok(MissReport {
-            ok: true,
-            query: req.query.to_string(),
-            target: req.target_path.to_string(),
-            found: false,
-            dropped_at: Some("index_presence".into()),
-            stages,
-            notes,
-        });
-    }
-
-    // Stage 2: metadata filter.
-    let filter_sql = filter::compile(req.filter.as_deref().unwrap_or(""), "c")?;
-    let mut filter_ok = true;
-    if let Some(f) = &filter_sql {
-        let name = home.clone().unwrap_or_default();
-        let db = index_dir.join("collections").join(format!("{name}.sqlite"));
-        let conn = schema::open_ro(&db)?;
-        let sql = format!("SELECT COUNT(*) FROM chunks c WHERE c.path = ?1 AND ({})", f.sql);
-        let mut args: Vec<rusqlite::types::Value> =
-            vec![rusqlite::types::Value::Text(req.target_path.to_string())];
-        args.extend(f.args.iter().cloned());
-        let n: i64 = conn
-            .query_row(&sql, rusqlite::params_from_iter(args.iter()), |r| r.get(0))
-            .unwrap_or(0);
-        filter_ok = n > 0;
-    }
-    stages.push(StageReport {
-        stage: "metadata_filter".into(),
-        survived: filter_ok,
-        score: None,
-        rank: None,
-        detail: match &req.filter {
-            Some(f) if filter_ok => format!("matches filter `{f}`"),
-            Some(f) => format!("excluded by filter `{f}`"),
-            None => "no filter applied".into(),
-        },
-    });
-    if !filter_ok {
-        return Ok(MissReport {
-            ok: true,
-            query: req.query.to_string(),
-            target: req.target_path.to_string(),
-            found: false,
-            dropped_at: Some("metadata_filter".into()),
-            stages,
-            notes,
-        });
-    }
-
-    // Stage 3: BM25 candidate generation.
-    let mut target_ranks: Vec<(String, usize, f32)> = Vec::new();
-    let mut bm25_pool: Vec<(String, usize)> = Vec::new();
-    let mut vec_pool: Vec<(String, usize)> = Vec::new();
-    let mut target_vec_sim: Option<f32> = None;
-    let mut target_bm25: Option<f32> = None;
-
-    for name in &names {
-        let db = index_dir.join("collections").join(format!("{name}.sqlite"));
-        if !db.exists() {
-            continue;
-        }
-        let Ok(conn) = schema::open_ro(&db) else { continue };
-
-        let (hits, fallback) = lexical::search(&conn, req.query, filter_sql.as_ref(), 80)?;
-        if fallback {
-            notes.push(format!("lexical_or_fallback:{name}"));
-        }
-        for h in &hits {
-            let path: Option<String> = conn
-                .query_row("SELECT path FROM chunks WHERE chunk_id = ?1", [h.chunk_id.as_str()], |r| r.get(0))
-                .ok();
-            if let Some(p) = path {
-                if p == req.target_path {
-                    target_ranks.push((name.clone(), h.rank, h.bm25_norm));
-                    target_bm25 = Some(h.bm25_raw);
-                }
-            }
-            bm25_pool.push((h.chunk_id.clone(), h.rank));
-        }
-
-        let embedder = crate::provider::Embedder::from_config(cfg)?;
-        if let (Some(e), _) = (&embedder, ()) {
-            let Some(c) = cfg.collection(name) else { continue };
-            if let Ok(qv) = e.embed_query(req.query) {
-                let dims = cfg.dims_for(c);
-                if let Ok(rows) = vector::knn(&conn, &qv, dims, &c.quantization, 80) {
-                    for (rank, (rowid, distance)) in rows.iter().enumerate() {
-                        let cid: Option<String> = conn
-                            .query_row("SELECT chunk_id FROM vectors WHERE rowid = ?1", [rowid], |r| r.get(0))
-                            .ok();
-                        if let Some(cid) = cid {
-                            if let Ok(p) = conn.query_row(
-                                "SELECT path FROM chunks WHERE chunk_id = ?1",
-                                [cid.as_str()],
-                                |r| r.get::<_, String>(0),
-                            ) {
-                                if p == req.target_path && target_vec_sim.is_none() {
-                                    target_vec_sim = Some(vector::distance_to_sim(*distance));
-                                }
-                            }
-                            vec_pool.push((cid, rank + 1));
-                        }
-                    }
-                }
-            }
+    // Real run: the answer a caller gets.
+    let real = engine.search(&search_request(req, &names, cfg.search.limit, cfg.search.min_score))?;
+    // Search names unreadable collections with the same notes as the presence
+    // check above; keep one copy.
+    for note in &real.notes {
+        if !t.notes.contains(note) {
+            t.notes.push(note.clone());
         }
     }
+    let returned = locate(&real, target, &target_ids);
+    let real_len = real.hits.len();
 
-    let in_bm25 = !target_ranks.is_empty();
-    stages.push(StageReport {
-        stage: "bm25_candidates".into(),
-        survived: in_bm25,
-        score: target_bm25.map(lexical::bm25_to_score),
-        rank: target_ranks.iter().map(|(_, r, _)| *r).min(),
-        detail: if in_bm25 {
-            let where_: Vec<String> = target_ranks
-                .iter()
-                .map(|(c, r, s)| format!("{c}:rank {r},norm {s:.3}"))
-                .collect();
-            format!("entered the candidate pool ({})", where_.join("; "))
-        } else if bm25_pool.is_empty() {
-            "no BM25 hits at all for this query (term absent or below the candidate cutoff)".into()
-        } else {
-            format!(
-                "BM25 returned {} candidates but none were this document. \
-                 Its text may not contain the query terms adjacent as phrases.",
-                bm25_pool.len()
-            )
-        },
-    });
-
-    let in_vec = target_vec_sim.is_some();
-    stages.push(StageReport {
-        stage: "vector_candidates".into(),
-        survived: in_vec,
-        score: target_vec_sim.filter(|s| *s > 0.0),
-        rank: None,
-        detail: if !cfg.vectors_enabled() {
-            "vector arm disabled (provider.kind=none); this stage cannot contribute".into()
-        } else if in_vec {
-            format!("nearest-chunk similarity {:.3}", target_vec_sim.unwrap_or(0.0))
-        } else if vec_pool.is_empty() {
-            "vector arm returned nothing (collection may not be embedded)".into()
-        } else {
-            format!(
-                "vector arm returned {} candidates, none from this document; \
-                 its chunk is further than the k={} cutoff",
-                vec_pool.len(),
-                80
-            )
-        },
-    });
-
-    // Stage 4: fusion.
-    let fused = fuse::rrf(&RrfInput { keyword: bm25_pool.clone(), vector: vec_pool.clone() });
-    let fused_rank = fused.iter().position(|c| {
-        target_chunks.iter().any(|(cid, ..)| cid == &c.chunk_id)
-    });
-    stages.push(StageReport {
-        stage: "rrf_fusion".into(),
-        survived: fused_rank.is_some(),
-        score: None,
-        rank: fused_rank.map(|i| i + 1),
-        detail: if fused_rank.is_some() {
-            format!("entered the fused pool at rank {}", fused_rank.unwrap() + 1)
-        } else if bm25_pool.is_empty() && vec_pool.is_empty() {
-            "no candidates to fuse".into()
-        } else {
-            "not present in either candidate list, so it cannot appear after fusion".into()
-        },
-    });
-    if fused_rank.is_none() {
-        return Ok(MissReport {
-            ok: true,
-            query: req.query.to_string(),
-            target: req.target_path.to_string(),
-            found: false,
-            dropped_at: Some("rrf_fusion".into()),
-            stages,
-            notes,
-        });
-    }
-
-    // Stage 5: relevance floor + pruning (adjacent dedup, quota, MMR, autocut).
-    let floor = cfg.search.min_score;
-    let target_score_norm = target_ranks
+    let in_pool: Vec<(usize, &Hit)> = pool
+        .hits
         .iter()
-        .map(|(_, _, s)| *s)
-        .fold(f32::NEG_INFINITY, f32::max)
-        .max(target_vec_sim.unwrap_or(f32::NEG_INFINITY));
-    let target_score_norm = if target_score_norm.is_finite() {
-        target_score_norm.max(0.0)
-    } else {
-        0.0
-    };
-    let above_floor = target_score_norm >= floor;
-    stages.push(StageReport {
-        stage: "relevance_floor".into(),
-        survived: above_floor,
-        score: Some(target_score_norm),
-        rank: None,
-        detail: if above_floor {
-            format!("{target_score_norm:.3} >= min_score {floor:.3}")
-        } else {
-            format!("{target_score_norm:.3} < min_score {floor:.3}")
-        },
-    });
+        .enumerate()
+        .filter(|(_, h)| is_target(h, target, &target_ids))
+        .map(|(i, h)| (i + 1, h))
+        .collect();
+    let keyword_best = in_pool
+        .iter()
+        .filter_map(|(_, h)| {
+            let bd = h.score_breakdown.as_ref()?;
+            Some((bd.keyword_rank?, bd.bm25_norm))
+        })
+        .min_by_key(|(rank, _)| *rank);
+    let vector_best = in_pool
+        .iter()
+        .filter_map(|(_, h)| {
+            let bd = h.score_breakdown.as_ref()?;
+            Some((bd.vector_rank?, bd.vec_sim))
+        })
+        .min_by_key(|(rank, _)| *rank);
+    let any_keyword = pool
+        .hits
+        .iter()
+        .any(|h| h.score_breakdown.as_ref().is_some_and(|bd| bd.keyword_rank.is_some()));
+    let any_vector = pool
+        .hits
+        .iter()
+        .any(|h| h.score_breakdown.as_ref().is_some_and(|bd| bd.vector_rank.is_some()));
+    let suppressed = pool.notes.iter().any(|n| n == SUPPRESSED_NOTE);
 
-    stages.push(StageReport {
-        stage: "prune".into(),
-        survived: true,
-        score: None,
-        rank: None,
-        detail: format!(
-            "mmr_lambda={}, max_per_path={}, dedup_adjacent={}, autocut={} (ratio {}); \
-             these run after scoring and can drop a surviving candidate when a \
-             higher-scored chunk from the same file is kept first",
-            cfg.search.mmr_lambda,
-            cfg.search.max_per_path,
-            cfg.search.dedup_adjacent,
-            cfg.search.autocut_enabled,
-            cfg.search.autocut_ratio
+    // BM25F arm. Suppression only happens when this arm returned nothing.
+    match keyword_best {
+        Some((rank, norm)) => t.push(
+            "bm25_candidates",
+            true,
+            Some(norm),
+            Some(rank),
+            format!(
+                "A chunk of the file entered the BM25F candidate list at rank {rank} with normalized BM25 {}.",
+                num(norm)
+            ),
         ),
-    });
+        None if any_keyword => t.push(
+            "bm25_candidates",
+            false,
+            None,
+            None,
+            "BM25F returned candidates, but no chunk of this file was among them; its text may lack \
+             the query terms or rank below the per-collection cutoff."
+                .into(),
+        ),
+        None => t.push(
+            "bm25_candidates",
+            false,
+            None,
+            None,
+            "BM25F returned no candidates for this query in any searched collection.".into(),
+        ),
+    }
 
-    Ok(MissReport {
-        ok: true,
-        query: req.query.to_string(),
-        target: req.target_path.to_string(),
-        found: true,
-        dropped_at: None,
-        stages,
-        notes,
-    })
+    if suppressed {
+        // The suppressed response carries no hits, so the vector arm's view of
+        // the file cannot be observed and is not reported.
+        t.push(
+            "off_topic_suppression",
+            false,
+            None,
+            None,
+            "Only the vector arm answered and its best similarity fell in the `low` off-topic band, \
+             so search returned nothing instead of nearest neighbours."
+                .into(),
+        );
+        return Ok(t.conclude(Some("off_topic_suppression"), returned, real_len));
+    }
+
+    match vector_best {
+        Some((rank, sim)) => t.push(
+            "vector_candidates",
+            true,
+            Some(sim),
+            Some(rank),
+            format!(
+                "A chunk of the file entered the vector candidate list at rank {rank} with similarity {}.",
+                num(sim)
+            ),
+        ),
+        None if !cfg.vectors_enabled() => t.push(
+            "vector_candidates",
+            false,
+            None,
+            None,
+            "The vector arm is off because no embedding provider is configured, so it cannot contribute.".into(),
+        ),
+        None if any_vector => t.push(
+            "vector_candidates",
+            false,
+            None,
+            None,
+            "The vector arm returned candidates, but no chunk of this file was among its nearest neighbours.".into(),
+        ),
+        None => t.push(
+            "vector_candidates",
+            false,
+            None,
+            None,
+            "The vector arm returned no candidates for this query; the notes name any provider or index problem."
+                .into(),
+        ),
+    }
+
+    let Some(&(pool_rank, best)) = in_pool.first() else {
+        t.push(
+            "rrf_fusion",
+            false,
+            None,
+            None,
+            if pool.hits.is_empty() {
+                "Neither arm returned any candidate for this query, so there was nothing to fuse.".into()
+            } else {
+                "No chunk of this file came out of either candidate arm, so fusion could not rank it.".into()
+            },
+        );
+        return Ok(t.conclude(Some("rrf_fusion"), returned, real_len));
+    };
+    let reranked = best.score_breakdown.as_ref().is_some_and(|bd| bd.rerank_applied);
+    t.push(
+        "rrf_fusion",
+        true,
+        Some(best.score),
+        Some(pool_rank),
+        format!(
+            "The file's best chunk is #{pool_rank} of {} scored candidates with score {}{}.",
+            pool.hits.len(),
+            num(best.score),
+            if reranked { " after reranking" } else { "" }
+        ),
+    );
+
+    let floor = cfg.search.min_score;
+    if best.score < floor {
+        t.push(
+            "relevance_floor",
+            false,
+            Some(best.score),
+            None,
+            format!(
+                "Its best score {} is below min_score {}, so the floor drops every chunk of the file.",
+                num(best.score),
+                num(floor)
+            ),
+        );
+        return Ok(t.conclude(Some("relevance_floor"), returned, real_len));
+    }
+    t.push(
+        "relevance_floor",
+        true,
+        Some(best.score),
+        None,
+        format!("Its best score {} clears min_score {}.", num(best.score), num(floor)),
+    );
+    if returned.is_some() {
+        return Ok(t.conclude(None, returned, real_len));
+    }
+
+    // Above the floor but not returned: AutoCut, or pruning and the limit.
+    let uncut_run;
+    let uncut: &SearchResponse = if cfg.search.autocut_enabled {
+        let mut uncut_cfg = cfg.clone();
+        uncut_cfg.search.autocut_enabled = false;
+        uncut_run = Engine::new(&uncut_cfg, index_dir.clone())
+            .search(&search_request(req, &names, cfg.search.limit, floor))?;
+        &uncut_run
+    } else {
+        &real
+    };
+    if let Some((rank, hit)) = locate(uncut, target, &target_ids) {
+        t.push(
+            "prune_or_limit",
+            true,
+            Some(hit.score),
+            Some(rank),
+            format!(
+                "With AutoCut off the file is kept at #{rank} of {}, so pruning and the limit alone would return it.",
+                uncut.hits.len()
+            ),
+        );
+        let detail = match real.notes.iter().find_map(|n| n.strip_prefix("autocut:")) {
+            Some(n) => format!("AutoCut removed {n} trailing hit(s) below a score cliff, and this file was one of them."),
+            None => "AutoCut removed the trailing hits below a score cliff, and this file was one of them.".into(),
+        };
+        t.push("autocut", false, Some(hit.score), None, detail);
+        return Ok(t.conclude(Some("autocut"), None, real_len));
+    }
+    let s = &cfg.search;
+    t.push(
+        "prune_or_limit",
+        false,
+        Some(best.score),
+        Some(pool_rank),
+        format!(
+            "Its best chunk is #{pool_rank} of {} candidates, but after pruning (max_per_path {}, \
+             dedup_adjacent {}, mmr_lambda {}) the limit of {} was filled by {} hit(s) ranked ahead of it.",
+            pool.hits.len(),
+            s.max_per_path,
+            s.dedup_adjacent,
+            s.mmr_lambda,
+            s.limit,
+            uncut.hits.len()
+        ),
+    );
+    Ok(t.conclude(Some("prune_or_limit"), None, real_len))
+}
+
+/// The report under construction.
+struct Trace {
+    query: String,
+    target: String,
+    stages: Vec<StageReport>,
+    notes: Vec<String>,
+}
+
+impl Trace {
+    fn new(req: &MissRequest<'_>) -> Self {
+        Self {
+            query: req.query.to_string(),
+            target: req.target_path.to_string(),
+            stages: Vec::new(),
+            notes: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, stage: &str, survived: bool, score: Option<f32>, rank: Option<usize>, detail: String) {
+        self.stages.push(StageReport { stage: stage.into(), survived, score, rank, detail });
+    }
+
+    fn finish(self, dropped_at: Option<&str>) -> MissReport {
+        MissReport {
+            ok: true,
+            query: self.query,
+            target: self.target,
+            found: dropped_at.is_none(),
+            dropped_at: dropped_at.map(String::from),
+            stages: self.stages,
+            notes: self.notes,
+        }
+    }
+
+    /// Close the trace against the real run, which has the last word.
+    ///
+    /// The diagnostic runs repeat the real one, so they can only disagree when
+    /// the provider answers differently between calls (query cache off, a
+    /// nondeterministic embedder or reranker). That case is named, never
+    /// reported as a miss.
+    fn conclude(mut self, dropped_at: Option<&str>, returned: Option<(usize, &Hit)>, total: usize) -> MissReport {
+        let Some((rank, hit)) = returned else {
+            return self.finish(dropped_at);
+        };
+        if let Some(stage) = dropped_at {
+            self.notes.push(format!(
+                "diagnostic_runs_disagree: the diagnostic runs dropped the file at `{stage}`, but the real search returned it"
+            ));
+        }
+        self.push(
+            "final",
+            true,
+            Some(hit.score),
+            Some(rank),
+            format!("Search returns the file at #{rank} of {total} with score {}.", num(hit.score)),
+        );
+        self.finish(None)
+    }
+}
+
+/// A score for a sentence: three decimals, or scientific notation when that
+/// would print a nonzero score as `0.000` (BM25 on a tiny corpus).
+fn num(x: f32) -> String {
+    if x != 0.0 && x.abs() < 0.0005 {
+        format!("{x:.2e}")
+    } else {
+        format!("{x:.3}")
+    }
+}
+
+fn search_request<'q>(req: &MissRequest<'q>, names: &[String], limit: usize, min_score: f32) -> SearchRequest<'q> {
+    SearchRequest {
+        query: req.query,
+        collections: names.to_vec(),
+        limit,
+        min_score,
+        filter: req.filter.clone(),
+        context_chunks: 0,
+        // The configured default, so the scores match the real run's.
+        rerank: None,
+        explain: true,
+        lex_hints: Vec::new(),
+    }
+}
+
+/// Chunk ids are derived from the path, so either test identifies the file;
+/// the id also covers a hit search left unhydrated (empty path).
+fn is_target(hit: &Hit, path: &str, ids: &HashSet<String>) -> bool {
+    hit.path == path || ids.contains(&hit.chunk_id)
+}
+
+/// 1-based position and hit of the file's first chunk in a response.
+fn locate<'h>(resp: &'h SearchResponse, path: &str, ids: &HashSet<String>) -> Option<(usize, &'h Hit)> {
+    resp.hits
+        .iter()
+        .enumerate()
+        .find(|(_, h)| is_target(h, path, ids))
+        .map(|(i, h)| (i + 1, h))
+}
+
+fn chunk_ids_for_path(conn: &Connection, path: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare("SELECT chunk_id FROM chunks WHERE path = ?1")?;
+    let ids = stmt
+        .query_map([path], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    Ok(ids)
+}
+
+/// Chunks of `path` the filter admits. The statement binds the path as `?1`,
+/// so the fragment's placeholders are shifted past it.
+fn count_filter_matches(conn: &Connection, path: &str, f: &CompiledFilter) -> Result<i64> {
+    let sql = format!("SELECT COUNT(*) FROM chunks c WHERE c.path = ?1 AND ({})", f.sql_at(1));
+    let mut args: Vec<Value> = vec![Value::Text(path.to_string())];
+    args.extend(f.args.iter().cloned());
+    let n = conn.query_row(&sql, rusqlite::params_from_iter(args.iter()), |r| r.get(0))?;
+    Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chunk::ChunkOptions;
+    use crate::scan::ScanOptions;
+    use crate::writer::{index_collection, IndexPlan};
+    use std::fs;
+
+    const QUERY: &str = "现金流";
+    const MATCHING: &[&str] = &["a.md", "m1.md", "m2.md", "m3.md", "m4.md"];
+
+    /// A vault where five notes contain the query term and `b.md` does not,
+    /// indexed offline as collection `wiki`. Returns (root, index_dir, vault).
+    fn build(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("keen-miss-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        fs::write(
+            vault.join("a.md"),
+            "---\nstatus: stable\n---\n# 现金流\n\n现金流是资金流入与流出的时间序列。\n",
+        )
+        .unwrap();
+        fs::write(vault.join("b.md"), "# 检索底座\n\n第二大脑的检索底座切换记录。\n").unwrap();
+        for i in 1..=4 {
+            fs::write(
+                vault.join(format!("m{i}.md")),
+                format!("# 月度记录 {i}\n\n第{i}个月的现金流记录，包含收入与支出。\n"),
+            )
+            .unwrap();
+        }
+        let idx = root.join("state");
+        fs::create_dir_all(idx.join("collections")).unwrap();
+        let db = idx.join("collections/wiki.sqlite");
+        index_collection(&IndexPlan {
+            vault_root: &vault,
+            db_path: &db,
+            collection: "wiki",
+            scan: ScanOptions::default(),
+            chunk: ChunkOptions::default(),
+            dims: 8,
+            quant: "int8",
+            provider_id: "none",
+            model_id: "",
+            embed: None,
+        })
+        .unwrap();
+        (root, idx, vault)
+    }
+
+    fn config(vault: &std::path::Path, extra: &str) -> Config {
+        toml::from_str(&format!(
+            r#"
+[provider]
+kind = "none"
+
+[[collections]]
+name = "wiki"
+path = "{}"
+include_by_default = true
+{extra}
+"#,
+            vault.display()
+        ))
+        .unwrap()
+    }
+
+    fn miss(cfg: &Config, idx: &PathBuf, path: &str, filter: Option<&str>) -> Result<MissReport> {
+        analyze(
+            cfg,
+            idx,
+            &MissRequest {
+                query: QUERY,
+                target_path: path,
+                collections: Vec::new(),
+                filter: filter.map(String::from),
+            },
+        )
+    }
+
+    /// What a plain configured search returns, independently of `analyze`.
+    fn search_returns(cfg: &Config, idx: &PathBuf, path: &str, filter: Option<&str>) -> bool {
+        let r = Engine::new(cfg, idx.clone())
+            .search(&SearchRequest {
+                query: QUERY,
+                collections: Vec::new(),
+                limit: cfg.search.limit,
+                min_score: cfg.search.min_score,
+                filter: filter.map(String::from),
+                context_chunks: cfg.search.context_chunks,
+                rerank: None,
+                explain: false,
+                lex_hints: Vec::new(),
+            })
+            .unwrap();
+        r.hits.iter().any(|h| h.path == path)
+    }
+
+    fn stage<'r>(r: &'r MissReport, name: &str) -> &'r StageReport {
+        r.stages
+            .iter()
+            .find(|s| s.stage == name)
+            .unwrap_or_else(|| panic!("no `{name}` stage in {r:#?}"))
+    }
+
+    #[test]
+    fn found_agrees_with_search_for_every_file() {
+        let (_root, idx, vault) = build("agree");
+        let cfg = config(&vault, "");
+        let r = miss(&cfg, &idx, "a.md", None).unwrap();
+        assert!(r.found, "{r:#?}");
+        assert_eq!(r.dropped_at, None);
+        assert_eq!(r.stages.last().map(|s| s.stage.as_str()), Some("final"));
+        assert!(stage(&r, "bm25_candidates").survived);
+        assert!(!stage(&r, "vector_candidates").survived, "offline: no vector arm");
+
+        for path in ["a.md", "b.md", "m1.md", "m2.md", "m3.md", "m4.md", "nope.md"] {
+            let r = miss(&cfg, &idx, path, None).unwrap();
+            assert_eq!(r.found, search_returns(&cfg, &idx, path, None), "{path}: {r:#?}");
+            assert_eq!(r.found, r.dropped_at.is_none(), "{path}: {r:#?}");
+        }
+
+        let json = serde_json::to_value(&r).unwrap();
+        for key in ["ok", "query", "target", "found", "dropped_at", "stages", "notes"] {
+            assert!(json.get(key).is_some(), "missing `{key}` in {json}");
+        }
+    }
+
+    #[test]
+    fn unindexed_path_is_dropped_at_index_presence() {
+        let (_root, idx, vault) = build("absent");
+        let cfg = config(&vault, "");
+        let r = miss(&cfg, &idx, "nope.md", None).unwrap();
+        assert!(!r.found);
+        assert_eq!(r.dropped_at.as_deref(), Some("index_presence"));
+        assert_eq!(r.stages.len(), 1);
+    }
+
+    #[test]
+    fn filter_verdicts_use_the_real_filter() {
+        let (_root, idx, vault) = build("filter");
+        let cfg = config(&vault, "");
+
+        // A frontmatter filter used to read its argument from `?1` (the path)
+        // and fail; an excluded note is a verdict, not an error.
+        let r = miss(&cfg, &idx, "a.md", Some("status == 'draft'")).unwrap();
+        assert_eq!(r.dropped_at.as_deref(), Some("metadata_filter"), "{r:#?}");
+        assert!(!search_returns(&cfg, &idx, "a.md", Some("status == 'draft'")));
+
+        let r = miss(&cfg, &idx, "a.md", Some("status == 'stable'")).unwrap();
+        assert!(stage(&r, "metadata_filter").survived, "{r:#?}");
+        assert!(r.found, "{r:#?}");
+        assert!(search_returns(&cfg, &idx, "a.md", Some("status == 'stable'")));
+
+        let r = miss(&cfg, &idx, "m1.md", Some("path startswith 'a'")).unwrap();
+        assert_eq!(r.dropped_at.as_deref(), Some("metadata_filter"), "{r:#?}");
+
+        assert!(miss(&cfg, &idx, "a.md", Some("(status == 'x'")).is_err(), "invalid filter must fail");
+    }
+
+    #[test]
+    fn note_without_the_term_is_dropped_before_fusion() {
+        let (_root, idx, vault) = build("noterm");
+        let cfg = config(&vault, "");
+        let r = miss(&cfg, &idx, "b.md", None).unwrap();
+        assert!(!r.found);
+        assert_eq!(r.dropped_at.as_deref(), Some("rrf_fusion"), "{r:#?}");
+        assert!(!stage(&r, "bm25_candidates").survived);
+        assert!(!stage(&r, "rrf_fusion").survived);
+    }
+
+    #[test]
+    fn unknown_collection_is_an_error() {
+        let (_root, idx, vault) = build("unknown");
+        let cfg = config(&vault, "");
+        let err = analyze(
+            &cfg,
+            &idx,
+            &MissRequest {
+                query: QUERY,
+                target_path: "a.md",
+                collections: vec!["nosuch".into()],
+                filter: None,
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("nosuch"), "{err:#}");
+    }
+
+    #[test]
+    fn notes_beyond_the_limit_are_never_found() {
+        let (_root, idx, vault) = build("limit");
+        let mut cfg = config(&vault, "");
+        cfg.search.limit = 1;
+        let mut returned = 0;
+        for path in MATCHING {
+            let r = miss(&cfg, &idx, path, None).unwrap();
+            assert_eq!(r.found, search_returns(&cfg, &idx, path, None), "{path}: {r:#?}");
+            assert!(stage(&r, "rrf_fusion").survived, "{path} is a candidate: {r:#?}");
+            if r.found {
+                returned += 1;
+            } else {
+                assert!(
+                    matches!(r.dropped_at.as_deref(), Some("prune_or_limit" | "autocut")),
+                    "{path}: {r:#?}"
+                );
+            }
+        }
+        assert_eq!(returned, 1, "limit 1 returns exactly one note");
+    }
+
+    #[test]
+    fn min_score_above_the_target_is_the_relevance_floor() {
+        let (_root, idx, vault) = build("floor");
+        let mut cfg = config(&vault, "");
+        cfg.search.min_score = 1.01;
+        let r = miss(&cfg, &idx, "a.md", None).unwrap();
+        assert_eq!(r.dropped_at.as_deref(), Some("relevance_floor"), "{r:#?}");
+        assert!(!search_returns(&cfg, &idx, "a.md", None));
+    }
+
+    #[test]
+    fn unbuilt_and_unreadable_collections_are_named_not_fatal() {
+        let (root, idx, vault) = build("degraded");
+        fs::write(idx.join("collections/broken.sqlite"), b"not a database").unwrap();
+        let extra = format!(
+            r#"
+[[collections]]
+name = "ghost"
+path = "{v}"
+include_by_default = true
+
+[[collections]]
+name = "broken"
+path = "{v}"
+include_by_default = true
+"#,
+            v = vault.display()
+        );
+        let cfg = config(&vault, &extra);
+        let r = miss(&cfg, &idx, "a.md", None).unwrap();
+        assert!(r.found, "{r:#?}");
+        assert!(r.notes.iter().any(|n| n == "collection_not_built:ghost"), "{:?}", r.notes);
+        assert!(r.notes.iter().any(|n| n.starts_with("collection_unavailable:broken:")), "{:?}", r.notes);
+        let _ = fs::remove_dir_all(root);
+    }
 }

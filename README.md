@@ -42,21 +42,40 @@ Recency therefore resolves a **business date** per candidate chunk, first match
 wins:
 
 1. frontmatter `date`
-2. `YYYY-MM-DD`, `YYYY-MM` or `YYYY/` in the file path or filename
-3. frontmatter `updated`
-4. `mtime` — last resort only
+2. frontmatter `started_at` (session notes; `2026-10-28T09:03:21Z` reads as its date, no timezone shift)
+3. frontmatter `created`
+4. `YYYY-MM-DD` or `YYYY-MM` in the file path or filename, or a whole `YYYY/`
+   (or `YYYY.md`) segment; a year must be followed by a non-digit and lie in
+   1900–2100, so `2026-W45/`, `0001-adr.md` and a `20261102` run are not dates
+5. frontmatter `updated`
+6. `mtime` — last resort only
 
 Resolution costs one metadata string and one path, so it happens at query time:
 correcting recency needs no re-index and no re-embedding. Under `--explain` each
-hit reports `recency_date`, `recency_date_source` (`frontmatter.date` / `path` /
-`frontmatter.updated` / `mtime`) and `recency_boost`, so a suspicious ordering
+hit reports `recency_date`, `recency_date_source` (`frontmatter.date` /
+`frontmatter.started_at` / `frontmatter.created` / `path` / `frontmatter.updated`
+/ `mtime`) and `recency_boost`, so a suspicious ordering
 can be traced to its input instead of guessed at.
 
 ## Install
 
+Release builds are fully static `x86_64-unknown-linux-musl` binaries (no ELF
+interpreter, no shared libraries), built and smoke-tested on Ubuntu, Debian,
+Rocky and Alpine by `.github/workflows/release.yml`:
+
 ```bash
-cargo build --release            # Rust >= 1.75, no C++ runtime, no Python
+v=v0.1.2; base=https://github.com/bsbofmusic/keen/releases/download/$v
+curl -fsSLO $base/keen-linux-x86_64 -fsSLO $base/keen-linux-x86_64.sha256
+sha256sum -c keen-linux-x86_64.sha256 && install -m 0755 keen-linux-x86_64 ~/.local/bin/keen
+```
+
+From source (Rust >= 1.75, a C compiler for the bundled SQLite; no C++ runtime):
+
+```bash
+cargo build --release
 install -m 0755 target/release/keen ~/.local/bin/keen
+# portable static build, as the release does:
+cargo build --release --target x86_64-unknown-linux-musl   # needs musl-gcc
 ```
 
 ## Config
@@ -73,6 +92,8 @@ base_url = "https://<your-openai-compatible-provider>/v1"
 model = "<your-embedding-model>"
 native_dims = <model output dims>     # validated; never guessed from a response
 api_key_file = "~/.config/keen/secrets/<provider>.key"  # 0600 file, never inline
+timeout_secs = 30                     # indexing batches, retried 3x
+query_timeout_secs = 10               # query embedding: one attempt, then pure BM25F
 [provider.query_instruction]          # query side only, never documents
 enabled = false                       # enable only if the model card says so
 template = "Instruct: {task}\nQuery: {q}"
@@ -95,7 +116,7 @@ name = "wiki"
 path = "~/memory-vault/wiki"
 include_by_default = true
 # mrl_dimensions = 1024               # omit = native dims; MRL models only
-quantization = "int8"                 # or "f32"
+quantization = "int8"                 # or "f32" (float column); anything else is rejected
 recency_half_life_days = 0            # null/0 = off; correct for books
 embed = true                          # latest_release_only = true by default
 include_prefixes = []                 # exclude_prefixes = []
@@ -125,7 +146,13 @@ include_prefixes = []                 # exclude_prefixes = []
 ```
 
 `api_key_file` must be mode `0600`; the code refuses a key file readable by
-group or other, and there is no way to pass a key inline.
+group or other, and there is no way to pass a key inline. The config is
+validated on load: an unknown `provider.kind`, a duplicate collection name or an
+unsupported `quantization` is an error naming the setting. Connecting to any
+endpoint is bounded at 5 s, so a black-holed host costs one connect timeout,
+not the whole read budget; a query never waits longer than
+`query_timeout_secs` for its embedding before answering from BM25F with a
+`vector_unavailable` note.
 
 ## CLI
 
@@ -137,30 +164,58 @@ keen search --query "现金流 时间序列" --limit 5 --explain
 keen search --query "rust borrow" --filter "status == 'stable' && tag contains 'lang'"
 keen search --query "内存 对齐" --collections wiki,brain     # one flag, comma-separated
 keen search --query "内存 对齐" --collection wiki --collection brain   # repeats accumulate
+keen search --query "现金流" --lex "cash flow" --lex "资金周转"     # caller-supplied expansions
 keen get    --ids 8f2c…,41ab…            # or --path concepts/现金流.md (relative to collection root)
+keen get    --path concepts/现金流.md --from-line 30 --max-lines 40   # exact file lines
 keen status                              # effective switches + per-collection counts
 keen doctor --smoke-query "已知短语"
 keen miss   --query "…" --path concepts/现金流.md   # why did this note not come back?
 keen mcp                                 # stdio MCP server
 ```
 
-`--collection` and `--collections` are the same flag on `search`, `miss` and
-`index`; it may be repeated, values may be comma-separated, and duplicates
+`--collection` and `--collections` are the same flag on `search`, `miss`, `get`
+and `index`; it may be repeated, values may be comma-separated, and duplicates
 collapse, so `--collections wiki,brain` and `--collections wiki --collections
-brain` mean the same thing. Nothing is guessed beyond that: an unrecognised flag
-is a hard error with exit code 1, naming the flags that verb accepts. `keen
-search --collection-name wiki` fails loudly now; it used to parse cleanly, drop
-the restriction, and quietly search all six collections. `get` is the exception
-and takes no collection flag: `--path` is tried against each built collection and
-the first match wins.
+brain` mean the same thing. Nothing is guessed beyond that; every one of these
+exits 1 with a JSON error on stderr:
 
-`keen status` lists every mechanism it can see — **29** at v0.1.1 — as `name` /
+- an unrecognised flag (the message lists the flags that verb accepts);
+- an unknown collection name, on every verb (it used to be an `ok: true` empty
+  answer with a note, indistinguishable from "searched and found nothing");
+- a value that does not parse (`--limit abc`, `--min-score x`, `--rerank maybe`)
+  or is out of range (`limit` 1–50, `context-chunks` 0–3, `min-score` 0–1,
+  `from-line` ≥ 1, `max-lines` 1–2000, at most 8 `--lex`, at most 50 ids);
+- a malformed `--filter` (an unterminated quote used to abort the process);
+- `get` on a path that is not an indexed document (`nope.md`,
+  `../../etc/passwd`): only exact indexed paths are ever read;
+- `doctor` when any check fails (the JSON report is still printed on stdout).
+
+Search defaults (`limit`, `min_score`, `context_chunks`) come from `[search]`.
+`get --path` returns the indexed chunks; with `--from-line` / `--max-lines` it
+returns exactly those lines of the source file (one block, no overlap repeats,
+`max-lines` defaults to 400), plus `stale: true` when the file changed after it
+was indexed.
+
+Filters (`--filter`, MCP `filter`) see `path`, `heading`, `text`, `title`, the
+typed frontmatter keys (`status`, `confidence`, `source_type`, `date`, `updated`,
+`valid_from`, `valid_until`), `tag`/`tags`, and **any other frontmatter key**
+(`type`, `created`, `started_at`, …) — exactly the fields `keen_metadata`
+reports. The compiled fragment is bound after each statement's own parameters
+and applied to both arms: the vector arm over-fetches 400 neighbours and keeps
+the first 80 that pass.
+
+`keen status` lists every mechanism it can see — **29** — as `name` /
 `layer` (`default-on` for pure mechanics, `configured` when a model or corpus
 setting decides it) / `enabled` / `value`, so a switch that is off is visible
 rather than implied, plus one row per collection. `business_date_recency` and
 `off_topic_lexical_grounding` are the two newest; `cjk_long_query_fallback` and
 `query_embedding_cache` describe the CJK widening and the instruction-aware
-cache key documented here.
+cache key documented here. Each collection row also carries `vectors_pending`:
+every chunk owns one stored vector (identical text is embedded once and copied,
+never shared), so `chunks - vectors` is the number of chunks still waiting for
+an embedding — fresh text or an interrupted embed pass — and `keen index
+--collection <name>` closes it. A collection whose file exists but cannot be
+read shows `error` instead of disappearing from `status` and `doctor`.
 
 `--explain` adds `score_breakdown` (bm25_raw, bm25_norm, vec_sim, rrf, bonuses)
 and `routing` (per-arm timings, `alpha`, candidates, rerank skip reason); `keen
@@ -210,8 +265,8 @@ stdio, five tools, every one `readOnlyHint: true`. Gateway route `/mcp/keen`.
 
 | tool | purpose |
 |---|---|
-| `keen_search` | hybrid retrieval; `query`, `collections`, `limit`, `filter`, `context_chunks`, `min_score`, `rerank`, `explain`, `lex` |
-| `keen_get` | stored chunk text by id(s), or every chunk under a path (first matching collection wins); `from_line` / `max_lines` select a line window |
+| `keen_search` | hybrid retrieval; `query`, `collections`, `limit` (1–50), `filter`, `context_chunks` (0–3), `min_score` (0–1), `rerank`, `explain`, `lex` (≤ 8 extra BM25F sub-queries) |
+| `keen_get` | stored chunk text by id(s) (≤ 50, deduplicated), or every chunk under an indexed path; `from_line` (≥ 1) / `max_lines` (1–2000) return exact source lines |
 | `keen_status` | docs/chunks/vectors, profile hash, build time |
 | `keen_doctor` | credential readability, provider config, per-collection health |
 | `keen_metadata` | which frontmatter fields exist and their value distribution |
@@ -221,12 +276,17 @@ JSON payload — hits, paths, line numbers, score breakdown, notes — with
 `structuredContent` populated from the same value. An earlier build appended a
 second text item holding only `notes: …`, so a client that rendered the last
 content block showed the notes and looked as if the hits had been lost.
-Tool-level failures now also set `isError: true`, so a broken call is not
-indistinguishable from a healthy empty result.
+Tool-level failures set `isError: true` with `{"ok": false, "error": …}`: an
+unknown collection, a path that is not indexed, a missing `collection` on
+`keen_metadata`, and any argument of the wrong type or outside the schema range
+(`invalid params: …`). Protocol errors stay JSON-RPC errors: unknown tool
+`-32602`, a non-object or batch request `-32600`, unparsable JSON `-32700`.
+`initialize` answers with the client's protocol version when it is one keen
+supports, else its latest.
 
 `collections` accepts an array or a comma-separated string, and `collection` is
 an alias, so a string cannot silently widen to every collection. `keen_get`
-honours `from_line` / `max_lines` and reports the window it applied in `window`.
+reports the window it applied in `window`.
 
 ## Two layers of switches
 
@@ -248,8 +308,10 @@ honours `from_line` / `max_lines` and reports the window it applied in `window`.
 - **Cloud or local** — any OpenAI-compatible `/embeddings` plus a Cohere-style
   `/rerank`; ollama, llama-server, vLLM and TEI speak the same JSON, need no key
   and link no C++ runtime.
-- **Offline** — `provider.kind = "none"` (or no key): the vector arm is absent
-  and `alpha` is forced to **0.0**, which is pure BM25F, not pure vectors.
+- **Offline** — `provider.kind = "none"` (or no readable key): the vector arm is
+  absent and `alpha` is forced to **0.0**, which is pure BM25F, not pure vectors.
+  `keen index` needs no dimensions in this mode. An unreadable key is reported
+  as `vector_unavailable: …`, never as a profile mismatch.
 
 ## Measured numbers
 
@@ -272,14 +334,16 @@ Vectors: 200k at int8/512d = **104 MiB** database, KNN `k=50` in **~218 ms**.
   collection indexes with `SQLITE_OPEN_READ_ONLY`; only `index` writes. The
   `application_id = 0x4B45454E` ("KEEN") stamp refuses a foreign database.
 - **One database per collection**, so rebuilding one corpus cannot invalidate
-  another. **Profile hash** pins (provider, model, dims, quant): search reports
-  `profile_mismatch` and `index` refuses, instead of blending two vector spaces.
+  another. **Profile hash** pins (provider, model, dims, quant): `index` refuses,
+  and search skips that collection's vector arm with a `profile_mismatch` note
+  (its BM25F arm still answers) instead of blending two vector spaces.
   Changing the model means deleting that collection's sqlite and re-indexing.
 - **Content-addressed vectors** (`vhash = sha256(provider|model|dims|text_hash)`):
   unchanged paragraphs are never re-embedded; identical text is embedded once.
-- **Query-cache key includes the instruction contract**, not just
-  `provider|model|dims|query`: toggling `provider.query_instruction` changes the
-  key, so a vector computed under the other instruction can never be served.
+- **Query-cache key includes the instruction contract and the endpoint**, not
+  just `provider|model|dims|query`: toggling `provider.query_instruction` or
+  pointing `base_url` at another server changes the key, so a vector computed
+  under another contract can never be served.
 - **Contentless FTS** (`content=''`, `contentless_delete=1`) makes `snippet()` and
   `highlight()` return NULL, so snippets come from `chunks.text` in Rust. **BM25
   weights** are `bm25(fts, 0.0, 3.0, 4.0, 2.0, 1.0, 0.5)` over `chunk_id
@@ -311,12 +375,11 @@ happens when upstream moves, not whether the current version is fashionable.
 
 Two ureq migration details are worth keeping:
 
-- **Proxies are opt-in.** ureq 3 does not apply the environment on its own. The
-  agent is built with `ureq::Agent::config_builder()`, calls
-  `ureq::Proxy::try_from_env()` (`ALL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY` /
-  `NO_PROXY`), and applies the result explicitly; a host without those variables
-  behaves exactly as before. System root certificates come from the
-  `platform-verifier` feature.
+- **Proxies come from the environment.** ureq 3.5's default config already
+  reads `ALL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY`
+  (`Proxy::try_from_env()`); keen sets the same value explicitly on the agent it
+  builds, which is redundant but keeps the behaviour visible at the call site.
+  System root certificates come from the `platform-verifier` feature.
 - **The 3.x API is not the 2.x API.** `.header()` replaces `.set()`, and
   `body_mut().with_config().limit(N).read_to_vec()` replaces the old body reader.
   `ureq::Error::StatusCode(u16)` no longer carries a response body, so the status
@@ -339,6 +402,47 @@ Every run after that is incremental: only changed files and changed paragraphs
 are redone.
 
 ## Changelog
+
+### v0.1.2
+
+Precision-audit release; every item below has a regression test.
+
+- **Portable release binary.** `keen-linux-x86_64` is now a static musl build
+  from GitHub Actions; the v0.1.1 asset requested a `/nix/store` ELF interpreter
+  and did not start on ordinary distributions.
+- **Metadata filters work.** The filter's placeholders started at `?1`, which
+  the FTS statement already used for `MATCH`, so every filtered search returned
+  nothing (`path startswith …`) or failed (`bad JSON path`). Filters are now bound
+  after each statement's own parameters, apply to the vector arm as well, can
+  read any frontmatter key `keen_metadata` reports (`type`, `created`,
+  `started_at`, …) and `title`, accept multi-byte field names, and an
+  unterminated quote is an error instead of a process abort.
+- **Explicit failures.** Unknown collections are errors on every verb and MCP
+  tool; non-numeric or out-of-range flags and MCP arguments are rejected; `get`
+  on a non-indexed path is `not_found`; `keen_metadata {}` says `collection is
+  required`; `doctor` exits 1 when a check fails and no longer reports a
+  disabled reranker, offline mode or a key-less local server as failures.
+- **No silent index damage.** A file moved away and back is re-indexed (the
+  soft-deleted row used to match the "unchanged" shortcut forever); vector and
+  FTS deletes propagate errors instead of `.ok()`; `format_rev` is recorded only
+  when every document was rewritten; files over 64 MiB are skipped and named.
+- **Honest vector arm.** A profile mismatch skips that collection's vector arm
+  instead of comparing two vector spaces; an unreadable key is reported as
+  `vector_unavailable`; `collection_not_embedded` means no stored vectors, not a
+  failed query embedding; query embedding is one attempt bounded by
+  `query_timeout_secs` (default 10 s) with a 5 s connect bound, so a dead
+  endpoint degrades to BM25F in seconds instead of minutes.
+- **Same-source `keen miss`.** It replays the real `Engine::search` (candidate
+  pool, real answer, autocut-off variant) instead of a second scoring
+  implementation, so its verdict always agrees with `search`.
+- **Smaller fixes.** `lex` / `--lex` hints are real BM25F sub-queries; AutoCut
+  finds the cliff on sorted scores instead of the MMR order; the NEAR proximity
+  list is ranked by relevance; `quantization = "f32"` works; `get` windows return
+  exact source lines; `status` shows `vectors_pending` and unreadable
+  collections; business dates read `started_at` / `created` and no longer treat
+  `2026-W45/` or a digit run as a year; chunking is linear in document size; the
+  query cache key includes the endpoint; `[search]` defaults are honoured; a
+  third party's name was removed from test fixtures.
 
 ### v0.1.1
 

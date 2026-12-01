@@ -202,7 +202,7 @@ pub fn global(cfg: &Config) -> Vec<Mechanism> {
         } else {
             "off".into()
         },
-        note: "keyed on provider|model|dims|instruction-state|query, so switching models or toggling the query instruction cannot serve a stale vector".into(),
+        note: "keyed on provider|endpoint|model|dims|instruction-state|query, so switching models, servers or the query instruction cannot serve a stale vector".into(),
     });
 
     out.push(Mechanism {
@@ -309,8 +309,15 @@ pub fn collections(cfg: &Config, stats: &[crate::model::CollectionStats]) -> Vec
             "docs": s.docs,
             "chunks": s.chunks,
             "vectors": s.vectors,
+            // Every chunk owns one stored vector (identical text is embedded
+            // once and then copied, not shared), so `chunks - vectors` is the
+            // number of chunks still waiting for an embedding: fresh text or an
+            // interrupted embed pass. `keen index --collection <name>` closes it.
+            "vectors_pending": if c.map(|c| c.embed).unwrap_or(false) { (s.chunks - s.vectors).max(0) } else { 0 },
             "profile_hash": s.profile_hash,
             "built_at": s.built_at,
+            "built": !s.stale,
+            "error": s.error,
             "embedded": s.vectors > 0,
             "embed_configured": c.map(|c| c.embed).unwrap_or(false),
             "dims": c.map(|c| cfg.dims_for(c)).unwrap_or(0),

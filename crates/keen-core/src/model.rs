@@ -120,6 +120,12 @@ pub struct ScoreBreakdown {
     pub rerank_applied: bool,
     pub fused: f32,
     pub final_score: f32,
+    /// Rank in the BM25F candidate list of this chunk's collection, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keyword_rank: Option<usize>,
+    /// Rank in the vector candidate list of this chunk's collection, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vector_rank: Option<usize>,
 }
 
 /// One row of the mechanisms report: which switch is on, and at what value.
@@ -144,6 +150,9 @@ pub struct CollectionStats {
     pub profile_hash: String,
     pub built_at: String,
     pub stale: bool,
+    /// Why the collection could not be read, when it exists but is unusable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Result envelope returned by the library and serialized by the CLI.

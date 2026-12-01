@@ -14,7 +14,7 @@ use crate::scan::{scan, ScanOptions};
 use crate::schema::{get_meta, open_rw, profile_hash, upsert_meta};
 use crate::tokenize::index_text;
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -74,9 +74,15 @@ pub struct EmbedPass<'a> {
 /// changed. That keeps a correctness fix from turning into a full re-embed.
 pub const FORMAT_REV: &str = "2";
 
+/// Largest Markdown file the indexer reads. A note this size is an export or a
+/// log, not a note; reading it whole (plus per-character offsets for chunking)
+/// would cost several times its size in memory. Skipped files are counted in
+/// `errors` and named in `first_error`, never dropped silently.
+pub const MAX_DOC_BYTES: u64 = 64 * 1024 * 1024;
+
 pub fn index_collection(plan: &IndexPlan<'_>) -> Result<IndexReport> {
     let mut report = IndexReport::default();
-    let conn = open_rw(plan.db_path, plan.dims)?;
+    let conn = open_rw(plan.db_path, plan.dims, plan.quant)?;
 
     // A format revision invalidates the *content* shortcuts, not the profile:
     // the same provider/model can still answer, it just has to be re-chunked.
@@ -89,7 +95,7 @@ pub fn index_collection(plan: &IndexPlan<'_>) -> Result<IndexReport> {
                 "collection `{}` was built with profile {} but this run wants {}. \
                  Delete {} and re-index, or restore the previous provider settings.",
                 plan.collection,
-                &existing[..12],
+                existing.get(..12).unwrap_or(&existing),
                 &want_profile[..12],
                 plan.db_path.display()
             );
@@ -107,7 +113,12 @@ pub fn index_collection(plan: &IndexPlan<'_>) -> Result<IndexReport> {
 
     let mut known: HashMap<String, (String, i64, i64)> = HashMap::new();
     {
-        let mut stmt = conn.prepare("SELECT path, doc_hash, mtime, size FROM docs")?;
+        // Active rows only. A soft-deleted row kept its old mtime/size/hash, so
+        // a file moved away and back again matched the "unchanged" shortcuts
+        // and stayed out of the index for good (and every idle run re-reported
+        // it as `removed`).
+        let mut stmt =
+            conn.prepare("SELECT path, doc_hash, mtime, size FROM docs WHERE active = 1")?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -127,8 +138,9 @@ pub fn index_collection(plan: &IndexPlan<'_>) -> Result<IndexReport> {
     for f in &files {
         let meta = match std::fs::metadata(&f.abs) {
             Ok(m) => m,
-            Err(_) => {
+            Err(e) => {
                 report.errors += 1;
+                report.first_error.get_or_insert(format!("{}: stat: {e}", f.rel));
                 continue;
             }
         };
@@ -140,18 +152,28 @@ pub fn index_collection(plan: &IndexPlan<'_>) -> Result<IndexReport> {
             .unwrap_or(0);
         let size = meta.len() as i64;
 
-        if let Some((hash, kmtime, ksize)) = known.get(&f.rel) {
+        if let Some((_, kmtime, ksize)) = known.get(&f.rel) {
             if *kmtime == mtime && *ksize == size && !format_changed {
                 report.unchanged += 1;
                 continue;
             }
-            let _ = hash;
+        }
+        if meta.len() > MAX_DOC_BYTES {
+            report.errors += 1;
+            report.first_error.get_or_insert(format!(
+                "{}: {} bytes exceeds the {} byte limit; not indexed",
+                f.rel,
+                meta.len(),
+                MAX_DOC_BYTES
+            ));
+            continue;
         }
 
         let raw = match std::fs::read_to_string(&f.abs) {
             Ok(r) => r,
-            Err(_) => {
+            Err(e) => {
                 report.errors += 1;
+                report.first_error.get_or_insert(format!("{}: read: {e}", f.rel));
                 continue;
             }
         };
@@ -160,12 +182,14 @@ pub fn index_collection(plan: &IndexPlan<'_>) -> Result<IndexReport> {
         if let Some((hash, _, _)) = known.get(&f.rel) {
             if *hash == doc.doc_hash && !format_changed {
                 // Content identical: refresh mtime only, keep all embeddings.
-                if let Ok(tx) = conn.unchecked_transaction() {
-                    let _ = tx.execute(
-                        "UPDATE docs SET mtime=?2, size=?3 WHERE path=?1",
-                        params![f.rel, mtime, size],
-                    );
-                    let _ = tx.commit();
+                // A failed refresh is harmless (the file is re-hashed next run)
+                // but still reported, not swallowed.
+                if let Err(e) = conn.execute(
+                    "UPDATE docs SET mtime=?2, size=?3 WHERE path=?1",
+                    params![f.rel, mtime, size],
+                ) {
+                    report.errors += 1;
+                    report.first_error.get_or_insert(format!("{}: refresh mtime: {e}", f.rel));
                 }
                 report.unchanged += 1;
                 continue;
@@ -173,7 +197,6 @@ pub fn index_collection(plan: &IndexPlan<'_>) -> Result<IndexReport> {
             report.updated += 1;
         } else {
             report.indexed += 1;
-            upsert_meta(&conn, "built_at", &now_iso())?;
         }
 
         match write_document(&conn, &doc, &plan.chunk, plan) {
@@ -195,15 +218,28 @@ pub fn index_collection(plan: &IndexPlan<'_>) -> Result<IndexReport> {
             report.removed += 1;
         }
     }
+    let document_errors = report.errors;
 
     if let Some(pass) = &plan.embed {
         report.embedded = embed_missing(&conn, pass, plan.dims, plan.quant, &mut report)?;
     }
 
-    // Record the revision only after the whole pass succeeded. A crash midway
-    // leaves the old value, so the next run redoes the migration instead of
-    // trusting a half-rebuilt collection.
-    upsert_meta(&conn, "format_rev", FORMAT_REV)?;
+    // `built_at` is the time the index content last changed, not the time a
+    // new file last appeared.
+    if report.indexed + report.updated + report.removed + report.embedded > 0
+        || get_meta(&conn, "built_at").is_none()
+    {
+        upsert_meta(&conn, "built_at", &now_iso())?;
+    }
+
+    // Record the revision only after every document was rewritten under it. A
+    // crash midway, or a document that failed, leaves the old value, so the
+    // next run redoes the migration instead of trusting a half-rebuilt
+    // collection (a failed document keeps its old mtime and would otherwise be
+    // skipped as unchanged forever).
+    if document_errors == 0 {
+        upsert_meta(&conn, "format_rev", FORMAT_REV)?;
+    }
 
     Ok(report)
 }
@@ -288,22 +324,7 @@ fn write_document(
 
     // Remove previous rows for this path. FTS is contentless, so it must be
     // deleted explicitly and *before* the chunk rows so the join still works.
-    let old_chunk_ids: Vec<String> = {
-        let mut stmt = tx.prepare("SELECT chunk_id FROM chunks WHERE path = ?1")?;
-        let rows = stmt.query_map([doc.path.as_str()], |r| r.get::<_, String>(0))?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()?
-    };
-    for cid in &old_chunk_ids {
-        let rowid: Option<i64> = tx
-            .query_row("SELECT id FROM chunks WHERE chunk_id = ?1", [cid], |r| r.get(0))
-            .ok();
-        if let Some(rid) = rowid {
-            tx.execute("DELETE FROM fts WHERE rowid = ?1", [rid]).ok();
-        }
-        tx.execute("DELETE FROM vec WHERE rowid = (SELECT rowid FROM vectors WHERE chunk_id = ?1)", [cid]).ok();
-        tx.execute("DELETE FROM vectors WHERE chunk_id = ?1", [cid]).ok();
-    }
-    tx.execute("DELETE FROM chunks WHERE path = ?1", [doc.path.as_str()])?;
+    delete_chunk_rows(&tx, &doc.path)?;
 
     let tags = doc.frontmatter.tags.join(" ");
     let meta_json = serde_json::json!({
@@ -326,13 +347,15 @@ fn write_document(
         written += 1;
 
         // Reuse an existing vector for identical content, elsewhere in the db.
+        // "No such row" is the normal miss; any other error is a real failure.
         let existing: Option<i64> = tx
             .query_row(
                 "SELECT rowid FROM vectors WHERE vhash = ?1 AND rowid IN (SELECT rowid FROM vec)",
                 [vhash.as_str()],
                 |r| r.get(0),
             )
-            .ok();
+            .optional()
+            .context("look up a reusable vector")?;
         match existing {
             Some(src) => {
                 tx.execute(
@@ -571,23 +594,36 @@ fn meta_summary(fm: &crate::model::Frontmatter) -> String {
     parts.join(" · ")
 }
 
-fn delete_document(conn: &Connection, path: &str) -> Result<()> {
-    let tx = conn.unchecked_transaction()?;
+/// Remove every chunk of `path` together with its FTS row, vector map row and
+/// stored vector, inside the caller's transaction.
+///
+/// FTS is contentless, so it must be deleted explicitly and *before* the chunk
+/// rows. Each delete propagates its error: these used to be `.ok()`, so a
+/// failed `vec` delete left an orphan vector the transaction then committed.
+fn delete_chunk_rows(tx: &rusqlite::Transaction<'_>, path: &str) -> Result<()> {
     let rows: Vec<(i64, String)> = {
         let mut stmt = tx.prepare("SELECT id, chunk_id FROM chunks WHERE path = ?1")?;
         let it = stmt.query_map([path], |r| Ok((r.get(0)?, r.get(1)?)))?;
         it.collect::<std::result::Result<Vec<_>, _>>()?
     };
     for (rowid, cid) in rows {
-        tx.execute("DELETE FROM fts WHERE rowid = ?1", [rowid]).ok();
+        tx.execute("DELETE FROM fts WHERE rowid = ?1", [rowid])
+            .with_context(|| format!("delete fts row of {cid}"))?;
         tx.execute(
             "DELETE FROM vec WHERE rowid = (SELECT rowid FROM vectors WHERE chunk_id = ?1)",
             [cid.as_str()],
         )
-        .ok();
-        tx.execute("DELETE FROM vectors WHERE chunk_id = ?1", [cid.as_str()]).ok();
+        .with_context(|| format!("delete vector of {cid}"))?;
+        tx.execute("DELETE FROM vectors WHERE chunk_id = ?1", [cid.as_str()])
+            .with_context(|| format!("delete vector map row of {cid}"))?;
     }
     tx.execute("DELETE FROM chunks WHERE path = ?1", [path])?;
+    Ok(())
+}
+
+fn delete_document(conn: &Connection, path: &str) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    delete_chunk_rows(&tx, path)?;
     tx.execute("UPDATE docs SET active = 0 WHERE path = ?1", [path])?;
     tx.commit()?;
     Ok(())
@@ -612,6 +648,7 @@ pub fn collection_stats(conn: &Connection, name: &str) -> Result<crate::model::C
         profile_hash: profile,
         built_at,
         stale: false,
+        error: None,
     })
 }
 
@@ -776,7 +813,7 @@ mod tests {
         // assert the table really holds them so a dropped write cannot hide
         // behind a passing assertion later.
         {
-            let conn = open_rw(&db, 8).unwrap();
+            let conn = open_rw(&db, 8, "int8").unwrap();
             let mut stmt = conn
                 .prepare("SELECT id, chunk_id, text_hash FROM chunks WHERE path = 'a.md' ORDER BY id")
                 .unwrap();
@@ -829,14 +866,111 @@ mod tests {
             "reuse must keep every untouched vector; only the rewritten chunk loses one"
         );
         let orphan_vectors: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM vec e JOIN vectors v ON v.rowid = e.rowid
-                  WHERE v.chunk_id NOT IN (SELECT chunk_id FROM chunks)",
-                [],
-                |r| r.get(0),
-            )
+            .query_row("SELECT COUNT(*) FROM vec WHERE rowid NOT IN (SELECT id FROM chunks)", [], |r| r.get(0))
             .unwrap();
         assert_eq!(orphan_vectors, 0, "a vector row may never outlive its chunk");
+    }
+}
+
+/// The reuse invariant through the real embedding client, against a local
+/// OpenAI-compatible stub that records every text it is asked to embed.
+#[cfg(test)]
+mod mock_embedding_tests {
+    use super::*;
+    use crate::testutil::start_stub;
+    use std::fs;
+
+    fn count(db: &Path, sql: &str) -> i64 {
+        let conn = crate::schema::open_ro(db).unwrap();
+        conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn editing_one_chunk_re_embeds_exactly_that_chunk() {
+        let (url, log) = start_stub();
+        let cfg: crate::config::Config = toml::from_str(&format!(
+            "[provider]\nkind = \"openai-compatible\"\nbase_url = \"{url}\"\nmodel = \"mock-embed\"\nnative_dims = 8\nbatch_size = 2\n"
+        ))
+        .unwrap();
+        let embedder = crate::provider::Embedder::from_config(&cfg).unwrap().unwrap();
+
+        let root = std::env::temp_dir().join(format!("keen-w-mock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        let body = |last: &str| {
+            format!(
+                "# 现金流笔记\n\n## 一\n\n资金流入与流出的时间序列要按周对齐，口径和账期一起看，不能只看余额。\n\n\
+                 ## 二\n\n沉没成本已经发生且不可回收，只比较未来的增量收益与增量成本。\n\n\
+                 ## 三\n\n{last}\n"
+            )
+        };
+        fs::write(vault.join("a.md"), body("检索底座的向量分层决定回填成本。")).unwrap();
+        let db = root.join("c.sqlite");
+        let plan = IndexPlan {
+            vault_root: &vault,
+            db_path: &db,
+            collection: "c",
+            scan: ScanOptions::default(),
+            chunk: ChunkOptions { target_chars: 60, overlap_chars: 0, min_chars: 10, breadcrumbs: true },
+            dims: 8,
+            quant: "int8",
+            provider_id: embedder.provider_id(),
+            model_id: embedder.model_id(),
+            embed: Some(EmbedPass { embedder: &embedder, dims: 8, quant: "int8", concurrency: 2 }),
+        };
+        let orphans = "SELECT COUNT(*) FROM vec WHERE rowid NOT IN (SELECT id FROM chunks)";
+        let unembedded = "SELECT COUNT(*) FROM chunks WHERE id NOT IN (SELECT rowid FROM vec)";
+
+        // 1. Cold build: every chunk is embedded once, through the stub.
+        let first = index_collection(&plan).unwrap();
+        assert_eq!(first.errors, 0, "{:?}", first.first_error);
+        let total = first.chunks_written;
+        assert!(total >= 2, "fixture must split into several chunks, got {total}");
+        assert_eq!(first.embedded, total);
+        assert_eq!(log.lock().unwrap().len(), total, "one request input per chunk");
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM vec"), total as i64);
+        assert_eq!(count(&db, unembedded), 0);
+
+        // 2. Edit one chunk (same length, so no boundary can move): exactly
+        //    that text goes to the provider, and the table stays the same size.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        fs::write(vault.join("a.md"), body("检索底座的向量分层决定回填开销。")).unwrap();
+        log.lock().unwrap().clear();
+        let second = index_collection(&plan).unwrap();
+        assert_eq!(second.errors, 0, "{:?}", second.first_error);
+        assert_eq!(second.chunks_written, total, "layout must not drift");
+        assert_eq!(second.chunks_reused, total - 1);
+        assert_eq!(second.embedded, 1, "only the edited chunk is re-embedded");
+        let sent = log.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1, "provider saw {sent:?}");
+        assert!(sent[0].contains("回填开销"), "{sent:?}");
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM vec"), total as i64, "vec row count is unchanged");
+        assert_eq!(count(&db, orphans), 0);
+        assert_eq!(count(&db, unembedded), 0);
+
+        // 3. Idle run: nothing is sent.
+        log.lock().unwrap().clear();
+        let idle = index_collection(&plan).unwrap();
+        assert_eq!((idle.unchanged, idle.embedded), (1, 0));
+        assert!(log.lock().unwrap().is_empty());
+
+        // 4. Move the file away: its vectors go with it, and a second run does
+        //    not report the same removal again.
+        fs::rename(vault.join("a.md"), root.join("a.md.away")).unwrap();
+        assert_eq!(index_collection(&plan).unwrap().removed, 1);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM vec"), 0);
+        assert_eq!(index_collection(&plan).unwrap().removed, 0, "a removal is reported once");
+
+        // 5. Move it back unchanged (same bytes, same mtime): it is indexed
+        //    again instead of matching the soft-deleted row's shortcuts.
+        fs::rename(root.join("a.md.away"), vault.join("a.md")).unwrap();
+        let back = index_collection(&plan).unwrap();
+        assert_eq!(back.indexed, 1, "{back:?}");
+        assert_eq!(back.chunks_written, total);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM vec"), total as i64);
+        assert_eq!(count(&db, orphans), 0);
+        let _ = fs::remove_dir_all(&root);
     }
 }
 
@@ -895,13 +1029,13 @@ mod format_revision_tests {
 
         // Simulate an index built by an older revision.
         {
-            let conn = open_rw(&db, 8).unwrap();
+            let conn = open_rw(&db, 8, "int8").unwrap();
             upsert_meta(&conn, "format_rev", "1").unwrap();
         }
         let second = index(&vault, &db);
         assert_eq!(second.unchanged, 0, "a revision bump must re-read every document");
         assert!(second.updated >= 1, "the document must be rebuilt, got {second:?}");
-        let conn = open_rw(&db, 8).unwrap();
+        let conn = open_rw(&db, 8, "int8").unwrap();
         assert_eq!(get_meta(&conn, "format_rev").as_deref(), Some(FORMAT_REV));
         let _ = fs::remove_dir_all(vault.parent().unwrap());
     }

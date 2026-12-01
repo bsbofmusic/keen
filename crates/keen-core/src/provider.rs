@@ -34,9 +34,18 @@ const MAX_RERANK_BODY: u64 = 8 * 1024 * 1024;
 /// so we ask explicitly when one is set: an operator behind a corporate proxy
 /// gets working requests without keen inventing its own proxy configuration,
 /// and a host with no proxy variables behaves exactly as before.
+/// Upper bound on establishing a connection.
+///
+/// `timeout_global` alone let a black-holed endpoint (dropped SYNs) hold every
+/// attempt for the full read budget. A healthy endpoint connects in well under
+/// a second, so the connect phase gets its own short bound while the configured
+/// timeout still governs slow-but-alive responses.
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 fn http_agent(timeout: std::time::Duration) -> ureq::Agent {
     let mut config = ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
+        .timeout_connect(Some(timeout.min(CONNECT_TIMEOUT)))
         .user_agent(concat!("keen/", env!("CARGO_PKG_VERSION")));
     if let Some(proxy) = ureq::Proxy::try_from_env() {
         config = config.proxy(Some(proxy));
@@ -63,6 +72,7 @@ pub struct Embedder {
     model: String,
     api_key: Option<String>,
     timeout: std::time::Duration,
+    query_timeout: std::time::Duration,
     batch: usize,
     dims: usize,
     instruction: Option<String>,
@@ -98,6 +108,9 @@ impl Embedder {
             model: p.model.clone(),
             api_key: key,
             timeout: std::time::Duration::from_secs(p.timeout_secs.max(1)),
+            query_timeout: std::time::Duration::from_secs(
+                p.query_timeout_secs.clamp(1, p.timeout_secs.max(1)),
+            ),
             batch: p.batch_size.max(1),
             dims: p.native_dims,
             instruction,
@@ -107,6 +120,11 @@ impl Embedder {
 
     pub fn model_id(&self) -> &str {
         &self.model
+    }
+
+    /// `base_url + endpoint_path`: which server answers, for cache identity.
+    pub fn endpoint(&self) -> String {
+        format!("{}{}", self.base_url, self.path)
     }
 
     pub fn provider_id(&self) -> &'static str {
@@ -133,21 +151,34 @@ impl Embedder {
 
     /// Embed documents. No instruction prefix is applied: the model card states
     /// retrieval documents need none, and adding one costs recall.
+    ///
+    /// Indexing retries transient failures: a lost batch costs a re-run.
     pub fn embed_documents(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-        self.embed_raw(texts)
+        self.embed_raw(texts, self.timeout, 3)
     }
 
     /// Embed one query with the optional instruction prefix.
+    ///
+    /// One attempt, bounded by `query_timeout_secs`: a failed query embedding
+    /// already degrades to pure BM25F, so retrying only delays that answer.
+    /// Three attempts at the indexing timeout used to hold a query for minutes
+    /// on a black-holed endpoint, far past any MCP client or gateway timeout,
+    /// so the BM25 fallback never reached the caller.
     pub fn embed_query(&self, query: &str) -> Result<Vec<f32>> {
         let text = match &self.instruction {
             Some(t) => t.replace("{q}", query),
             None => query.to_string(),
         };
-        let mut v = self.embed_raw(&[text])?;
+        let mut v = self.embed_raw(&[text], self.query_timeout, 1)?;
         v.pop().ok_or_else(|| anyhow!("embedding response was empty"))
     }
 
-    fn embed_raw(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+    fn embed_raw(
+        &self,
+        texts: &[String],
+        timeout: std::time::Duration,
+        attempts: u32,
+    ) -> Result<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
@@ -166,8 +197,9 @@ impl Embedder {
         let _ = &mut body;
 
         let mut last_err = None;
-        for attempt in 0..3 {
-            match self.post_json(&url, &body) {
+        let agent = http_agent(timeout);
+        for attempt in 0..attempts.max(1) {
+            match self.post_json(&agent, &url, &body) {
                 Ok(bytes) => {
                     let parsed: EmbedResponse = serde_json::from_slice(&bytes)
                         .with_context(|| "parse embeddings response")?;
@@ -193,7 +225,7 @@ impl Embedder {
                 }
                 Err(e) => {
                     last_err = Some(e);
-                    if attempt < 2 {
+                    if attempt + 1 < attempts {
                         std::thread::sleep(std::time::Duration::from_millis(250 * (1 << attempt)));
                     }
                 }
@@ -202,8 +234,7 @@ impl Embedder {
         Err(last_err.unwrap_or_else(|| anyhow!("embedding request failed")))
     }
 
-    fn post_json(&self, url: &str, body: &serde_json::Value) -> Result<Vec<u8>> {
-        let agent = http_agent(self.timeout);
+    fn post_json(&self, agent: &ureq::Agent, url: &str, body: &serde_json::Value) -> Result<Vec<u8>> {
         let mut req = agent.post(url).header("Content-Type", "application/json");
         if let Some(k) = &self.api_key {
             req = req.header("Authorization", &format!("Bearer {k}"));
@@ -338,31 +369,34 @@ pub fn probe(cfg: &Config) -> Vec<(String, bool, String)> {
     let mut out = Vec::new();
     match read_key(cfg.provider.api_key_file.as_deref()) {
         Ok(Some(_)) => out.push(("api_key".into(), true, "readable".into())),
-        Ok(None) => out.push((
-            "api_key".into(),
-            cfg.provider.kind == "none",
-            "no key file configured".into(),
-        )),
+        // Local servers (ollama, llama-server, vLLM, TEI) need no key.
+        Ok(None) => out.push(("api_key".into(), true, "no key file configured".into())),
         Err(e) => out.push(("api_key".into(), false, format!("{e:#}"))),
     }
+    // A switch that is off by configuration is healthy, not failing: offline
+    // and "no reranker" are valid deployments, and reporting them as `ok:false`
+    // meant `doctor` could never pass with the default config.
     out.push((
-        "vetors".into(),
-        cfg.vectors_enabled(),
+        "vectors".into(),
+        true,
         if cfg.vectors_enabled() {
             format!("{} @ {}", cfg.provider.model, cfg.provider.base_url)
         } else {
             "disabled (pure BM25F)".into()
         },
     ));
-    out.push((
-        "reranker".into(),
-        cfg.reranker.enabled,
-        if cfg.reranker.enabled {
-            format!("{} @ {}", cfg.reranker.model, cfg.reranker.base_url)
-        } else {
-            "disabled".into()
-        },
-    ));
+    if cfg.reranker.enabled {
+        let (ok, detail) = match read_key(cfg.reranker.api_key_file.as_deref()) {
+            Ok(_) if cfg.reranker.base_url.trim().is_empty() || cfg.reranker.model.trim().is_empty() => {
+                (false, "enabled but base_url or model is empty".to_string())
+            }
+            Ok(_) => (true, format!("{} @ {}", cfg.reranker.model, cfg.reranker.base_url)),
+            Err(e) => (false, format!("api_key_file: {e:#}")),
+        };
+        out.push(("reranker".into(), ok, detail));
+    } else {
+        out.push(("reranker".into(), true, "disabled".into()));
+    }
     out
 }
 

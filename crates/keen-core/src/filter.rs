@@ -17,13 +17,43 @@
 use anyhow::{anyhow, bail, Result};
 use rusqlite::types::Value;
 
-/// Column-backed fields. Everything else resolves through `meta_json`.
-const COLUMN_FIELDS: &[&str] = &["path", "title", "heading", "text"];
+/// Column-backed fields on `chunks`. `title` lives on `docs` and is resolved
+/// through a correlated subquery; everything else is frontmatter.
+const COLUMN_FIELDS: &[&str] = &["path", "heading", "text"];
+
+/// Frontmatter keys stored as top-level `meta_json` members. Every other key is
+/// kept in `meta_json.extra` as `[key, value]` pairs (multi-valued keys repeat).
+const TOP_LEVEL_META: &[&str] = &[
+    "status", "confidence", "source_type", "date", "updated", "valid_from", "valid_until",
+];
 
 #[derive(Debug, Clone)]
 pub struct CompiledFilter {
+    /// SQL with placeholders numbered from `?1`. Never splice this directly
+    /// into a statement that binds its own parameters first; use [`Self::sql_at`].
     pub sql: String,
     pub args: Vec<Value>,
+}
+
+impl CompiledFilter {
+    /// The fragment with every `?N` shifted by `offset`, for a statement whose
+    /// own parameters occupy `?1..=?offset`.
+    ///
+    /// The fragment used to be spliced in unchanged after a `MATCH ?1`, so the
+    /// filter's first argument was silently read from the MATCH expression:
+    /// `path startswith 'x'` compared the path with the FTS query and returned
+    /// nothing, and `status == 'x'` failed with "bad JSON path". Placeholders
+    /// only ever appear as `?N` here (values are bound, never inlined), so the
+    /// rewrite is exact.
+    pub fn sql_at(&self, offset: usize) -> String {
+        static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        let re = RE.get_or_init(|| regex::Regex::new(r"\?(\d+)").expect("constant regex"));
+        re.replace_all(&self.sql, |c: &regex::Captures<'_>| {
+            let n: usize = c[1].parse().unwrap_or(0);
+            format!("?{}", n + offset)
+        })
+        .into_owned()
+    }
 }
 
 pub fn compile(input: &str, alias: &str) -> Result<Option<CompiledFilter>> {
@@ -68,7 +98,7 @@ impl<'a> Parser<'a> {
 
     fn eat(&mut self, lit: &str) -> bool {
         self.skip_ws();
-        if self.src[self.pos..].starts_with(lit.as_bytes()) {
+        if self.src.get(self.pos..).is_some_and(|rest| rest.starts_with(lit.as_bytes())) {
             self.pos += lit.len();
             true
         } else {
@@ -113,20 +143,17 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_condition(&mut self) -> Result<String> {
-        let field = self.read_ident()?;
-        if field.is_empty() {
+        let raw_field = self.read_ident()?;
+        if raw_field.is_empty() {
             bail!("expected a field name at byte {}", self.pos);
         }
-        let field = field.to_ascii_lowercase();
-
         // `has:<field>` is sugar for "key exists".
         if self.eat(":") {
             let target = self.read_ident()?;
-            return Ok(self.exists_expr(&target.to_ascii_lowercase()));
-        }
-        if field == "has" && self.eat(":") {
-            let target = self.read_ident()?;
-            return Ok(self.exists_expr(&target.to_ascii_lowercase()));
+            if target.is_empty() {
+                bail!("expected a field name after `{raw_field}:`");
+            }
+            return Ok(self.exists_expr(&target));
         }
 
         self.skip_ws();
@@ -145,12 +172,12 @@ impl<'a> Parser<'a> {
                 bail!("expected `..` in between range");
             }
             let hi = self.read_value()?;
-            return Ok(self.range_expr(&field, &lo, &hi));
+            return Ok(self.range_expr(&raw_field, &lo, &hi));
         }
 
         let op = self.read_op()?;
         let value = self.read_value()?;
-        self.condition_expr(&field, op, &value)
+        self.condition_expr(&raw_field, op, &value)
     }
 
     fn read_op(&mut self) -> Result<&'static str> {
@@ -179,16 +206,17 @@ impl<'a> Parser<'a> {
 
     fn read_ident(&mut self) -> Result<String> {
         self.skip_ws();
-        let start = self.pos;
-        while self.pos < self.src.len() {
-            let c = self.src[self.pos] as char;
-            if c.is_alphanumeric() || c == '_' || c == '-' || c == '.' {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-        Ok(String::from_utf8_lossy(&self.src[start..self.pos]).to_string())
+        // Decode characters, not bytes: a byte-wise scan stops in the middle of
+        // a multi-byte UTF-8 key (`作者`) and mangles it.
+        let rest = std::str::from_utf8(self.src.get(self.pos..).unwrap_or_default())
+            .map_err(|_| anyhow!("filter is not valid UTF-8 at byte {}", self.pos))?;
+        let len: usize = rest
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '-' || *c == '.')
+            .map(char::len_utf8)
+            .sum();
+        self.pos += len;
+        Ok(rest[..len].to_string())
     }
 
     fn read_value(&mut self) -> Result<String> {
@@ -198,6 +226,11 @@ impl<'a> Parser<'a> {
             let start = self.pos;
             while self.pos < self.src.len() && self.src[self.pos] as char != q {
                 self.pos += 1;
+            }
+            if self.pos >= self.src.len() {
+                // Stepping past the end here used to panic (and, with
+                // `panic = "abort"`, take the MCP server down with it).
+                bail!("unterminated quote starting at byte {}", start - 1);
             }
             let v = String::from_utf8_lossy(&self.src[start..self.pos]).to_string();
             self.pos += 1;
@@ -218,29 +251,54 @@ impl<'a> Parser<'a> {
         Ok(v)
     }
 
-    fn exists_expr(&mut self, field: &str) -> String {
-        if COLUMN_FIELDS.contains(&field) {
-            return format!("{}.{} IS NOT NULL", self.alias, field);
+    /// Where a field's value lives.
+    fn target(&mut self, raw: &str) -> Target {
+        let field = raw.to_ascii_lowercase();
+        if COLUMN_FIELDS.contains(&field.as_str()) {
+            return Target::Expr(format!("{}.{}", self.alias, field));
         }
-        if field == "tags" {
+        if field == "title" {
+            // `chunks` has no title column; the title is per document.
+            return Target::Expr(format!(
+                "(SELECT d.title FROM docs d WHERE d.path = {}.path)",
+                self.alias
+            ));
+        }
+        if TOP_LEVEL_META.contains(&field.as_str()) {
+            self.args.push(Value::Text(format!("$.\"{field}\"")));
+            return Target::Expr(format!("json_extract({}.meta_json, ?{})", self.alias, self.args.len()));
+        }
+        // Any other frontmatter key (`type`, `created`, `started_at`, ...) is
+        // stored in `extra`. `keen_metadata` reports these keys, so a filter on
+        // them must look there too; `json_extract(meta_json, '$.type')` is
+        // always NULL and used to match nothing, silently.
+        self.args.push(Value::Text(raw.to_string()));
+        Target::Extra(self.args.len())
+    }
+
+    /// Wrap a predicate over the field's value expression.
+    fn predicate(&self, t: Target, pred: impl FnOnce(&str) -> String) -> String {
+        match t {
+            Target::Expr(e) => pred(&e),
+            Target::Extra(k) => format!(
+                "EXISTS (SELECT 1 FROM json_each({a}.meta_json, '$.extra') e \
+                 WHERE json_extract(e.value, '$[0]') = ?{k} AND {p})",
+                a = self.alias,
+                p = pred("json_extract(e.value, '$[1]')")
+            ),
+        }
+    }
+
+    fn exists_expr(&mut self, raw: &str) -> String {
+        if raw.eq_ignore_ascii_case("tags") || raw.eq_ignore_ascii_case("tag") {
             return format!("json_array_length({}.meta_json, '$.tags') > 0", self.alias);
         }
-        self.args.push(Value::Text(format!("$.{field}")));
-        format!("json_extract({}.meta_json, ?{}) IS NOT NULL", self.alias, self.args.len())
+        let t = self.target(raw);
+        self.predicate(t, |v| format!("{v} IS NOT NULL"))
     }
 
-    fn col_expr(&mut self, field: &str) -> String {
-        if COLUMN_FIELDS.contains(&field) {
-            format!("{}.{}", self.alias, field)
-        } else if field == "tags" || field == "tag" {
-            format!("{}.meta_json", self.alias)
-        } else {
-            self.args.push(Value::Text(format!("$.{field}")));
-            format!("json_extract({}.meta_json, ?{})", self.alias, self.args.len())
-        }
-    }
-
-    fn condition_expr(&mut self, field: &str, op: &str, value: &str) -> Result<String> {
+    fn condition_expr(&mut self, raw: &str, op: &str, value: &str) -> Result<String> {
+        let field = raw.to_ascii_lowercase();
         if field == "tags" || field == "tag" {
             let raw = match op {
                 "LIKE_CONTAINS" => format!("%{}%", escape_like(value)),
@@ -270,35 +328,34 @@ impl<'a> Parser<'a> {
 
         // Numeric/date comparison against json_extract results needs SQLite's
         // dynamic typing; for the column-backed string fields we compare as text.
-        let col = self.col_expr(field);
-        match op {
-            "LIKE_CONTAINS" => {
-                self.args.push(Value::Text(format!("%{}%", escape_like(value))));
-                Ok(format!("{col} LIKE ?{} ESCAPE '\\'", self.args.len()))
-            }
-            "LIKE_PREFIX" => {
-                self.args.push(Value::Text(format!("{}%", escape_like(value))));
-                Ok(format!("{col} LIKE ?{} ESCAPE '\\'", self.args.len()))
-            }
-            "LIKE_SUFFIX" => {
-                self.args.push(Value::Text(format!("%{}", escape_like(value))));
-                Ok(format!("{col} LIKE ?{} ESCAPE '\\'", self.args.len()))
-            }
-            other => {
-                self.args.push(Value::Text(value.to_string()));
-                Ok(format!("{col} {other} ?{}", self.args.len()))
-            }
-        }
+        let t = self.target(raw);
+        let (sql_op, bound) = match op {
+            "LIKE_CONTAINS" => ("LIKE", format!("%{}%", escape_like(value))),
+            "LIKE_PREFIX" => ("LIKE", format!("{}%", escape_like(value))),
+            "LIKE_SUFFIX" => ("LIKE", format!("%{}", escape_like(value))),
+            other => (other, value.to_string()),
+        };
+        self.args.push(Value::Text(bound));
+        let n = self.args.len();
+        let escape = if sql_op == "LIKE" { " ESCAPE '\\'" } else { "" };
+        Ok(self.predicate(t, |v| format!("{v} {sql_op} ?{n}{escape}")))
     }
 
-    fn range_expr(&mut self, field: &str, lo: &str, hi: &str) -> String {
-        let col = self.col_expr(field);
+    fn range_expr(&mut self, raw: &str, lo: &str, hi: &str) -> String {
+        let t = self.target(raw);
         self.args.push(Value::Text(lo.to_string()));
         let a = self.args.len();
         self.args.push(Value::Text(hi.to_string()));
         let b = self.args.len();
-        format!("{col} BETWEEN ?{a} AND ?{b}")
+        self.predicate(t, |v| format!("{v} BETWEEN ?{a} AND ?{b}"))
     }
+}
+
+enum Target {
+    /// A scalar SQL expression (column, subquery or `json_extract`).
+    Expr(String),
+    /// A key in `meta_json.extra`; the payload is the placeholder of the key.
+    Extra(usize),
 }
 
 fn escape_like(s: &str) -> String {
@@ -365,5 +422,98 @@ mod tests {
     #[test]
     fn empty_filter_is_none() {
         assert!(compile("   ", "c").unwrap().is_none());
+    }
+
+    #[test]
+    fn placeholders_shift_past_the_callers_own_parameters() {
+        let c = compile("path startswith 'concepts/' && status == 'stable'", "c").unwrap().unwrap();
+        let at1 = c.sql_at(1);
+        assert!(!at1.contains("?1 ") && !at1.contains("?1)"), "{at1}");
+        assert!(at1.contains("?2") && at1.contains("?3") && at1.contains("?4"), "{at1}");
+        assert_eq!(c.sql_at(0), c.sql);
+    }
+
+    #[test]
+    fn an_unterminated_quote_is_an_error_not_a_panic() {
+        for f in ["status == 'x", "status == \"x", "a == '", "(a == 'b"] {
+            assert!(compile(f, "c").is_err(), "{f}");
+        }
+    }
+
+    #[test]
+    fn non_typed_frontmatter_keys_are_read_from_extra() {
+        let s = sql_of("type == 'concept'");
+        assert!(s.contains("'$.extra'"), "{s}");
+        let c = compile("started_at startswith '2026-11'", "c").unwrap().unwrap();
+        assert!(c.args.iter().any(|a| matches!(a, Value::Text(t) if t == "started_at")));
+    }
+
+    #[test]
+    fn title_comes_from_docs_not_a_missing_chunks_column() {
+        let s = sql_of("title contains '现金'");
+        assert!(s.contains("FROM docs d"), "{s}");
+        assert!(!s.contains("c.title"), "{s}");
+    }
+
+    #[test]
+    fn multibyte_field_names_survive() {
+        let c = compile("作者 == '张三'", "c").unwrap().unwrap();
+        assert!(c.args.iter().any(|a| matches!(a, Value::Text(t) if t == "作者")), "{:?}", c.args);
+    }
+
+    /// End to end against a real collection: every field family must narrow
+    /// the lexical arm instead of emptying it.
+    #[test]
+    fn filters_narrow_real_queries() {
+        use crate::chunk::ChunkOptions;
+        use crate::scan::ScanOptions;
+        use crate::writer::{index_collection, IndexPlan};
+        let root = std::env::temp_dir().join(format!("keen-filter-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let vault = root.join("v");
+        std::fs::create_dir_all(vault.join("concepts")).unwrap();
+        std::fs::create_dir_all(vault.join("sources")).unwrap();
+        std::fs::write(
+            vault.join("concepts/a.md"),
+            "---\ntype: concept\nstatus: stable\nstarted_at: \"2026-11-02T10:00:00Z\"\n---\n# 现金流\n\n现金流是资金流入与流出的时间序列。\n",
+        )
+        .unwrap();
+        std::fs::write(
+            vault.join("sources/b.md"),
+            "---\ntype: source\nstatus: draft\n---\n# 摘录\n\n现金流摘录来自书本。\n",
+        )
+        .unwrap();
+        let db = root.join("c.sqlite");
+        index_collection(&IndexPlan {
+            vault_root: &vault,
+            db_path: &db,
+            collection: "c",
+            scan: ScanOptions::default(),
+            chunk: ChunkOptions::default(),
+            dims: 8,
+            quant: "int8",
+            provider_id: "none",
+            model_id: "",
+            embed: None,
+        })
+        .unwrap();
+        let conn = crate::schema::open_ro(&db).unwrap();
+        let paths = |f: &str| -> Vec<String> {
+            let c = compile(f, "c").unwrap();
+            let (hits, _) = crate::lexical::search(&conn, "现金流", c.as_ref(), 10).unwrap();
+            let mut p: Vec<String> = hits.into_iter().map(|h| h.path).collect();
+            p.sort();
+            p.dedup();
+            p
+        };
+        assert_eq!(paths(""), vec!["concepts/a.md", "sources/b.md"]);
+        assert_eq!(paths("path startswith 'concepts/'"), vec!["concepts/a.md"]);
+        assert_eq!(paths("status == 'draft'"), vec!["sources/b.md"]);
+        assert_eq!(paths("type == 'concept'"), vec!["concepts/a.md"]);
+        assert_eq!(paths("started_at startswith '2026-11'"), vec!["concepts/a.md"]);
+        assert_eq!(paths("has:started_at"), vec!["concepts/a.md"]);
+        assert_eq!(paths("title contains '摘录'"), vec!["sources/b.md"]);
+        assert!(paths("type == 'nothing'").is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

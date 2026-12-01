@@ -1,0 +1,112 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to (re)build, e.g. v0.1.1"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash # -eo pipefail
+
+jobs:
+  linux-musl:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      TARGET: x86_64-unknown-linux-musl
+      ASSET: keen-linux-x86_64
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+          persist-credentials: false
+
+      - name: Install musl toolchain
+        run: sudo apt-get update && sudo apt-get install -y musl-tools file binutils
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test (host target)
+        run: cargo test --workspace --locked
+
+      - name: Build static musl binary
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --locked --target "$TARGET" -p keen-cli
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp "target/$TARGET/release/keen" "dist/$ASSET"
+          cd dist && sha256sum "$ASSET" > "$ASSET.sha256" && cat "$ASSET.sha256"
+
+      - name: Verify portability (static, no interpreter, no /nix/store)
+        run: |
+          B="dist/$ASSET"
+          info=$(file -b "$B"); echo "file: $info"
+          grep -Eq 'statically linked|static-pie linked' <<<"$info" || { echo "::error::not static: $info"; exit 1; }
+          ph=$(readelf -lW "$B")
+          if grep -Eq 'INTERP|program interpreter' <<<"$ph"; then echo "::error::INTERP header present"; exit 1; fi
+          nix=$(strings -a "$B" | grep -c /nix/store || true)
+          [ "$nix" -eq 0 ] || { echo "::error::$nix /nix/store references"; exit 1; }
+          lddout=$(ldd "$B" 2>&1 || true); echo "ldd: $lddout"
+          grep -Eq 'not a dynamic executable|statically linked' <<<"$lddout" || { echo "::error::ldd: $lddout"; exit 1; }
+
+      - name: Version matches tag
+        run: |
+          got=$("dist/$ASSET" --version | jq -r .version)
+          [ "$got" = "${TAG#v}" ] || { echo "::error::--version=$got but tag=$TAG"; exit 1; }
+
+      - name: Smoke on stock distros
+        run: |
+          for img in ubuntu:22.04 debian:12-slim rockylinux:9-minimal alpine:3.20; do
+            out=$(docker run --rm -v "$PWD/dist:/dist:ro" "$img" "/dist/$ASSET" --version)
+            echo "$img -> $out"
+            [ "$(jq -r .version <<<"$out")" = "${TAG#v}" ] || { echo "::error::$img: $out"; exit 1; }
+          done
+
+      - name: Offline end-to-end smoke (ubuntu:22.04)
+        run: |
+          docker run --rm -v "$PWD/dist:/dist:ro" -e ASSET ubuntu:22.04 sh -euc '
+            K="/dist/$ASSET"; C=/tmp/keen.toml
+            mkdir -p /tmp/vault
+            printf "# 现金流\n\n现金流是资金流入与流出的时间序列。\n" > /tmp/vault/cashflow.md
+            # The documented OFFLINE config, verbatim: no dims, no embed flag.
+            printf "[provider]\nkind = \"none\"\n\n[[collections]]\nname = \"wiki\"\npath = \"/tmp/vault\"\ninclude_by_default = true\n" > "$C"
+            "$K" index --config "$C" --index-dir /tmp/idx --collection wiki
+            "$K" search --config "$C" --index-dir /tmp/idx --query 现金流 | tee /tmp/out.json
+            grep -q cashflow.md /tmp/out.json
+          '
+
+      - name: Publish release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          notes="$RUNNER_TEMP/notes.md"
+          awk -v h="### $TAG" '$0 == h { f = 1; next } f && /^(#|##|###) / { exit } f' README.md > "$notes"
+          grep -q '[^[:space:]]' "$notes" || echo "See README changelog." > "$notes"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --verify-tag --title "keen $TAG" --notes-file "$notes"
+          fi

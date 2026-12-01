@@ -40,8 +40,14 @@ pub struct Provider {
     pub native_dims: usize,
     #[serde(default)]
     pub api_key_file: Option<String>,
+    /// Indexing request timeout (embedding batches, retried).
     #[serde(default = "d_timeout")]
     pub timeout_secs: u64,
+    /// Query-time embedding timeout, one attempt, capped by `timeout_secs`.
+    /// A failed query embedding degrades to pure BM25F, so this budget is the
+    /// worst case a caller waits for a dead endpoint.
+    #[serde(default = "d_query_timeout")]
+    pub query_timeout_secs: u64,
     #[serde(default)]
     pub off_topic: OffTopic,
     #[serde(default = "d_batch")]
@@ -69,6 +75,7 @@ impl Default for Provider {
             native_dims: 0,
             api_key_file: None,
             timeout_secs: 30,
+            query_timeout_secs: d_query_timeout(),
             off_topic: OffTopic::default(),
             batch_size: 64,
             concurrency: d_concurrency(),
@@ -253,7 +260,7 @@ pub struct Collection {
     /// `null`/absent keeps the model's native dimension.
     #[serde(default)]
     pub mrl_dimensions: Option<usize>,
-    /// `f32` or `int8`. Defaults to int8 for compactness.
+    /// `int8` (default, compact) or `f32`. Validated at load time.
     #[serde(default = "d_int8")]
     pub quantization: String,
     /// `null` disables recency decay (correct for books).
@@ -286,8 +293,12 @@ impl Default for Collection {
     }
 }
 
+/// Storage encodings the vector table supports.
+pub const QUANTIZATIONS: &[&str] = &["int8", "f32"];
+
 fn d_none() -> String { "none".into() }
 fn d_timeout() -> u64 { 30 }
+fn d_query_timeout() -> u64 { 10 }
 fn d_batch() -> usize { 64 }
 fn d_concurrency() -> usize { 4 }
 fn d_embed_path() -> String { "/embeddings".into() }
@@ -311,7 +322,31 @@ impl Config {
         for c in &mut cfg.collections {
             c.path = expand_home(&c.path);
         }
+        cfg.validate().with_context(|| format!("invalid config {}", path.display()))?;
         Ok(cfg)
+    }
+
+    /// Reject settings that would otherwise fail later, far from their cause.
+    pub fn validate(&self) -> Result<()> {
+        crate::provider::validate_provider(&self.provider)?;
+        let mut seen = std::collections::HashSet::new();
+        for c in &self.collections {
+            if c.name.is_empty() || c.name.contains(['/', '\\']) || c.name == "all" {
+                anyhow::bail!("collection name `{}` is not allowed", c.name);
+            }
+            if !seen.insert(c.name.as_str()) {
+                anyhow::bail!("collection `{}` is defined twice", c.name);
+            }
+            if !QUANTIZATIONS.contains(&c.quantization.as_str()) {
+                anyhow::bail!(
+                    "collection `{}`: quantization must be one of {:?}, got `{}`",
+                    c.name,
+                    QUANTIZATIONS,
+                    c.quantization
+                );
+            }
+        }
+        Ok(())
     }
 
     pub fn collection(&self, name: &str) -> Option<&Collection> {

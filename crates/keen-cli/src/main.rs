@@ -64,15 +64,18 @@ fn print_usage() {
         "keen {} — read-only hybrid retrieval over Markdown\n\
          \n\
          USAGE:\n\
-         \x20 keen index   [--config PATH] [--collection NAME|all] [--vault PATH] [--json]\n\
-         \x20 keen search  [--query TEXT] [--collections a,b] [--limit N] [--filter EXPR]\n\
+         \x20 keen index   [--config PATH] [--collection NAME|all] [--json]\n\
+         \x20 keen search  --query TEXT [--collections a,b] [--limit N] [--filter EXPR]\n\
          \x20             [--min-score F] [--context-chunks N] [--rerank on|off] [--explain]\n\
-         \x20 keen get     [--ids id1,id2] | [--path P] [--from-line N] [--max-lines N]\n\
+         \x20             [--lex TEXT]...   (repeatable; each value is one lexical hint)\n\
+         \x20 keen get     --ids id1,id2 | --path P [--from-line N] [--max-lines N]\n\
+         \x20             [--collections a,b]\n\
          \x20 keen status  [--json]\n\
-         \x20 keen doctor  [--smoke-query TEXT] [--json]\n\
+         \x20 keen doctor  [--smoke-query TEXT] [--json]   (exits 1 when a check fails)\n\
          \x20 keen miss    --query TEXT --path REL/PATH [--filter EXPR]\n\
-         \x20 keen mcp     [--config PATH]\n\
+         \x20 keen mcp     [--config PATH] [--index-dir DIR]\n\
          \n\
+         search defaults (limit, min-score, context-chunks) come from [search] in the config.\n\
          Every command prints JSON. `keen` never writes to the vault.\n",
         env!("CARGO_PKG_VERSION")
     );
@@ -189,12 +192,35 @@ impl Args {
         out
     }
 
-    fn get_usize(&self, key: &str, default: usize) -> usize {
-        self.get(key).and_then(|s| s.parse().ok()).unwrap_or(default)
+    /// Every value of a repeatable flag, verbatim: no comma splitting, because
+    /// a value such as a lexical hint may itself contain commas.
+    fn values(&self, key: &str) -> Vec<String> {
+        self.flags.get(key).cloned().unwrap_or_default()
     }
 
-    fn get_f32(&self, key: &str, default: f32) -> f32 {
-        self.get(key).and_then(|s| s.parse().ok()).unwrap_or(default)
+    /// A non-negative integer flag. A value that does not parse is an error
+    /// naming the flag: `--limit abc` used to fall back to the default and
+    /// look like a successful run.
+    fn get_opt_usize(&self, key: &str) -> Result<Option<usize>> {
+        self.get(key)
+            .map(|s| {
+                s.trim()
+                    .parse::<usize>()
+                    .map_err(|_| anyhow!("invalid value `{s}` for --{key}: expected a non-negative integer"))
+            })
+            .transpose()
+    }
+
+    fn get_usize(&self, key: &str, default: usize) -> Result<usize> {
+        Ok(self.get_opt_usize(key)?.unwrap_or(default))
+    }
+
+    fn get_f32(&self, key: &str, default: f32) -> Result<f32> {
+        let Some(s) = self.get(key) else { return Ok(default) };
+        match s.trim().parse::<f32>() {
+            Ok(v) if v.is_finite() => Ok(v),
+            _ => bail!("invalid value `{s}` for --{key}: expected a finite number"),
+        }
     }
 
     fn switch(&self, key: &str) -> bool {
@@ -235,7 +261,7 @@ fn print_json(v: &Value) {
 // ------------------------------------------------------------------- commands
 
 /// Flags `keen index` accepts.
-const INDEX_FLAGS: &[&str] = &["config", "index-dir", "collections", "vault", "json"];
+const INDEX_FLAGS: &[&str] = &["config", "index-dir", "collections", "json"];
 
 fn cmd_index(argv: &[String]) -> Result<()> {
     let args = Args::parse(argv, INDEX_FLAGS)?;
@@ -262,13 +288,10 @@ fn cmd_index(argv: &[String]) -> Result<()> {
         let Some(c) = cfg.collection(name) else {
             bail!("unknown collection `{name}`");
         };
-        let dims = cfg.dims_for(c);
-        if dims == 0 {
-            bail!(
-                "collection `{name}` resolves to 0 dimensions: set provider.native_dims \
-                 or collection.mrl_dimensions"
-            );
-        }
+        // Offline mode (`[provider] kind = "none"`) and `embed = false` store
+        // no vectors, so they need no real dimension; only a collection that
+        // will actually be embedded must resolve one.
+        let dims = helpers::storage_dims(cfg.dims_for(c), embedder.is_some() && c.embed, name)?;
         let vault = PathBuf::from(&c.path);
         if !vault.is_dir() {
             bail!("collection `{name}` path is not a directory: {}", c.path);
@@ -342,28 +365,39 @@ fn cmd_search(argv: &[String]) -> Result<()> {
         bail!("--query is required");
     }
     let collections = args.list(&["collections"]);
-
-    let rerank = match args.get("rerank") {
-        Some("on") | Some("true") => Some(true),
-        Some("off") | Some("false") => Some(false),
-        _ => None,
-    };
+    let rerank = parse_rerank(args.get("rerank"))?;
+    let limit = args.get_usize("limit", cfg.search.limit)?;
+    let min_score = args.get_f32("min-score", cfg.search.min_score)?;
+    let context_chunks = args.get_usize("context-chunks", cfg.search.context_chunks)?;
+    let lex_hints = args.values("lex");
+    helpers::validate_search(limit, context_chunks, min_score, &lex_hints)?;
 
     let engine = Engine::new(&cfg, index_dir);
     let resp = engine.search(&SearchRequest {
         query: &query,
         collections,
-        limit: args.get_usize("limit", 10),
-        min_score: args.get_f32("min-score", 0.0),
+        limit,
+        min_score,
         filter: args.get("filter").map(ToString::to_string),
-        context_chunks: args.get_usize("context-chunks", 1),
+        context_chunks,
         rerank,
         explain: args.switch("explain"),
-        lex_hints: Vec::new(),
+        lex_hints,
     })?;
 
     print_json(&serde_json::to_value(&resp)?);
     Ok(())
+}
+
+/// `--rerank` is a tri-state: absent means "use the configured default". Any
+/// other spelling is an error, not a silent default.
+fn parse_rerank(v: Option<&str>) -> Result<Option<bool>> {
+    match v {
+        None => Ok(None),
+        Some("on") | Some("true") => Ok(Some(true)),
+        Some("off") | Some("false") => Ok(Some(false)),
+        Some(other) => bail!("invalid value `{other}` for --rerank: expected on, off, true or false"),
+    }
 }
 
 const GET_FLAGS: &[&str] = &[
@@ -373,25 +407,22 @@ const GET_FLAGS: &[&str] = &[
 fn cmd_get(argv: &[String]) -> Result<()> {
     let args = Args::parse(argv, GET_FLAGS)?;
     let (cfg, index_dir) = load_config(&args)?;
-    let ids: Vec<String> = args
-        .get("ids")
-        .map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
-        .unwrap_or_default();
-    let path = args.get("path");
-    if ids.is_empty() && path.is_none() {
+    let path = args.get("path").filter(|p| !p.trim().is_empty());
+    if args.list(&["ids"]).is_empty() && path.is_none() {
         bail!("either --ids or --path is required");
     }
-    let from_line = args.get_usize("from-line", 0);
-    let max_lines = args.get_usize("max-lines", 0);
+    let from_line = args.get_opt_usize("from-line")?;
+    let max_lines = args.get_opt_usize("max-lines")?;
+    let ids = helpers::validate_get(args.list(&["ids"]), path, from_line, max_lines)?;
     let v = helpers::get_windowed(
         &cfg,
         &index_dir,
         ids,
         path,
-        if from_line == 0 { None } else { Some(from_line) },
-        if max_lines == 0 { None } else { Some(max_lines) },
+        from_line,
+        max_lines,
         &args.list(&["collections"]),
-    );
+    )?;
     print_json(&v);
     Ok(())
 }
@@ -454,12 +485,7 @@ fn cmd_doctor(argv: &[String]) -> Result<()> {
 
     let engine = Engine::new(&cfg, index_dir.clone());
     for s in engine.status() {
-        let ok = s.chunks > 0;
-        checks.push(json!({
-            "component": format!("collection:{}", s.name),
-            "ok": ok,
-            "detail": format!("docs={} chunks={} vectors={} built_at={}", s.docs, s.chunks, s.vectors, s.built_at),
-        }));
+        checks.push(helpers::collection_check(&s));
     }
 
     let mut smoke = Value::Null;
@@ -495,12 +521,17 @@ fn cmd_doctor(argv: &[String]) -> Result<()> {
         }
     }
 
-    let all_ok = checks.iter().all(|c| c["ok"].as_bool().unwrap_or(false));
+    let failed = checks.iter().filter(|c| !c["ok"].as_bool().unwrap_or(false)).count();
     print_json(&json!({
-        "ok": all_ok,
+        "ok": failed == 0,
         "checks": checks,
         "smoke": smoke,
     }));
+    // The report stays on stdout; the exit status carries the verdict so
+    // `keen doctor && …` means what it says.
+    if failed > 0 {
+        bail!("doctor: {failed} check(s) failed");
+    }
     Ok(())
 }
 
@@ -561,7 +592,56 @@ mod arg_tests {
     fn inline_values_parse_the_same_way() {
         let a = args(&["--query=x", "--limit=3"], SEARCH_FLAGS).unwrap();
         assert_eq!(a.get("query"), Some("x"));
-        assert_eq!(a.get_usize("limit", 10), 3);
+        assert_eq!(a.get_usize("limit", 10).unwrap(), 3);
+    }
+
+    #[test]
+    fn numeric_flags_are_strict() {
+        let a = args(&["--query", "x", "--limit", "abc"], SEARCH_FLAGS).unwrap();
+        let msg = format!("{:#}", a.get_usize("limit", 10).unwrap_err());
+        assert!(msg.contains("--limit") && msg.contains("abc"), "{msg}");
+        let a = args(&["--query", "x", "--context-chunks", "-1"], SEARCH_FLAGS).unwrap();
+        assert!(a.get_usize("context-chunks", 1).is_err());
+        let a = args(&["--query", "x", "--limit", "2.5"], SEARCH_FLAGS).unwrap();
+        assert!(a.get_usize("limit", 10).is_err());
+        for bad in ["nan", "inf", "high", ""] {
+            let a = args(&["--query", "x", &format!("--min-score={bad}")], SEARCH_FLAGS).unwrap();
+            let msg = format!("{:#}", a.get_f32("min-score", 0.0).unwrap_err());
+            assert!(msg.contains("--min-score"), "{bad}: {msg}");
+        }
+        let a = args(&["--query", "x", "--min-score", "0.25"], SEARCH_FLAGS).unwrap();
+        assert_eq!(a.get_f32("min-score", 0.0).unwrap(), 0.25);
+        // Absent flags take the caller's default.
+        let a = args(&["--query", "x"], SEARCH_FLAGS).unwrap();
+        assert_eq!(a.get_usize("limit", 7).unwrap(), 7);
+        let g = args(&["--path", "a.md", "--from-line", "x"], GET_FLAGS).unwrap();
+        assert!(format!("{:#}", g.get_opt_usize("from-line").unwrap_err()).contains("--from-line"));
+        let g = args(&["--path", "a.md", "--max-lines", "1e3"], GET_FLAGS).unwrap();
+        assert!(g.get_opt_usize("max-lines").is_err());
+    }
+
+    #[test]
+    fn rerank_accepts_only_its_four_spellings() {
+        assert_eq!(parse_rerank(None).unwrap(), None);
+        assert_eq!(parse_rerank(Some("on")).unwrap(), Some(true));
+        assert_eq!(parse_rerank(Some("true")).unwrap(), Some(true));
+        assert_eq!(parse_rerank(Some("off")).unwrap(), Some(false));
+        assert_eq!(parse_rerank(Some("false")).unwrap(), Some(false));
+        let msg = format!("{:#}", parse_rerank(Some("maybe")).unwrap_err());
+        assert!(msg.contains("--rerank") && msg.contains("maybe"), "{msg}");
+    }
+
+    #[test]
+    fn index_no_longer_accepts_vault() {
+        let e = args(&["--vault", "/tmp"], INDEX_FLAGS).unwrap_err();
+        assert!(format!("{e:#}").contains("unknown flag `--vault`"), "{e:#}");
+    }
+
+    #[test]
+    fn lex_is_repeatable_and_never_comma_split() {
+        let a = args(&["--query", "x", "--lex", "red, green", "--lex", "blue"], SEARCH_FLAGS).unwrap();
+        assert_eq!(a.values("lex"), vec!["red, green".to_string(), "blue".to_string()]);
+        assert!(args(&["--query", "x"], SEARCH_FLAGS).unwrap().values("lex").is_empty());
     }
 
     #[test]
@@ -598,5 +678,75 @@ mod get_flags_tests {
     fn get_still_rejects_a_flag_it_does_not_implement() {
         let owned: Vec<String> = ["--vault", "/tmp"].iter().map(|s| s.to_string()).collect();
         assert!(Args::parse(&owned, GET_FLAGS).is_err());
+    }
+}
+
+#[cfg(test)]
+mod offline_tests {
+    use super::*;
+    use crate::helpers::testutil::fixture;
+
+    fn argv(f: &crate::helpers::testutil::Fixture, rest: &[&str]) -> Vec<String> {
+        let mut v = vec![
+            "--config".to_string(),
+            f.config_path.display().to_string(),
+            "--index-dir".to_string(),
+            f.index_dir.display().to_string(),
+        ];
+        v.extend(rest.iter().map(|s| s.to_string()));
+        v
+    }
+
+    #[test]
+    fn offline_index_without_dims_works_and_doctor_reports_the_verdict() {
+        // `[provider] kind = "none"` and no dims anywhere: the documented
+        // offline mode used to fail with "resolves to 0 dimensions".
+        let f = fixture("offline", &[("a.md", "# Alpha\n\nkeen offline indexing works\n")], true);
+        assert_eq!(f.cfg.dims_for(&f.cfg.collections[0]), 0);
+        cmd_index(&argv(&f, &["--collection", "wiki"])).unwrap();
+        assert!(f.index_dir.join("collections/wiki.sqlite").exists());
+
+        // `empty` is configured but never built: doctor must fail.
+        let e = cmd_doctor(&argv(&f, &[])).unwrap_err();
+        assert_eq!(format!("{e:#}"), "doctor: 1 check(s) failed");
+        let stats = Engine::new(&f.cfg, f.index_dir.clone()).status();
+        let empty = stats.iter().find(|s| s.name == "empty").unwrap();
+        let check = helpers::collection_check(empty);
+        assert_eq!(check["ok"], false);
+        assert_eq!(check["detail"], "not built: run keen index --collection empty");
+    }
+
+    #[test]
+    fn doctor_passes_when_every_collection_is_built() {
+        let f = fixture("doctor-ok", &[("a.md", "# Alpha\n\nkeen offline indexing works\n")], false);
+        cmd_index(&argv(&f, &[])).unwrap();
+        cmd_doctor(&argv(&f, &["--smoke-query", "offline"])).unwrap();
+    }
+
+    #[test]
+    fn search_and_get_validate_before_running() {
+        let f = fixture("cli-validate", &[("a.md", "# Alpha\n\nkeen offline indexing works\n")], false);
+        cmd_index(&argv(&f, &[])).unwrap();
+        cmd_search(&argv(&f, &["--query", "offline", "--lex", "indexing, works"])).unwrap();
+        for bad in [
+            &["--query", "x", "--limit", "0"][..],
+            &["--query", "x", "--limit", "abc"],
+            &["--query", "x", "--context-chunks", "4"],
+            &["--query", "x", "--min-score", "2"],
+            &["--query", "x", "--rerank", "maybe"],
+            &["--query", "x", "--collection", "nosuch"],
+        ] {
+            assert!(cmd_search(&argv(&f, bad)).is_err(), "{bad:?}");
+        }
+        cmd_get(&argv(&f, &["--path", "a.md", "--max-lines", "2"])).unwrap();
+        for bad in [
+            &["--path", "a.md", "--collection", "nosuch"][..],
+            &["--path", "nope.md"],
+            &["--path", "a.md", "--from-line", "0"],
+            &["--path", "a.md", "--max-lines", "2001"],
+            &["--ids", "ck_x", "--from-line", "1"],
+        ] {
+            assert!(cmd_get(&argv(&f, bad)).is_err(), "{bad:?}");
+        }
     }
 }
