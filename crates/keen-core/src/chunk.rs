@@ -53,11 +53,12 @@ pub enum Strategy {
     /// continues in the next, split between rows or items (the table header is
     /// not repeated).
     ///
-    /// `min_chars` does not apply: the splitter fills each chunk greedily up to
-    /// the target, so a short chunk only appears where the next structural unit
-    /// would not fit beside it, and merging it elsewhere would glue unrelated
-    /// units together. A short chunk is a real unit (a heading and one line, a
-    /// lone table), not window debris.
+    /// `min_chars` still applies, backwards only: the splitter has no minimum
+    /// size and leaves many short chunks (a heading and one line, mostly: on
+    /// the real vaults 5% to 16% of its chunks are under the default 66
+    /// characters, against under 0.5% for `Window`). A chunk shorter than
+    /// `min_chars` is folded into the one before it when both, and whatever
+    /// lies between them, still fit in the target; otherwise it stays.
     Markdown,
 }
 
@@ -333,10 +334,31 @@ fn markdown_ranges(body: &str, opts: ChunkOptions) -> Vec<(usize, usize)> {
         .with_overlap(overlap)
         .expect("overlap is clamped below the target")
         .with_trim(true);
-    MarkdownSplitter::new(config)
+    let ranges = MarkdownSplitter::new(config)
         .chunk_indices(body)
         .map(|(start, piece)| (start, start + piece.len()))
-        .collect()
+        .collect();
+    merge_short(body, ranges, opts.min_chars, target)
+}
+
+/// Fold every range shorter than `min_chars` characters into the one before it
+/// when the union, including whatever lies between them, is at most `target`
+/// characters. Ranges are in order, so the result still is.
+fn merge_short(
+    body: &str,
+    ranges: Vec<(usize, usize)>,
+    min_chars: usize,
+    target: usize,
+) -> Vec<(usize, usize)> {
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        let short = body[start..end].chars().count() < min_chars;
+        match merged.last_mut() {
+            Some(prev) if short && body[prev.0..end].chars().count() <= target => prev.1 = end,
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
 }
 
 /// [`Strategy::Window`]: the historical chunker.
@@ -2149,17 +2171,26 @@ mod markdown_strategy {
     }
 
     #[test]
-    fn min_chars_does_not_apply() {
-        // Two 120-char paragraphs, each a legitimate chunk at target 200. The
-        // window chunker folds a short cut into the next window instead.
-        let (a, b) = ("甲".repeat(120), "乙".repeat(120));
-        let body = format!("{a}\n\n{b}\n");
-        let opts = ChunkOptions { min_chars: 1_000, ..md(200, 0) };
-        let chunks = chunk_body_for("n.md", &body, opts);
-        assert_eq!(chunks.len(), 2);
-        assert!(chunks.iter().all(|c| c.text.chars().count() < opts.min_chars));
-        let window = chunk_body_for("n.md", &body, ChunkOptions { strategy: Strategy::Window, ..opts });
-        assert_eq!(window.len(), 1);
+    fn a_short_chunk_folds_into_its_predecessor_only_when_the_union_fits() {
+        // "aaaa" (0..4), a gap, "b" (6..7), "cccccc" (9..15), "d" (17..18).
+        let body = "aaaa\n\nb\n\ncccccc\n\nd";
+        let ranges = vec![(0, 4), (6, 7), (9, 15), (17, 18)];
+        // min 2: only "b" and "d" are short. "b" joins "aaaa" (7 chars, gap
+        // included); "d" would make 9 chars with "cccccc", more than 8: no.
+        assert_eq!(merge_short(body, ranges.clone(), 2, 8), [(0, 7), (9, 15), (17, 18)]);
+        // A target of 9 takes "d" too.
+        assert_eq!(merge_short(body, ranges.clone(), 2, 9), [(0, 7), (9, 18)]);
+        // min 0 never merges; the first range has no predecessor whatever its size.
+        assert_eq!(merge_short(body, ranges.clone(), 0, 100), ranges);
+        assert_eq!(merge_short(body, ranges, 100, 7), [(0, 7), (9, 15), (17, 18)]);
+    }
+
+    #[test]
+    fn merging_keeps_ranges_ordered_and_within_the_target() {
+        // Overlapping ranges, as the splitter produces with an overlap.
+        let body = "0123456789abcdefghij";
+        let ranges = vec![(0, 8), (6, 10), (9, 20)];
+        assert_eq!(merge_short(body, ranges, 5, 12), [(0, 10), (9, 20)]);
     }
 
     #[test]
