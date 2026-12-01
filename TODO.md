@@ -1,8 +1,8 @@
 # TODO
 
 Live progress ledger. "DONE" means the behaviour is exercised by a test or a
-recorded real run, not that the file exists. Snapshot: v0.1.2, 29 mechanisms
-reported by `keen status`.
+recorded real run, not that the file exists. Snapshot: v0.2.0, 29 mechanisms
+reported by `keen status`, plus the new `capabilities` and `orphans` blocks.
 
 ## Shipped
 
@@ -90,16 +90,40 @@ column is the intent, not a promise.
 No `clap`: the CLI parses its own `--flags`, which is what makes "unknown flag =
 exit 1 with the accepted list" cheap to enforce.
 
+## v0.2.0 (public-component upgrade)
+
+| area | status | evidence |
+|---|---|---|
+| Incremental refresh performance | DONE | 618 chunks / 120 s before, 114,023 after on a copy of the real `wechat` collection (~184x); full 209k pass ~3.5 min; `the_reuse_lookup_never_materialises_the_vec_table` pins the query plan; `a_header_only_edit_touches_no_vector` |
+| Vector-copy correctness | DONE | `identical_text_in_another_document_copies_its_vector` fails on the old `INSERT .. SELECT vec_int8(..)` statement and passes now; the real `wechat` pass went from 4-5 aborted documents to 0 |
+| Spend guard | DONE | `a_backlog_above_the_limit_is_reported_not_sent`; `index --no-embed` / `--embed-limit` / `--embed-all`; `pending_chunks` / `embed_skipped` in the report |
+| CLI on `clap` 4.6.10 | DONE | 39 unit + 21 black-box integration tests (`tests/cli_binary.rs`); usage errors exit 2, runtime errors exit 1 |
+| Scanner on `ignore` 0.4.35 | DONE | `real_vault_scan_parity` (ignored, run by hand): identical file sets and order for all six collections (wiki 410, brain 177, libraries 954, wechat 13,918, sessions 4,032, raw 1,569); ignore semantics covered by temp-tree tests |
+| Frontmatter on `serde-saphyr` 2.2.0 | DONE | 19,500-note frontmatter parity run against the old parser (differences classified, none a regression); invalid YAML -> body indexed + `frontmatter_warnings` |
+| Headings on `pulldown-cmark` 0.13.6 | DONE | oracle against the old chunker: 40,045 chunks identical except `heading` on fenced/`#tag` documents; `format_rev` 3; document title is now the first real heading |
+| MCP on `rmcp` 3.12.0 | DONE | `tests/mcp_stdio.rs` (18 tests) spawns the real binary: handshake, five tools, every guard, notification silence, EOF exit 0 |
+| Hot-swap boundaries | DONE | `search::hot_swap` (5 tests): dead reranker / dead embedder / unusable cache / corrupt collection each degrade only themselves; `prune` removes only orphans |
+| `chunking = "markdown"` | OPT-IN, NOT DEFAULT | cost measured: 7-17% chunk-hash reuse, whole corpus ~94M chars / ~66M tokens; no retrieval-quality evidence yet |
+
 ## Known gaps
 
-- **Heading detection ignores code fences.** A `# comment` line inside a fenced
-  block (or a `#tag` line) is treated as a heading for breadcrumbs and titles.
-  Fixing it changes stored chunk rows, so it needs a `FORMAT_REV` bump and a full
-  re-chunk of every collection (vectors are reused, but shifted boundaries in
-  code-heavy notes re-embed). Deferred to a release that schedules that rebuild.
+- **`FORMAT_REV` 3 re-chunks every document on the next `keen index`.** It
+  rewrites chunk headings and FTS rows and makes no embedding calls (chunk text
+  and ids are unchanged), but it is a long first pass on the 457k-chunk corpus;
+  run it collection by collection with `--no-embed`, then clear the vector
+  backlog at leisure.
+- **`chunking = "markdown"` is not proven better.** It is implemented and
+  measured, costs 7-17% chunk-hash reuse (the rest re-embeds), and is off by
+  default. A recall A/B on an index copy (`KEEN_INDEX_DIR=/tmp/...`) is the next
+  step before any collection switches.
+- **`text-splitter` pulls `icu_segmenter`** (~3 MB of the release binary) even
+  when only `chunking = "window"` is used, because the dependency is not
+  feature-gated per strategy in 0.33.6. Acceptable for now; revisit if the binary
+  size matters more than the opt-in.
 - **Profile hash does not include the endpoint.** The query cache does (v0.1.2);
   adding it to `profile_hash` would invalidate every existing index and force a
-  full re-embed, so it waits for the next deliberate rebuild.
+  full re-embed, so it waits for the next deliberate rebuild. MSRV is now 1.90
+  (from `clap` 4.6 / `serde-saphyr` / `rmcp` / `text-splitter`).
 - **No integration test target.** `tests/` is empty; the 163 tests are unit
   tests (`cargo test --workspace`: 150 core, 16 CLI). MCP coverage asserts the
   result *shape*, not the stdio transport; the live `/mcp/keen` route was

@@ -35,8 +35,10 @@ Use `keen_search` (MCP) or `keen search --query …` (CLI). Useful arguments:
 Invalid input fails loudly: an unknown collection, an argument of the wrong
 type or out of range (`limit` 1–50, `context_chunks` 0–3, `min_score` 0–1, ids
 ≤ 50), a malformed filter or a path that is not indexed returns `isError: true`
-with `{"ok": false, "error": …}` (CLI: exit 1). Fix the call; do not retry it
-unchanged.
+with `{"ok": false, "error": …}` (CLI: runtime errors exit 1, usage errors exit
+2). `keen prune` lists index files no configured collection owns (`--apply`
+deletes them); it never touches the vault, and it is the cleanup for a collection
+you removed from the config. Fix a failed call; do not retry it unchanged.
 
 ## When NOT to use
 
@@ -50,6 +52,10 @@ unchanged.
 
 `raw/transcripts` is deliberately excluded from the index; that material belongs
 to `/mcp/sessions`, and indexing it twice only creates two competing answers.
+The exclusion lives in `raw`'s `exclude_prefixes`, not in a `.gitignore`: keen
+honours ignore files *inside* a collection root (`.gitignore`, `.ignore`,
+`.keenignore`), never a parent's, so the vault's own `/会话/` rule cannot hide the
+`sessions` collection.
 
 ## Switches: what is on
 
@@ -114,10 +120,11 @@ Cohere-style `/rerank` JSON — then keep the same `[reranker]` block with that
 `base_url` and the model name the server reports.
 
 `OFFLINE` — one line: `[provider] kind = "none"` (or no readable key). Vectors
-disappear silently (no provider is a valid configuration, not an error), `alpha`
-is forced to `0.0` = pure BM25F, and `collection_not_embedded` may appear for a
-collection built offline. `keen index` needs no dimensions in this mode. Nothing
-fails.
+disappear (no provider is a valid configuration, not an error), `alpha` is forced
+to `0.0` = pure BM25F, and `collection_not_embedded` may appear for a collection
+built offline. `keen index` needs no dimensions in this mode; use `--no-embed` to
+refresh text and metadata without ever calling a provider. Nothing fails, and
+`keen status` reports `vectors: off` under `capabilities`.
 
 Any other vendor (SiliconFlow, OpenAI, a gateway) is the same three keys with a
 different `base_url` / `model` / `native_dims`; nothing in keen is vendor-bound.
@@ -125,6 +132,24 @@ Changing model, dims or quantization changes `profile_hash`: index refuses, and
 search skips that collection's vector arm (BM25F still answers) rather than mix
 vector spaces. Delete that collection's sqlite (or all of `~/.local/state/keen`)
 and re-index.
+
+## Indexing, cost and chunking
+
+`keen index --collection X` is incremental: an unchanged file is skipped by
+(mtime, size), a file whose header changed but whose paragraphs did not keeps
+every stored vector, and only new text is embedded. `--no-embed` does the
+structural pass only; `--embed-limit N` (default 5000) refuses to start an
+embedding pass for more than N waiting chunks and reports `embed_skipped`
+instead; `--embed-all` lifts the limit. A pass that skips is exit 0 and says why
+— check `pending_chunks` in the report and finish it later, because a search
+over a collection with a big backlog silently loses vector recall.
+
+`collection.chunking` is `"window"` (default, unchanged output) or `"markdown"`
+(structure-aware cuts on headings, lists, tables, fences). Switching re-chunks
+and therefore re-embeds that collection: on this corpus `markdown` reuses only
+7–17 % of stored hashes (whole corpus ≈ 94 M characters ≈ 66 M tokens). Do not
+switch a large collection without an explicit decision and an A/B on an index
+copy.
 
 ## Acceptance and troubleshooting
 
@@ -150,6 +175,8 @@ Read `notes[]` before trusting a thin or empty result:
 | `vectors_pending > 0` in `keen status` | that many chunks hold no stored vector yet (fresh text, or an interrupted embed pass); every chunk owns its own vector row, so this is never deduplication | `keen index --collection <coll>` closes the gap; unchanged chunks never re-embed |
 | `autocut:<n>` | the score curve fell off a cliff and `n` tail hits were dropped | expected; lower `limit` or raise `autocut_ratio` only if recall suffers |
 | `rerank_disabled_by_request` | the caller forced `rerank: false` | informational, not an error |
+| `query_cache_unavailable: …` | the cache database could not be opened; every query is embedded afresh | check the file under `<index_dir>/query_cache.db` |
+| `lex_hint_unavailable:<coll>` | one `lex` sub-query failed in that collection | the main query still answered |
 | `query_cache_hit` | the query embedding came from the LRU cache | informational; a stale cache entry is impossible (key includes endpoint, model, dims and instruction) |
 
 `--explain` also gives `routing.alpha`: `0.0` means pure BM25 (no provider, or an

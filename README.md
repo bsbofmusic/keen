@@ -64,7 +64,7 @@ interpreter, no shared libraries), built and smoke-tested on Ubuntu, Debian,
 Rocky and Alpine by `.github/workflows/release.yml`:
 
 ```bash
-v=v0.1.2; base=https://github.com/bsbofmusic/keen/releases/download/$v
+v=v0.2.0; base=https://github.com/bsbofmusic/keen/releases/download/$v
 curl -fsSLO $base/keen-linux-x86_64 -fsSLO $base/keen-linux-x86_64.sha256
 sha256sum -c keen-linux-x86_64.sha256 && install -m 0755 keen-linux-x86_64 ~/.local/bin/keen
 ```
@@ -122,6 +122,9 @@ path = "~/memory-vault/wiki"
 include_by_default = true
 # mrl_dimensions = 1024               # omit = native dims; MRL models only
 quantization = "int8"                 # or "f32" (float column); anything else is rejected
+chunking = "window"                   # or "markdown": structure-aware cuts (see below)
+respect_ignore = true                 # honour .gitignore/.ignore/.keenignore inside the collection root
+exclude_globs = ["drafts/**", "*.tmp.md"]  # gitignore-style, relative to the collection root
 recency_half_life_days = 0            # null/0 = off; correct for books
 embed = true                          # latest_release_only = true by default
 include_prefixes = []                 # exclude_prefixes = []
@@ -243,6 +246,14 @@ notes say `vector_only_no_lexical_support` and
 `suppressed:low_confidence_vector_only`. A nonsense query comes back as
 `off_topic: low` with zero hits — not ten nearest-neighbour rows wearing a score.
 
+Removing an optional part never takes the rest down: `status` reports each
+capability (`bm25f`, `vectors`, `reranker`, `query_cache`) as `on`, `off` or
+`degraded`, and a `degraded` one names its reason. A search with a dead embedder,
+a dead reranker or an unusable query cache still answers from BM25F and says so in
+`notes`. A collection removed from the config leaves its database behind;
+`keen prune` lists those files, `keen prune --apply` deletes them, and nothing
+inside the vault is ever touched.
+
 `alpha` is the vector/BM25 mix weight. `--explain` used to print the intent's
 alpha even when the searched collections held zero vectors, so a pure-BM25 run
 advertised `alpha 0.55`. Now the run's `routing.alpha` is `0.0` when no searched
@@ -272,7 +283,7 @@ stdio, five tools, every one `readOnlyHint: true`. Gateway route `/mcp/keen`.
 |---|---|
 | `keen_search` | hybrid retrieval; `query`, `collections`, `limit` (1–50), `filter`, `context_chunks` (0–3), `min_score` (0–1), `rerank`, `explain`, `lex` (≤ 8 extra BM25F sub-queries) |
 | `keen_get` | stored chunk text by id(s) (≤ 50, deduplicated), or every chunk under an indexed path; `from_line` (≥ 1) / `max_lines` (1–2000) return exact source lines |
-| `keen_status` | docs/chunks/vectors, profile hash, build time |
+| `keen_status` | docs/chunks/vectors/vectors_pending, profile hash, build time, `capabilities`, `orphans` |
 | `keen_doctor` | credential readability, provider config, per-collection health |
 | `keen_metadata` | which frontmatter fields exist and their value distribution |
 
@@ -285,9 +296,13 @@ Tool-level failures set `isError: true` with `{"ok": false, "error": …}`: an
 unknown collection, a path that is not indexed, a missing `collection` on
 `keen_metadata`, and any argument of the wrong type or outside the schema range
 (`invalid params: …`). Protocol errors stay JSON-RPC errors: unknown tool
-`-32602`, a non-object or batch request `-32600`, unparsable JSON `-32700`.
+`-32602`, a non-object or batch request `-32600`. A line that is not valid JSON
+cannot carry an id, so `rmcp` drops it without a reply (v0.1.2 answered
+`-32700`); the connection keeps serving.
 `initialize` answers with the client's protocol version when it is one keen
-supports, else its latest.
+supports, else its latest. The server is built on `rmcp` 3.12, so each tool's
+`inputSchema` is generated from the argument struct (with the same bounds the
+hand-written schema advertised) rather than maintained by hand.
 
 `collections` accepts an array or a comma-separated string, and `collection` is
 an alias, so a string cannot silently widen to every collection. `keen_get`
@@ -357,6 +372,31 @@ Vectors: 200k at int8/512d = **104 MiB** database, KNN `k=50` in **~218 ms**.
   weight one slot. FTS5 scores are **negative** (better = more negative), so
   normalization is `|raw| / (1 + |raw|)`; the inverse form is a bug.
 
+## Structure-aware chunking (opt-in)
+
+`collection.chunking` selects the splitter:
+
+- `"window"` (default) — the character-window splitter with scored break points,
+  used by every collection built so far. v0.2.0 does not change its output, so an
+  existing index needs no re-embedding.
+- `"markdown"` — `pulldown-cmark` + `text-splitter` cut on block structure
+  (headings, lists, tables, code fences) instead of near a character budget.
+
+Switching a collection changes its chunk text, and vectors are keyed on chunk
+text, so the first `index` run after switching re-embeds that collection. Measured
+on this corpus: `markdown` reuses only 7–17 % of stored chunk hashes; the whole
+457k-chunk corpus would cost ~94 M characters (~66 M tokens, ~37k embedding calls
+at batch 10), and `wiki` + `brain` alone ~1.3 M characters (~575 calls). The
+`max_pending` guard (below) stops the pass and reports the backlog before anything
+is sent, so the spend is always visible first. There is no evidence yet that
+`markdown` retrieves better; treat it as an experiment to A/B test, not an upgrade.
+
+`index` also protects itself: `--no-embed` does the structural pass only
+(unchanged profile, no provider calls), `--embed-limit N` (default 5000) skips the
+embedding pass and reports `embed_skipped` when more chunks than N are waiting,
+and `--embed-all` removes the limit. A skipped pass exits 0 and is visible in the
+JSON, never silent.
+
 ## Upstream dependencies
 
 Direct crates only. Versions are the ones locked in `Cargo.lock`; `Cargo.toml`
@@ -376,7 +416,15 @@ happens when upstream moves, not whether the current version is fashionable.
 | `sha2` | 0.10.9 | content addressing (`vhash`, chunk ids, cache keys) | current; no migration outstanding |
 | `hex` | 0.4.3 | hex encoding of digests | current; no migration outstanding |
 | `anyhow` | 1.0.105 | error context in the CLI and core | current; no migration outstanding |
-| `walkdir` | 2.5.1 | vault file enumeration | current; no migration outstanding |
+| `clap` | 4.6.10 | CLI parsing, generated help and usage errors (derive) | replaced the hand-rolled parser in v0.2.0; keep the derive API |
+| `ignore` | 0.4.35 | vault file enumeration with `.gitignore` / `.ignore` / `.keenignore` semantics | replaced `walkdir` in v0.2.0; `walkdir` is now only a dev-dependency (the parity test keeps the old scanner as a reference) |
+| `serde-saphyr` | 2.2.0 | YAML 1.2 frontmatter parser (`#![forbid(unsafe_code)]`) | replaced the hand-rolled header parser in v0.2.0. `serde_yaml` is unmaintained and `serde_yml` has an advisory; neither may be substituted |
+| `pulldown-cmark` | 0.13.6 | CommonMark parsing: heading detection (fences, setext, nesting) and the opt-in structure-aware splitter | v0.2.0; heading detection no longer guesses from `#` prefixes |
+| `text-splitter` | 0.33.6 | `MarkdownSplitter` for `chunking = "markdown"` | v0.2.0, opt-in. Pulls `icu_segmenter`, which costs ~3 MB of binary; `chunking = "window"` (the default) does not use it at runtime |
+| `rmcp` | 3.12.0 | MCP server over stdio with generated JSON Schema | replaced the hand-written JSON-RPC loop in v0.2.0. Features are deliberately minimal (`server`, `macros`, `transport-io`); no `reqwest`/`openssl` may enter the tree, or the static musl release breaks |
+| `tokio` | 1 | runtime underneath `rmcp` (`rt` only, current-thread; blocking work stays on `spawn_blocking`) | keep the feature set minimal |
+| `serde_path_to_error` | 0.1 | names the offending argument in MCP `invalid params` messages | v0.2.0 |
+| `walkdir` | 2.5.1 | dev-dependency only: the pre-`ignore` scanner kept as the reference for the parity test | do not reintroduce it on the runtime path |
 
 Two ureq migration details are worth keeping:
 
@@ -407,6 +455,65 @@ Every run after that is incremental: only changed files and changed paragraphs
 are redone.
 
 ## Changelog
+
+### v0.2.0
+
+Five upstream components replaced, the incremental writer rebuilt, and the
+indexing bottleneck measured and fixed.
+
+- **Header-only refresh is ~180× faster.** `keen index` on the 209k-chunk
+  `wechat` collection was capped at ~300 chunks/minute (an 11-hour pass). The
+  reuse lookup used `rowid IN (SELECT rowid FROM vec)`, which made SQLite
+  materialise every vector rowid of the collection *per chunk* (131.8 ms/chunk
+  measured on a 197k-vector copy, against 0.037 ms for a point lookup), and the
+  writer deleted and re-inserted every chunk of a changed document. It now diffs
+  by `chunk_id`: a surviving id keeps its chunk row, `vec` row and `vectors` row,
+  and only line numbers, heading, metadata and the FTS row are refreshed — and
+  only when one of those inputs changed. Measured on a copy of the real
+  collection: 618 chunks in 120 s before, 114,023 after; a full 209k-chunk pass
+  now takes ~3.5 minutes. A frontmatter-only edit touches no vector at all.
+- **Fixed a vector-copy bug present since v0.1.1.** Copying a stored vector for a
+  chunk whose text also exists in another document used
+  `INSERT INTO vec SELECT vec_int8(embedding) FROM vec`; SQLite materialises a
+  SELECT that reads the table it inserts into, the int8 subtype is lost, and
+  sqlite-vec rejected every such insert — so any note repeating a paragraph of
+  another note was not indexed, apart from an error count.
+- **`clap` 4.6.10** replaces the hand-rolled argument parser: one help text per
+  verb, usage errors exit 2 with the same JSON error object, runtime errors exit
+  1. Every v0.1.2 flag and range is preserved.
+- **`ignore` 0.4.35** replaces `walkdir`: `.gitignore`, `.ignore` and
+  `.keenignore` inside a collection root are honoured (a *parent* directory's
+  ignore file is not, so the vault's own `/会话/` rule cannot hide the `sessions`
+  collection), plus `respect_ignore` and `exclude_globs` per collection, with a
+  deterministic sorted walk. The old scanner stays as a dev-dependency and a
+  parity test asserts identical file lists on the real vault.
+- **`serde-saphyr` 2.2.0** replaces the hand-rolled YAML header parser: YAML 1.2,
+  `#![forbid(unsafe_code)]`. Nested OKF 0.2 fields are flattened to dotted keys
+  (`generated.by`, `sources.resource`) so they stay filterable, and a note whose
+  header is not valid YAML is still indexed (body intact, empty frontmatter) and
+  counted in `frontmatter_warnings` instead of vanishing.
+- **`pulldown-cmark` 0.13.6** decides what a heading is: `# comment` lines inside
+  code fences, `#tag` lines, indented `#` and HTML blocks no longer become chunk
+  headings or the document title, while setext headings and headings nested in
+  lists and block quotes now do. Chunk boundaries and text are byte-identical to
+  v0.1.2 for documents without such lines (proven against the old chunker kept in
+  the test module: 40,045 chunks), so this needs a re-chunk (`format_rev = "3"`)
+  but no re-embedding. `text-splitter` 0.33.6 adds the opt-in
+  `chunking = "markdown"` strategy with the cost numbers above.
+- **`rmcp` 3.12.0** replaces the hand-written MCP JSON-RPC loop: generated JSON
+  Schema per tool plus a transport-level test suite that spawns the real binary
+  and speaks stdio. Every v0.1.2 guard (ranges, unknown collection, `not_found`,
+  `collection is required`, one content block + `structuredContent`,
+  `isError: true`) is preserved and tested.
+- **Hot-swappable parts.** Every statement over the `vec` table lives behind
+  `vector.rs` (swapping sqlite-vec for another ANN backend touches that file and
+  one DDL line); optional capabilities degrade individually and report themselves
+  in `status` (`capabilities`) and in search `notes`; `keen prune` cleans up index
+  files of removed collections; hits carry their collection, so `index.md` in two
+  collections no longer shares one per-file quota.
+- **New safety rails.** `--no-embed` / `--embed-limit` / `--embed-all` spend
+  guard, `frontmatter_warnings` and `pending_chunks` in the index report, and a
+  64 MiB per-document cap.
 
 ### v0.1.2
 
