@@ -8,6 +8,7 @@
 //! dedup, metadata prefilter, breadcrumbs, BM25F, convex combination, MMR) because
 //! they are pure engineering and always help.
 
+use crate::chunk::Strategy;
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -282,6 +283,12 @@ pub struct Collection {
     pub exclude_globs: Vec<String>,
     #[serde(default = "d_embed_true")]
     pub embed: bool,
+    /// `window` (default) or `markdown`. Chunk text is the key of every stored
+    /// embedding: changing this on an indexed collection re-embeds the chunks
+    /// whose text changes, which the writer's spend guard (`max_pending`)
+    /// reports before it pays for them.
+    #[serde(default)]
+    pub chunking: Strategy,
 }
 
 impl Default for Collection {
@@ -299,6 +306,7 @@ impl Default for Collection {
             respect_ignore: true,
             exclude_globs: Vec::new(),
             embed: true,
+            chunking: Strategy::Window,
         }
     }
 }
@@ -439,6 +447,24 @@ mrl_dimensions = 512
         assert!(c.embed);
         assert!(!cfg.reranker.enabled, "reranker must default off");
         assert!(cfg.reranker.margin_bypass.enabled);
+    }
+
+    #[test]
+    fn chunking_defaults_to_window_and_is_validated() {
+        let toml = |chunking: &str| {
+            format!(
+                "[provider]\nkind = \"none\"\n[[collections]]\nname = \"w\"\npath = \"/w\"\n{chunking}"
+            )
+        };
+        let parse = |t: String| toml::from_str::<Config>(&t);
+        assert_eq!(parse(toml("")).unwrap().collections[0].chunking, Strategy::Window);
+        let c = parse(toml("chunking = \"window\"\n")).unwrap();
+        assert_eq!(c.collections[0].chunking, Strategy::Window);
+        let c = parse(toml("chunking = \"markdown\"\n")).unwrap();
+        assert_eq!(c.collections[0].chunking, Strategy::Markdown);
+        let err = parse(toml("chunking = \"sentences\"\n")).unwrap_err().to_string();
+        assert!(err.contains("sentences") && err.contains("markdown"), "{err}");
+        assert!(parse(toml("chunking = \"Markdown\"\n")).is_err(), "values are lower-case");
     }
 
     #[test]

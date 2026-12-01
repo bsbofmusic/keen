@@ -84,7 +84,12 @@ pub struct EmbedPass<'a> {
 /// Vectors are keyed on chunk text hash, so a revision re-reads and re-chunks
 /// every document while re-embedding only the chunks whose text actually
 /// changed. That keeps a correctness fix from turning into a full re-embed.
-pub const FORMAT_REV: &str = "2";
+///
+/// Revision 3: headings come from a CommonMark parse. `# comment` lines in code
+/// blocks, `#tag` lines and indented `#` stop counting, setext headings start
+/// counting. Chunk text, boundaries and lines are unchanged, so only
+/// `chunks.heading` and the FTS rows are rewritten and no vector is re-embedded.
+pub const FORMAT_REV: &str = "3";
 
 /// Largest Markdown file the indexer reads. A note this size is an export or a
 /// log, not a note; reading it whole (plus per-character offsets for chunking)
@@ -892,6 +897,7 @@ mod tests {
                 overlap_chars: 0,
                 min_chars: 10,
                 breadcrumbs: true,
+                ..ChunkOptions::default()
             },
             dims: 8,
             quant: "int8",
@@ -1007,7 +1013,7 @@ mod mock_embedding_tests {
             db_path: &db,
             collection: "c",
             scan: ScanOptions::default(),
-            chunk: ChunkOptions { target_chars: 60, overlap_chars: 0, min_chars: 10, breadcrumbs: true },
+            chunk: ChunkOptions { target_chars: 60, overlap_chars: 0, min_chars: 10, breadcrumbs: true, ..ChunkOptions::default() },
             dims: 8,
             quant: "int8",
             provider_id: embedder.provider_id(),
@@ -1164,7 +1170,7 @@ mod mock_embedding_tests {
             db_path: &db,
             collection: "c",
             scan: ScanOptions::default(),
-            chunk: ChunkOptions { target_chars: 200, overlap_chars: 0, min_chars: 10, breadcrumbs: true },
+            chunk: ChunkOptions { target_chars: 200, overlap_chars: 0, min_chars: 10, breadcrumbs: true, ..ChunkOptions::default() },
             dims: 8,
             quant: "int8",
             provider_id: embedder.provider_id(),
@@ -1216,7 +1222,7 @@ mod mock_embedding_tests {
             db_path: &db,
             collection: "c",
             scan: ScanOptions::default(),
-            chunk: ChunkOptions { target_chars: 60, overlap_chars: 0, min_chars: 10, breadcrumbs: true },
+            chunk: ChunkOptions { target_chars: 60, overlap_chars: 0, min_chars: 10, breadcrumbs: true, ..ChunkOptions::default() },
             dims: 8,
             quant: "int8",
             provider_id: embedder.provider_id(),

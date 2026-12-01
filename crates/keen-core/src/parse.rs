@@ -140,16 +140,7 @@ fn find_fence(rest: &str, sep: &str) -> Option<usize> {
 }
 
 fn first_heading(body: &str) -> Option<String> {
-    for line in body.lines() {
-        let t = line.trim_start();
-        if let Some(rest) = t.strip_prefix('#') {
-            let rest = rest.trim_start_matches('#').trim_start();
-            if !rest.is_empty() {
-                return Some(rest.trim().to_string());
-            }
-        }
-    }
-    None
+    crate::chunk::first_heading(body)
 }
 
 /// Parse the text between the fences. Never fails: a header that is not valid
@@ -345,6 +336,17 @@ fn split_commas(value: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+
+    /// A `# comment` line in a fenced block or a `#tag` line is not a title.
+    #[test]
+    fn the_title_is_a_real_heading_not_a_hash_line_in_code() {
+        let raw = "---\ntype: note\n---\n```sh\n# install the thing\nmake\n```\n\n#tag\n\n## 现金流\n\n正文\n";
+        let d = parse_document("a.md", raw, 0, raw.len() as i64);
+        assert_eq!(d.title.as_deref(), Some("现金流"));
+        let setext = "Plan\n====\n\ntext\n";
+        assert_eq!(parse_document("b.md", setext, 0, 1).title.as_deref(), Some("Plan"));
+        assert_eq!(parse_document("c.md", "no heading here\n", 0, 1).title, None);
+    }
     use super::*;
 
     #[test]

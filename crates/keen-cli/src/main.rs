@@ -417,7 +417,7 @@ fn cmd_index(args: IndexArgs) -> Result<()> {
             db_path: &db,
             collection: name,
             scan,
-            chunk: ChunkOptions::default(),
+            chunk: ChunkOptions::for_collection(c),
             dims,
             quant: &c.quantization,
             provider_id: if embedder.is_some() { "openai-compatible" } else { "none" },
