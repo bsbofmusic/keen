@@ -31,6 +31,12 @@ pub struct IndexReport {
     pub errors: usize,
     /// First failure message, surfaced by the CLI so a silent skip is visible.
     pub first_error: Option<String>,
+    /// Chunks that have no stored vector after this run (fresh text waiting for
+    /// an embedding, or a backlog an interrupted run left behind).
+    pub pending_chunks: usize,
+    /// Why the embedding pass did not run, when it was skipped on purpose: it
+    /// would have exceeded [`EmbedPass::max_pending`].
+    pub embed_skipped: Option<String>,
 }
 
 /// Everything the writer needs that is not derived from the vault.
@@ -56,6 +62,12 @@ pub struct EmbedPass<'a> {
     pub quant: &'a str,
     /// Number of batches in flight at once.
     pub concurrency: usize,
+    /// Spend guard: when more chunks than this are waiting for a vector, the
+    /// pass is skipped and reported (`IndexReport::embed_skipped`) instead of
+    /// starting an unbounded run against a paid API. `0` means no limit. A
+    /// normal edit leaves a handful pending; a first build, a re-chunk or an
+    /// interrupted backlog leaves thousands and has to be confirmed.
+    pub max_pending: usize,
 }
 
 /// Version of the *derived* chunk/vector semantics.
@@ -199,7 +211,7 @@ pub fn index_collection(plan: &IndexPlan<'_>) -> Result<IndexReport> {
             report.indexed += 1;
         }
 
-        match write_document(&conn, &doc, &plan.chunk, plan) {
+        match write_document(&conn, &doc, &plan.chunk, plan, format_changed) {
             Ok((written, reused)) => {
                 report.chunks_written += written;
                 report.chunks_reused += reused;
@@ -221,8 +233,22 @@ pub fn index_collection(plan: &IndexPlan<'_>) -> Result<IndexReport> {
     let document_errors = report.errors;
 
     if let Some(pass) = &plan.embed {
-        report.embedded = embed_missing(&conn, pass, plan.dims, plan.quant, &mut report)?;
+        let waiting = pending_chunks(&conn)?;
+        if pass.max_pending > 0 && waiting > pass.max_pending {
+            let avg: f64 = conn
+                .query_row("SELECT COALESCE(AVG(length(text)), 0) FROM chunks", [], |r| r.get(0))
+                .context("estimate chunk size")?;
+            report.embed_skipped = Some(format!(
+                "{waiting} chunks are waiting for a vector (about {} characters), above the limit of {}; \
+                 nothing was sent to the provider. Re-run with the embed limit raised or removed to confirm.",
+                (waiting as f64 * avg) as u64,
+                pass.max_pending
+            ));
+        } else {
+            report.embedded = embed_missing(&conn, pass, plan.dims, plan.quant, &mut report)?;
+        }
     }
+    report.pending_chunks = pending_chunks(&conn)?;
 
     // `built_at` is the time the index content last changed, not the time a
     // new file last appeared.
@@ -246,11 +272,24 @@ pub fn index_collection(plan: &IndexPlan<'_>) -> Result<IndexReport> {
 
 /// Write one document: replace its chunks, reuse vectors whose `vhash` already
 /// exists anywhere in this collection database.
+///
+/// The rewrite is a *diff by `chunk_id`*, not a delete-and-reinsert. A chunk id
+/// is `hash(path, seq, text)`, so an id that survives has identical text: its
+/// row, its `vec` row and its `vectors` row stay exactly where they are and only
+/// the fields that can legitimately differ (line numbers, heading, frontmatter
+/// metadata, and the FTS row built from them) are refreshed. A header-only edit
+/// of a 2,000-note collection therefore touches no vector at all. Only ids that
+/// vanished are deleted, and only ids that are new are inserted.
+///
+/// `rebuild_fts` forces the FTS refresh for surviving chunks even when none of
+/// its inputs changed: a format revision may change how those inputs are
+/// tokenized.
 fn write_document(
     conn: &Connection,
     doc: &Doc,
     chunk_opts: &ChunkOptions,
     plan: &IndexPlan<'_>,
+    rebuild_fts: bool,
 ) -> Result<(usize, usize)> {
     let mut chunks = chunk_body_for(&doc.path, &doc.body, *chunk_opts);
     // Chunk offsets are body-relative; shift them into file coordinates so a
@@ -267,6 +306,13 @@ fn write_document(
     let mut written = 0usize;
 
     let tx = conn.unchecked_transaction()?;
+
+    // The previous title is an input of every FTS row of this document.
+    let old_title: Option<Option<String>> = tx
+        .query_row("SELECT title FROM docs WHERE path = ?1", [doc.path.as_str()], |r| r.get(0))
+        .optional()
+        .context("read the previous title")?;
+    let title_changed = old_title.as_ref().map(|t| t != &doc.title).unwrap_or(true);
 
     // Upsert the document row first: the incremental pass keys off it, and a
     // document with zero chunks still has to be recorded or it will be
@@ -291,40 +337,74 @@ fn write_document(
         ],
     )?;
 
-    // Stash this document's own vectors before deleting them.
+    // What this document currently holds: id, stored line range / heading /
+    // metadata, and whether the chunk has its vector.
+    struct Old {
+        id: i64,
+        line_start: i64,
+        line_end: i64,
+        heading: Option<String>,
+        meta_json: String,
+        has_vector: bool,
+    }
+    let mut old: std::collections::HashMap<String, Old> = std::collections::HashMap::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT c.chunk_id, c.id, c.line_start, c.line_end, c.heading, c.meta_json,
+                    EXISTS (SELECT 1 FROM vec e WHERE e.rowid = c.id)
+               FROM chunks c WHERE c.path = ?1",
+        )?;
+        let rows = stmt.query_map([doc.path.as_str()], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                Old {
+                    id: r.get(1)?,
+                    line_start: r.get(2)?,
+                    line_end: r.get(3)?,
+                    heading: r.get(4)?,
+                    meta_json: r.get(5)?,
+                    has_vector: r.get(6)?,
+                },
+            ))
+        })?;
+        for row in rows {
+            let (cid, o) = row?;
+            old.insert(cid, o);
+        }
+    }
+    let keep: std::collections::HashSet<&str> = chunks.iter().map(|c| c.chunk_id.as_str()).collect();
+
+    // Stash the vectors of the chunks about to be deleted.
     //
     // Reuse below is keyed on `vhash` (a hash of the chunk text), and the rows
-    // holding those hashes belong to *this* path — which is exactly what the
-    // delete is about to remove. Without this step a re-chunked document can only
-    // reuse vectors from *another* document with identical text, so a change to
-    // one chunk's text re-embeds the whole file. Collect first, then delete.
+    // holding those hashes belong to *this* path. A chunk that merely moved
+    // (its `seq` shifted, so its id changed) is deleted and re-inserted, and
+    // without this step could only reuse a vector from *another* document with
+    // identical text, so inserting one paragraph would re-embed everything
+    // after it. Collect first, then delete.
+    let removed: Vec<(&String, &Old)> = old.iter().filter(|(cid, _)| !keep.contains(cid.as_str())).collect();
     let mut own_vectors: std::collections::HashMap<String, Vec<u8>> =
         std::collections::HashMap::new();
-    if plan.embed_enabled() {
-        let wanted: Vec<String> = chunks
-            .iter()
-            .map(|c| vector_hash(plan, &c.text_hash))
-            .collect();
-        if !wanted.is_empty() {
-            let mut stmt = tx.prepare(
-                "SELECT v.vhash, e.embedding
-                   FROM vectors v
-                   JOIN chunks c ON c.chunk_id = v.chunk_id
-                   JOIN vec e ON e.rowid = v.rowid
-                  WHERE c.path = ?1",
-            )?;
-            let rows = stmt.query_map([doc.path.as_str()], |r| {
+    if plan.embed_enabled() && !removed.is_empty() {
+        let mut stmt = tx.prepare(
+            "SELECT v.vhash, e.embedding FROM vectors v JOIN vec e ON e.rowid = v.rowid
+              WHERE v.chunk_id = ?1",
+        )?;
+        for (cid, _) in &removed {
+            let rows = stmt.query_map([cid.as_str()], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
             })?;
-            for row in rows.flatten() {
-                own_vectors.insert(row.0, row.1);
+            for row in rows {
+                let (h, blob) = row?;
+                own_vectors.insert(h, blob);
             }
         }
     }
-
-    // Remove previous rows for this path. FTS is contentless, so it must be
-    // deleted explicitly and *before* the chunk rows so the join still works.
-    delete_chunk_rows(&tx, &doc.path)?;
+    // FTS is contentless, so it must be deleted explicitly and *before* the
+    // chunk row.
+    for (cid, o) in &removed {
+        delete_chunk(&tx, o.id, cid)?;
+    }
 
     let tags = doc.frontmatter.tags.join(" ");
     let meta_json = serde_json::json!({
@@ -341,19 +421,46 @@ fn write_document(
     .to_string();
 
     for chunk in &chunks {
+        written += 1;
+        if let Some(o) = old.get(&chunk.chunk_id) {
+            // Same id, same text. Refresh only what can differ.
+            let unchanged = o.line_start == chunk.line_start as i64
+                && o.line_end == chunk.line_end as i64
+                && o.heading == chunk.heading
+                && o.meta_json == meta_json;
+            if !unchanged {
+                tx.execute(
+                    "UPDATE chunks SET line_start = ?2, line_end = ?3, heading = ?4, meta_json = ?5
+                      WHERE id = ?1",
+                    params![o.id, chunk.line_start as i64, chunk.line_end as i64, chunk.heading, meta_json],
+                )
+                .with_context(|| format!("refresh chunk {}", chunk.chunk_id))?;
+            }
+            if rebuild_fts || title_changed || !unchanged {
+                tx.execute("DELETE FROM fts WHERE rowid = ?1", [o.id])
+                    .with_context(|| format!("delete fts row of {}", chunk.chunk_id))?;
+                insert_fts(&tx, o.id, doc, chunk, &tags)?;
+            }
+            if o.has_vector {
+                reused += 1;
+            }
+            continue;
+        }
+
         let vhash = vector_hash(plan, &chunk.text_hash);
         let rowid = insert_chunk(&tx, doc, chunk, &meta_json, &tags)?;
         insert_fts(&tx, rowid, doc, chunk, &tags)?;
-        written += 1;
 
         // Reuse an existing vector for identical content, elsewhere in the db.
         // "No such row" is the normal miss; any other error is a real failure.
+        //
+        // The existence check is a correlated point lookup into `vec`. The
+        // former `rowid IN (SELECT rowid FROM vec)` made SQLite materialise
+        // every vector rowid of the collection for each chunk: 132 ms per
+        // chunk on a 197k-vector collection, which is what capped indexing at
+        // ~300 chunks a minute. The point lookup is 0.04 ms.
         let existing: Option<i64> = tx
-            .query_row(
-                "SELECT rowid FROM vectors WHERE vhash = ?1 AND rowid IN (SELECT rowid FROM vec)",
-                [vhash.as_str()],
-                |r| r.get(0),
-            )
+            .query_row(REUSE_LOOKUP_SQL, [vhash.as_str()], |r| r.get(0))
             .optional()
             .context("look up a reusable vector")?;
         match existing {
@@ -365,26 +472,27 @@ fn write_document(
                 if plan.embed_enabled() {
                     // Copy the stored vector blob rather than re-embedding.
                     //
-                    // `.ok()` used to hide a failure here: the chunk was still
-                    // reported as `reused`, but the `vec` row never appeared, so
-                    // the vector arm could never return it and the only symptom
-                    // was a silently degraded answer. Fail loudly instead.
-                    let copy_sql = format!(
-                        "INSERT INTO vec(rowid, embedding)
-                         SELECT ?1, {} FROM vec WHERE rowid = ?2",
-                        crate::vector::stored_expr_for(plan.quant, "embedding")
-                    );
-                    let copied = tx
-                        .execute(&copy_sql, params![rowid, src])
-                        .with_context(|| {
-                            format!("copy vector for chunk {}", chunk.chunk_id)
+                    // The blob is read into Rust and written back through the
+                    // typed constructor, never `INSERT INTO vec ... SELECT
+                    // vec_int8(embedding) FROM vec`: SQLite materialises a
+                    // SELECT that reads the table it inserts into, the
+                    // materialised value loses sqlite-vec's int8 subtype, and
+                    // the insert is rejected ("expected int8, but a float32
+                    // vector was provided"). That statement failed for every
+                    // single copy, so any chunk whose text also existed in
+                    // another document aborted that whole document.
+                    let blob: Vec<u8> = tx
+                        .query_row("SELECT embedding FROM vec WHERE rowid = ?1", [src], |r| r.get(0))
+                        .optional()
+                        .with_context(|| format!("read vector {src} for chunk {}", chunk.chunk_id))?
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "vector row {src} for chunk {} vanished before it could be reused",
+                                chunk.chunk_id
+                            )
                         })?;
-                    if copied == 0 {
-                        anyhow::bail!(
-                            "vector row {src} for chunk {} vanished before it could be reused",
-                            chunk.chunk_id
-                        );
-                    }
+                    store_vector(&tx, rowid, &blob, plan.quant)
+                        .with_context(|| format!("copy vector for chunk {}", chunk.chunk_id))?;
                 }
                 reused += 1;
             }
@@ -396,18 +504,8 @@ fn write_document(
                     params![rowid, chunk.chunk_id, vhash],
                 )?;
                 if let Some(blob) = own_vectors.get(&vhash) {
-                    // Same rule as the cross-document copy above: a failed blob
-                    // write must never be counted as a successful reuse, and the
-                    // stored blob has to be re-typed with `vec_int8`; a bare
-                    // blob would be read as float32 and rejected.
-                    let restore_sql = format!(
-                        "INSERT INTO vec(rowid, embedding) VALUES(?1, {})",
-                        crate::vector::stored_expr_for(plan.quant, "?2")
-                    );
-                    tx.execute(&restore_sql, params![rowid, blob.as_slice()])
-                        .with_context(|| {
-                            format!("restore own vector for chunk {}", chunk.chunk_id)
-                        })?;
+                    store_vector(&tx, rowid, blob, plan.quant)
+                        .with_context(|| format!("restore own vector for chunk {}", chunk.chunk_id))?;
                 }
                 reused += 1;
             }
@@ -430,6 +528,14 @@ impl IndexPlan<'_> {
     }
 }
 
+/// Chunks without a stored vector. Every chunk owns exactly one `vec` row and
+/// deletes propagate, so the difference of the two counts is the backlog.
+fn pending_chunks(conn: &Connection) -> Result<usize> {
+    let chunks: i64 = conn.query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0))?;
+    let vectors: i64 = conn.query_row("SELECT COUNT(*) FROM vec", [], |r| r.get(0))?;
+    Ok((chunks - vectors).max(0) as usize)
+}
+
 /// Compute embeddings for chunks that do not have a vector row yet.
 ///
 /// Reads happen first, the HTTP batch happens outside any transaction, and only
@@ -445,23 +551,18 @@ fn embed_missing(
     let concurrency = pass.concurrency.clamp(1, 16);
     let batch = pass.embedder.batch_size();
     let mut total = 0usize;
-    let mut round = 0usize;
+    // Keyset cursor: chunks that could not be embedded this run are skipped, not
+    // retried in a loop, and picked up by the next run.
+    let mut after = 0i64;
 
     loop {
         // Pull a round's worth of work, then embed it in parallel. Reading and
         // writing stay on this thread; only the HTTP calls are concurrent, so
         // there is no database threading to reason about.
         let want = batch * concurrency;
-        let pending = crate::vector::chunks_missing_vectors(conn, want)?;
-        if pending.is_empty() {
-            break;
-        }
-        round += 1;
-        if round > 10_000 {
-            report.first_error.get_or_insert("embedding loop exceeded 10k rounds".into());
-            report.errors += 1;
-            break;
-        }
+        let pending = crate::vector::chunks_missing_vectors(conn, after, want)?;
+        let Some(last) = pending.last() else { break };
+        after = last.0;
 
         let chunks: Vec<Vec<(i64, String, String)>> = pending
             .chunks(batch)
@@ -607,17 +708,43 @@ fn delete_chunk_rows(tx: &rusqlite::Transaction<'_>, path: &str) -> Result<()> {
         it.collect::<std::result::Result<Vec<_>, _>>()?
     };
     for (rowid, cid) in rows {
-        tx.execute("DELETE FROM fts WHERE rowid = ?1", [rowid])
-            .with_context(|| format!("delete fts row of {cid}"))?;
-        tx.execute(
-            "DELETE FROM vec WHERE rowid = (SELECT rowid FROM vectors WHERE chunk_id = ?1)",
-            [cid.as_str()],
-        )
-        .with_context(|| format!("delete vector of {cid}"))?;
-        tx.execute("DELETE FROM vectors WHERE chunk_id = ?1", [cid.as_str()])
-            .with_context(|| format!("delete vector map row of {cid}"))?;
+        delete_chunk(tx, rowid, &cid)?;
     }
-    tx.execute("DELETE FROM chunks WHERE path = ?1", [path])?;
+    Ok(())
+}
+
+/// A stored vector with this `vhash`, found by point lookup (see the comment at
+/// the call site and `the_reuse_lookup_never_materialises_the_vec_table`).
+const REUSE_LOOKUP_SQL: &str = "SELECT v.rowid FROM vectors v
+      WHERE v.vhash = ?1 AND EXISTS (SELECT 1 FROM vec e WHERE e.rowid = v.rowid)
+      LIMIT 1";
+
+/// Write an already-encoded vector blob (as read back from `vec`) into the row
+/// `rowid`. The blob has to be re-typed with the column's constructor: a bare
+/// blob is read as float32 and rejected by an `int8[N]` column.
+fn store_vector(tx: &rusqlite::Transaction<'_>, rowid: i64, blob: &[u8], quant: &str) -> Result<()> {
+    let sql = format!(
+        "INSERT INTO vec(rowid, embedding) VALUES(?1, {})",
+        crate::vector::stored_expr_for(quant, "?2")
+    );
+    tx.execute(&sql, params![rowid, blob])?;
+    Ok(())
+}
+
+/// One chunk and everything derived from it: FTS row, stored vector, vector
+/// map row, then the chunk itself. Each step propagates its error.
+fn delete_chunk(tx: &rusqlite::Transaction<'_>, rowid: i64, cid: &str) -> Result<()> {
+    tx.execute("DELETE FROM fts WHERE rowid = ?1", [rowid])
+        .with_context(|| format!("delete fts row of {cid}"))?;
+    tx.execute(
+        "DELETE FROM vec WHERE rowid = (SELECT rowid FROM vectors WHERE chunk_id = ?1)",
+        [cid],
+    )
+    .with_context(|| format!("delete vector of {cid}"))?;
+    tx.execute("DELETE FROM vectors WHERE chunk_id = ?1", [cid])
+        .with_context(|| format!("delete vector map row of {cid}"))?;
+    tx.execute("DELETE FROM chunks WHERE id = ?1", [rowid])
+        .with_context(|| format!("delete chunk {cid}"))?;
     Ok(())
 }
 
@@ -917,10 +1044,10 @@ mod mock_embedding_tests {
             quant: "int8",
             provider_id: embedder.provider_id(),
             model_id: embedder.model_id(),
-            embed: Some(EmbedPass { embedder: &embedder, dims: 8, quant: "int8", concurrency: 2 }),
+            embed: Some(EmbedPass { embedder: &embedder, dims: 8, quant: "int8", concurrency: 2, max_pending: 0 }),
         };
         let orphans = "SELECT COUNT(*) FROM vec WHERE rowid NOT IN (SELECT id FROM chunks)";
-        let unembedded = "SELECT COUNT(*) FROM chunks WHERE id NOT IN (SELECT rowid FROM vec)";
+        let unembedded = "SELECT COUNT(*) FROM chunks c WHERE NOT EXISTS (SELECT 1 FROM vec e WHERE e.rowid = c.id)";
 
         // 1. Cold build: every chunk is embedded once, through the stub.
         let first = index_collection(&plan).unwrap();
@@ -970,6 +1097,210 @@ mod mock_embedding_tests {
         assert_eq!(back.chunks_written, total);
         assert_eq!(count(&db, "SELECT COUNT(*) FROM vec"), total as i64);
         assert_eq!(count(&db, orphans), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The reuse lookup must stay a point lookup. Spelled with
+    /// `rowid IN (SELECT rowid FROM vec)` SQLite materialises every vector rowid
+    /// of the collection for each chunk (132 ms per chunk at 197k vectors, ~300
+    /// chunks a minute); the plan is the deterministic thing to pin, not a
+    /// timing.
+    #[test]
+    fn the_reuse_lookup_never_materialises_the_vec_table() {
+        let root = std::env::temp_dir().join(format!("keen-w-plan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let conn = crate::schema::open_rw(&root.join("c.sqlite"), 8, "int8").unwrap();
+        let plans = |sql: &str| -> String {
+            let mut st = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let rows = st.query_map(rusqlite::params!["x"], |r| r.get::<_, String>(3)).unwrap();
+            rows.map(|r| r.unwrap()).collect::<Vec<_>>().join(" | ")
+        };
+        let reuse = plans(REUSE_LOOKUP_SQL);
+        assert!(!reuse.contains("LIST SUBQUERY") && !reuse.contains("SCAN vec"), "{reuse}");
+        let pending = {
+            let mut st = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {}", crate::vector::MISSING_VECTORS_SQL))
+                .unwrap();
+            let rows = st.query_map(rusqlite::params![0i64, 10i64], |r| r.get::<_, String>(3)).unwrap();
+            rows.map(|r| r.unwrap()).collect::<Vec<_>>().join(" | ")
+        };
+        assert!(!pending.contains("LIST SUBQUERY"), "{pending}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The spend guard: a backlog above `max_pending` is reported and nothing
+    /// is sent; raising the limit lets the same pass run.
+    #[test]
+    fn a_backlog_above_the_limit_is_reported_not_sent() {
+        let (url, log) = start_stub();
+        let cfg: crate::config::Config = toml::from_str(&format!(
+            "[provider]\nkind = \"openai-compatible\"\nbase_url = \"{url}\"\nmodel = \"mock-embed\"\nnative_dims = 8\n"
+        ))
+        .unwrap();
+        let embedder = crate::provider::Embedder::from_config(&cfg).unwrap().unwrap();
+        let root = std::env::temp_dir().join(format!("keen-w-guard-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        for i in 0..4 {
+            fs::write(vault.join(format!("n{i}.md")), format!("# 笔记{i}\n\n第{i}篇独有的内容，用来产生互不相同的文本。\n")).unwrap();
+        }
+        let db = root.join("c.sqlite");
+        let mk = |max_pending: usize| IndexPlan {
+            vault_root: &vault,
+            db_path: &db,
+            collection: "c",
+            scan: ScanOptions::default(),
+            chunk: ChunkOptions::default(),
+            dims: 8,
+            quant: "int8",
+            provider_id: embedder.provider_id(),
+            model_id: embedder.model_id(),
+            embed: Some(EmbedPass { embedder: &embedder, dims: 8, quant: "int8", concurrency: 1, max_pending }),
+        };
+        let guarded = index_collection(&mk(2)).unwrap();
+        assert_eq!(guarded.errors, 0);
+        assert_eq!((guarded.embedded, guarded.pending_chunks), (0, 4));
+        let why = guarded.embed_skipped.expect("the guard must say why it did nothing");
+        assert!(why.contains("4 chunks") && why.contains("limit of 2"), "{why}");
+        assert!(log.lock().unwrap().is_empty(), "nothing may reach the provider");
+
+        let confirmed = index_collection(&mk(0)).unwrap();
+        assert_eq!((confirmed.embedded, confirmed.pending_chunks), (4, 0), "{confirmed:?}");
+        assert!(confirmed.embed_skipped.is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A chunk whose text already exists in another document reuses that
+    /// document's vector through the copy path. The copy used to be a single
+    /// `INSERT ... SELECT vec_int8(embedding) FROM vec`, which sqlite-vec
+    /// rejects every time, so the second document was not indexed at all.
+    #[test]
+    fn identical_text_in_another_document_copies_its_vector() {
+        let (url, log) = start_stub();
+        let cfg: crate::config::Config = toml::from_str(&format!(
+            "[provider]\nkind = \"openai-compatible\"\nbase_url = \"{url}\"\nmodel = \"mock-embed\"\nnative_dims = 8\n"
+        ))
+        .unwrap();
+        let embedder = crate::provider::Embedder::from_config(&cfg).unwrap().unwrap();
+        let root = std::env::temp_dir().join(format!("keen-w-copy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        let shared = "资金流入与流出的时间序列要按周对齐，口径和账期一起看，不能只看余额。";
+        fs::write(vault.join("a.md"), format!("# 共用\n\n{shared}\n")).unwrap();
+        let db = root.join("c.sqlite");
+        let mk = || IndexPlan {
+            vault_root: &vault,
+            db_path: &db,
+            collection: "c",
+            scan: ScanOptions::default(),
+            chunk: ChunkOptions { target_chars: 200, overlap_chars: 0, min_chars: 10, breadcrumbs: true },
+            dims: 8,
+            quant: "int8",
+            provider_id: embedder.provider_id(),
+            model_id: embedder.model_id(),
+            embed: Some(EmbedPass { embedder: &embedder, dims: 8, quant: "int8", concurrency: 1, max_pending: 0 }),
+        };
+        let first = index_collection(&mk()).unwrap();
+        assert_eq!((first.errors, first.embedded), (0, 1), "{:?}", first.first_error);
+
+        // Later a second document repeats the paragraph verbatim.
+        fs::write(vault.join("b.md"), format!("# 共用\n\n{shared}\n")).unwrap();
+        log.lock().unwrap().clear();
+        let second = index_collection(&mk()).unwrap();
+        assert_eq!(second.errors, 0, "{:?}", second.first_error);
+        assert_eq!(second.indexed, 1);
+        assert_eq!(second.chunks_reused, 1, "the repeated paragraph reuses a stored vector");
+        assert_eq!(second.embedded, 0);
+        assert!(log.lock().unwrap().is_empty(), "provider saw {:?}", log.lock().unwrap());
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM vec"), 2);
+        let same: i64 = count(
+            &db,
+            "SELECT COUNT(DISTINCT embedding) FROM vec",
+        );
+        assert_eq!(same, 1, "both rows hold the same vector bytes");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A frontmatter-only edit (the shape of an OKF header migration) must not
+    /// touch a single vector: same chunk rows, same `vec` rowids, nothing sent
+    /// to the provider, but the new metadata is searchable and line numbers
+    /// follow the longer header.
+    #[test]
+    fn a_header_only_edit_touches_no_vector() {
+        let (url, log) = start_stub();
+        let cfg: crate::config::Config = toml::from_str(&format!(
+            "[provider]\nkind = \"openai-compatible\"\nbase_url = \"{url}\"\nmodel = \"mock-embed\"\nnative_dims = 8\n"
+        ))
+        .unwrap();
+        let embedder = crate::provider::Embedder::from_config(&cfg).unwrap().unwrap();
+        let root = std::env::temp_dir().join(format!("keen-w-header-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        let body = "# 笔记\n\n## 一\n\n资金流入与流出的时间序列要按周对齐，口径和账期一起看，不能只看余额。\n\n## 二\n\n沉没成本已经发生且不可回收，只比较未来的增量收益与增量成本。\n";
+        fs::write(vault.join("a.md"), format!("---\ntype: note\n---\n{body}")).unwrap();
+        let db = root.join("c.sqlite");
+        let plan = IndexPlan {
+            vault_root: &vault,
+            db_path: &db,
+            collection: "c",
+            scan: ScanOptions::default(),
+            chunk: ChunkOptions { target_chars: 60, overlap_chars: 0, min_chars: 10, breadcrumbs: true },
+            dims: 8,
+            quant: "int8",
+            provider_id: embedder.provider_id(),
+            model_id: embedder.model_id(),
+            embed: Some(EmbedPass { embedder: &embedder, dims: 8, quant: "int8", concurrency: 1, max_pending: 0 }),
+        };
+        let first = index_collection(&plan).unwrap();
+        assert_eq!(first.errors, 0, "{:?}", first.first_error);
+        let ids = |db: &Path| -> Vec<(i64, String, i64)> {
+            let conn = crate::schema::open_ro(db).unwrap();
+            let mut st = conn.prepare("SELECT id, chunk_id, line_start FROM chunks ORDER BY id").unwrap();
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+            rows.map(|r| r.unwrap()).collect()
+        };
+        let vec_rowids = |db: &Path| -> Vec<i64> {
+            let conn = crate::schema::open_ro(db).unwrap();
+            let mut st = conn.prepare("SELECT rowid FROM vec ORDER BY rowid").unwrap();
+            let rows = st.query_map([], |r| r.get(0)).unwrap();
+            rows.map(|r| r.unwrap()).collect()
+        };
+        let before_chunks = ids(&db);
+        let before_vec = vec_rowids(&db);
+        assert!(before_chunks.len() >= 2);
+
+        // Grow the header: new fields, 3 more lines, identical body.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        fs::write(
+            vault.join("a.md"),
+            format!("---\ntype: note\ntags: [okf0two]\nsources: [x]\ngenerated:\n  by: tool\n---\n{body}"),
+        )
+        .unwrap();
+        log.lock().unwrap().clear();
+        let second = index_collection(&plan).unwrap();
+        assert_eq!(second.errors, 0, "{:?}", second.first_error);
+        assert_eq!(second.updated, 1);
+        assert_eq!(second.embedded, 0, "no text changed, so nothing is embedded");
+        assert!(log.lock().unwrap().is_empty(), "provider saw {:?}", log.lock().unwrap());
+        assert_eq!(second.chunks_reused, second.chunks_written, "{second:?}");
+
+        let after_chunks = ids(&db);
+        assert_eq!(after_chunks.len(), before_chunks.len());
+        for (b, a) in before_chunks.iter().zip(&after_chunks) {
+            assert_eq!((b.0, &b.1), (a.0, &a.1), "chunk rows must be kept, not re-created");
+            assert!(a.2 > b.2, "line numbers follow the longer header: {b:?} -> {a:?}");
+        }
+        assert_eq!(vec_rowids(&db), before_vec, "not one vector row may be touched");
+        // The new metadata is searchable.
+        let hits = {
+            let conn = crate::schema::open_ro(&db).unwrap();
+            crate::lexical::search(&conn, "okf0two", None, 10).unwrap().0.len()
+        };
+        assert!(hits > 0, "the refreshed FTS rows must carry the new tag");
         let _ = fs::remove_dir_all(&root);
     }
 }

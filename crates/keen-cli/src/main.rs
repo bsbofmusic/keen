@@ -309,6 +309,7 @@ fn cmd_index(argv: &[String]) -> Result<()> {
                 dims,
                 quant: &c.quantization,
                 concurrency: cfg.provider.concurrency,
+                max_pending: 0,
             }),
             _ => None,
         };

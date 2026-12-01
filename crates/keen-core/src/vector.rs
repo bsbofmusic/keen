@@ -105,15 +105,21 @@ pub fn write_embeddings(
 }
 
 /// Chunks whose vector row is missing, oldest first, with their text.
-pub fn chunks_missing_vectors(conn: &Connection, limit: usize) -> Result<Vec<(i64, String, String)>> {
-    let mut stmt = conn.prepare(
-        "SELECT c.id, c.chunk_id, c.text
+/// Chunks after `after_id` that have no stored vector. Keyset pagination
+/// (`c.id > ?1`) so a long backlog is scanned once, not from the start for every
+/// page; and a correlated point lookup into `vec` instead of
+/// `NOT IN (SELECT rowid FROM vec)`, which materialised every vector rowid of the
+/// collection on each call.
+pub const MISSING_VECTORS_SQL: &str = "SELECT c.id, c.chunk_id, c.text
          FROM chunks c
          LEFT JOIN vectors v ON v.chunk_id = c.chunk_id
-         WHERE v.rowid IS NULL OR v.rowid NOT IN (SELECT rowid FROM vec)
-         ORDER BY c.id ASC LIMIT ?1",
-    )?;
-    let rows = stmt.query_map([limit as i64], |r| {
+         WHERE c.id > ?1
+           AND (v.rowid IS NULL OR NOT EXISTS (SELECT 1 FROM vec e WHERE e.rowid = v.rowid))
+         ORDER BY c.id ASC LIMIT ?2";
+
+pub fn chunks_missing_vectors(conn: &Connection, after_id: i64, limit: usize) -> Result<Vec<(i64, String, String)>> {
+    let mut stmt = conn.prepare(MISSING_VECTORS_SQL)?;
+    let rows = stmt.query_map(rusqlite::params![after_id, limit as i64], |r| {
         Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
     })?;
     let mut out = Vec::new();

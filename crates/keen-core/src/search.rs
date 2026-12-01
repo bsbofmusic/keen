@@ -1365,7 +1365,7 @@ include_by_default = true
             quant: "int8",
             provider_id: e.provider_id(),
             model_id: e.model_id(),
-            embed: Some(EmbedPass { embedder: &e, dims: 8, quant: "int8", concurrency: 1 }),
+            embed: Some(EmbedPass { embedder: &e, dims: 8, quant: "int8", concurrency: 1, max_pending: 0 }),
         })
         .unwrap();
         assert_eq!(r.errors, 0, "{:?}", r.first_error);
