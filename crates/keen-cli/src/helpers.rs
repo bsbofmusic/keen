@@ -45,6 +45,20 @@ pub fn validate_search(limit: usize, context_chunks: usize, min_score: f32, lex:
     Ok(())
 }
 
+/// The `max_pending` of the embedding pass for `keen index`: the most chunks
+/// that may be waiting for a vector before the pass is skipped. `0` means
+/// unlimited and is only reachable with `--embed-all`; `--embed-limit 0` is an
+/// error so that "no limit" is never one typo away from "limit 5000".
+pub fn embed_budget(embed_all: bool, embed_limit: usize) -> Result<usize> {
+    if embed_all {
+        return Ok(0);
+    }
+    if embed_limit == 0 {
+        bail!("--embed-limit must be at least 1; use --embed-all to embed without a limit");
+    }
+    Ok(embed_limit)
+}
+
 /// Checks shared by `keen get` and the `keen_get` tool. Returns the ids
 /// deduplicated in first-seen order.
 pub fn validate_get(
@@ -480,7 +494,13 @@ pub(crate) mod testutil {
             db_path: &db,
             collection: "wiki",
             scan: Default::default(),
-            chunk: ChunkOptions { target_chars: 80, overlap_chars: 30, min_chars: 10, breadcrumbs: true },
+            chunk: ChunkOptions {
+                target_chars: 80,
+                overlap_chars: 30,
+                min_chars: 10,
+                breadcrumbs: true,
+                ..Default::default()
+            },
             dims: 8,
             quant: "int8",
             provider_id: "none",
@@ -503,6 +523,16 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn embed_budget_is_unlimited_only_when_asked() {
+        assert_eq!(embed_budget(false, 5000).unwrap(), 5000);
+        assert_eq!(embed_budget(false, 1).unwrap(), 1);
+        // `--embed-all` wins whatever the (default) limit says.
+        assert_eq!(embed_budget(true, 5000).unwrap(), 0);
+        let msg = format!("{:#}", embed_budget(false, 0).unwrap_err());
+        assert!(msg.contains("--embed-all"), "{msg}");
     }
 
     #[test]
