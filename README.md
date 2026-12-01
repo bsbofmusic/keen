@@ -367,7 +367,7 @@ happens when upstream moves, not whether the current version is fashionable.
 |---|---|---|---|
 | `rusqlite` | 0.43.0 (from 0.31.0) | SQLite access; `bundled` feature, so no system libsqlite3 | track upstream minor releases. 0.43 changed the `libsqlite3-sys` `sqlite3_auto_extension` callback signature: `pzErrMsg` is now `*mut *mut c_char`, and `crates/keen-core/src/schema.rs` was adjusted. This is a bindgen correction, not an ABI change — the callback receives the same three pointers |
 | `ureq` | 3.5.2 (from 2.12.1) | HTTP client for embedding and rerank calls | track 3.x. Migration added native environment-proxy support and system roots; the 2.x API is gone (see notes below) |
-| `sqlite-vec` | `=0.1.9` (pinned) | vector index loaded as a SQLite extension | follow upstream `0.1.10+` and the IVF-DiskANN release; do not adopt alpha builds; do not hand-roll an ANN index |
+| `sqlite-vec` | `=0.1.9` (pinned) | vector index loaded as a SQLite extension | follow upstream `0.1.10+` and the IVF-DiskANN release; do not adopt alpha builds; do not hand-roll an ANN index. Its embedded SQLite redefines `uint8_t` from the BSD `u_int*_t` names, which musl lacks ([#314](https://github.com/asg017/sqlite-vec/issues/314)), so musl builds force-include `scripts/musl-compat.h`; delete that file when upstream fixes it |
 | `serde` | 1.0.229 | config and JSON derive | current; no migration outstanding |
 | `serde_json` | 1.0.154 | JSON output for the CLI and MCP | current; no migration outstanding |
 | `regex` | 1.13.2 | tokenizer, identifier and date-pattern matching | current; no migration outstanding |
