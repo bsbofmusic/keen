@@ -74,9 +74,14 @@ From source (Rust >= 1.75, a C compiler for the bundled SQLite; no C++ runtime):
 ```bash
 cargo build --release
 install -m 0755 target/release/keen ~/.local/bin/keen
-# portable static build, as the release does:
-cargo build --release --target x86_64-unknown-linux-musl   # needs musl-gcc
+# portable static build, as the release does (needs musl-tools):
+CFLAGS_x86_64_unknown_linux_musl="-include $PWD/scripts/musl-compat.h" \
+  cargo build --release --target x86_64-unknown-linux-musl
 ```
+
+`scripts/musl-compat.h` only supplies the BSD `u_int*_t` aliases that sqlite-vec
+0.1.9 expects and musl does not define; it goes away when upstream fixes
+[asg017/sqlite-vec#314](https://github.com/asg017/sqlite-vec/issues/314).
 
 ## Config
 

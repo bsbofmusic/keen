@@ -50,6 +50,9 @@ jobs:
       - name: Build static musl binary
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
+          # sqlite-vec 0.1.9 redefines uint8_t from the BSD u_int*_t names,
+          # which musl does not provide (asg017/sqlite-vec#314).
+          CFLAGS_x86_64_unknown_linux_musl: -include ${{ github.workspace }}/scripts/musl-compat.h
           RUSTFLAGS: -C target-feature=+crt-static
         run: cargo build --release --locked --target "$TARGET" -p keen-cli
 
