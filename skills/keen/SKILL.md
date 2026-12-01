@@ -144,6 +144,12 @@ instead; `--embed-all` lifts the limit. A pass that skips is exit 0 and says why
 — check `pending_chunks` in the report and finish it later, because a search
 over a collection with a big backlog silently loses vector recall.
 
+Two report fields answer "why is a note missing": `failed_documents` names each
+document that could not be indexed and why (a document that can never be indexed
+does not block the format revision, and is retried every run), and
+`ignored_by_ignore_files` lists markdown files a `.gitignore`/`.ignore`/
+`.keenignore` inside the collection root excluded.
+
 `collection.chunking` is `"window"` (default, unchanged output) or `"markdown"`
 (structure-aware cuts on headings, lists, tables, fences). Switching re-chunks
 and therefore re-embeds that collection: on this corpus `markdown` reuses only
