@@ -78,6 +78,8 @@ enum Command {
     Doctor(DoctorArgs),
     /// Explain why a note is not returned for a query
     Miss(MissArgs),
+    /// List (and with --apply delete) index files no configured collection owns
+    Prune(PruneArgs),
     /// Serve MCP over stdio (arguments are parsed by the server)
     #[command(
         override_usage = "keen mcp [--config PATH] [--index-dir DIR]",
@@ -101,6 +103,15 @@ enum Command {
 /// `--context-chunks -1` fails as "invalid value '-1' for --context-chunks"
 /// rather than as an unexpected argument, and `--min-score -0.1` reaches
 /// `validate_search`, which owns the 0..=1 range.
+#[derive(Args, Debug)]
+struct PruneArgs {
+    #[command(flatten)]
+    common: Common,
+    /// Delete what the listing found (without it, nothing is removed)
+    #[arg(long)]
+    apply: bool,
+}
+
 #[derive(Args, Debug)]
 #[command(args_override_self = true, allow_negative_numbers = true)]
 struct Common {
@@ -322,6 +333,7 @@ fn run(command: Command) -> Result<()> {
         Command::Status(c) => cmd_status(&c),
         Command::Doctor(a) => cmd_doctor(a),
         Command::Miss(a) => cmd_miss(a),
+        Command::Prune(a) => cmd_prune(a),
         Command::Mcp { args } => mcp::serve(&args),
         Command::Version => {
             println!("{}", json!({ "name": "keen", "version": env!("CARGO_PKG_VERSION") }));
@@ -440,6 +452,8 @@ fn cmd_index(args: IndexArgs) -> Result<()> {
             "pending_chunks": report.pending_chunks,
             "errors": report.errors,
             "first_error": report.first_error,
+            "frontmatter_warnings": report.frontmatter_warnings,
+            "first_frontmatter_warning": report.first_frontmatter_warning,
         });
         // Present only when the guard stopped the pass: a skipped pass is not
         // an error (exit 0), so this key is how a caller learns of it.
@@ -520,6 +534,23 @@ fn cmd_miss(args: MissArgs) -> Result<()> {
     Ok(())
 }
 
+/// List, and with `--apply` delete, derived index files that no configured
+/// collection (and no enabled capability) owns: a collection removed from the
+/// config leaves its database, WAL and SHM files behind forever, and switching
+/// the query cache off leaves `query_cache.db`. Nothing in the vault is touched.
+fn cmd_prune(args: PruneArgs) -> Result<()> {
+    let (cfg, index_dir) = load_config(&args.common)?;
+    let engine = Engine::new(&cfg, index_dir);
+    let orphans = if args.apply { engine.prune_orphans()? } else { engine.orphan_indexes()? };
+    print_json(&json!({
+        "ok": true,
+        "applied": args.apply,
+        "bytes": orphans.iter().map(|o| o.bytes).sum::<u64>(),
+        "orphans": orphans,
+    }));
+    Ok(())
+}
+
 fn cmd_status(common: &Common) -> Result<()> {
     let (cfg, index_dir) = load_config(common)?;
     let engine = Engine::new(&cfg, index_dir.clone());
@@ -530,7 +561,9 @@ fn cmd_status(common: &Common) -> Result<()> {
         "vectors_enabled": cfg.vectors_enabled(),
         "reranker_enabled": cfg.reranker.enabled,
         "mechanisms": keen_core::mechanisms::global(&cfg),
+        "capabilities": keen_core::mechanisms::capabilities(&cfg, &index_dir),
         "collections": keen_core::mechanisms::collections(&cfg, &stats),
+        "orphans": engine.orphan_indexes().unwrap_or_default(),
     }));
     Ok(())
 }

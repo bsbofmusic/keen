@@ -712,3 +712,65 @@ fn the_default_embed_limit_lets_a_small_backlog_through() {
     assert!(report.get("embed_skipped").is_none(), "{report}");
     assert!(sb.verb("index", &["--help"]).stdout.contains("[default: 5000]"));
 }
+
+// ---------------------------------------------------------------------------
+// v0.2.0: spend guard, prune, capability report.
+// ---------------------------------------------------------------------------
+
+/// `index --no-embed` is a structural pass: offline it must succeed, report what
+/// it wrote, and leave no phantom embedding backlog.
+#[test]
+fn index_no_embed_is_a_structural_pass() {
+    let s = Sandbox::offline("noembed", &notes());
+    let r = s.index(&["--no-embed"]);
+    assert_eq!(r["indexed"], 2);
+    assert_eq!(r["embedded"], 0);
+    assert_eq!(r["pending_chunks"], 0, "offline nothing may be reported as waiting: {r}");
+    assert!(r["embed_skipped"].is_null(), "{r}");
+}
+
+/// A collection dropped from the config leaves index files behind; `prune` lists
+/// them, `--apply` deletes them, a configured collection is never touched, and a
+/// second prune finds nothing.
+#[test]
+fn prune_lists_and_removes_orphans_only() {
+    let s = Sandbox::offline("prune", &notes());
+    s.index(&[]);
+    std::fs::write(s.index_dir.join("collections/old.sqlite"), b"x").unwrap();
+    std::fs::write(s.index_dir.join("collections/old.sqlite-wal"), b"wal").unwrap();
+
+    let listed = s.verb("prune", &[]);
+    listed.assert_code(0);
+    let v = listed.json();
+    let names: Vec<&str> = v["orphans"].as_array().unwrap().iter().map(|o| o["name"].as_str().unwrap()).collect();
+    assert_eq!(names, vec!["old"], "{v}");
+    assert_eq!(v["applied"], false);
+    assert!(s.index_dir.join("collections/old.sqlite").exists(), "a listing must not delete");
+
+    let applied = s.verb("prune", &["--apply"]);
+    applied.assert_code(0);
+    let v = applied.json();
+    assert_eq!(v["orphans"].as_array().unwrap().len(), 1, "{v}");
+    assert!(!s.index_dir.join("collections/old.sqlite").exists());
+    assert!(!s.index_dir.join("collections/old.sqlite-wal").exists());
+    assert!(s.index_dir.join("collections/wiki.sqlite").exists(), "the configured collection stays");
+    let again = s.verb("prune", &[]);
+    assert!(again.json()["orphans"].as_array().unwrap().is_empty(), "pruning is idempotent");
+}
+
+/// `status` reports every optional capability, so "switched off" is distinct
+/// from "broken".
+#[test]
+fn status_reports_capabilities() {
+    let s = Sandbox::offline("caps", &notes());
+    let out = s.verb("status", &[]);
+    out.assert_code(0);
+    let v = out.json();
+    let caps = v["capabilities"].as_array().unwrap();
+    let by = |n: &str| caps.iter().find(|c| c["name"] == n).cloned().unwrap_or_else(|| panic!("{n} missing: {v}"));
+    assert_eq!(by("bm25f")["state"], "on");
+    assert_eq!(by("vectors")["state"], "off", "kind = none is off, not degraded");
+    assert_eq!(by("reranker")["state"], "off");
+    assert_eq!(by("query_cache")["state"], "on", "enabled, and absent until first use");
+    assert!(v["orphans"].as_array().unwrap().is_empty(), "{v}");
+}

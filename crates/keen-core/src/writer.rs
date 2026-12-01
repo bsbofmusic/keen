@@ -37,6 +37,11 @@ pub struct IndexReport {
     /// Why the embedding pass did not run, when it was skipped on purpose: it
     /// would have exceeded [`EmbedPass::max_pending`].
     pub embed_skipped: Option<String>,
+    /// Documents whose frontmatter could not be read as YAML. Their body is
+    /// still indexed with empty frontmatter, so the note is findable; the count
+    /// and the first message say the metadata is missing.
+    pub frontmatter_warnings: usize,
+    pub first_frontmatter_warning: Option<String>,
 }
 
 /// Everything the writer needs that is not derived from the vault.
@@ -214,6 +219,12 @@ pub fn index_collection(plan: &IndexPlan<'_>) -> Result<IndexReport> {
             report.updated += 1;
         } else {
             report.indexed += 1;
+        }
+        if let Some(w) = &doc.frontmatter_warning {
+            report.frontmatter_warnings += 1;
+            report
+                .first_frontmatter_warning
+                .get_or_insert(format!("{}: {w}", f.rel));
         }
 
         match write_document(&conn, &doc, &plan.chunk, plan, format_changed) {
