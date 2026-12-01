@@ -369,10 +369,22 @@ fn doctor(cfg: &Config, index_dir: &PathBuf) -> Result<Value> {
         checks.push(json!({ "component": n, "ok": o, "detail": d }));
     }
     for s in Engine::new(cfg, index_dir.clone()).status() {
-        checks.push(helpers::collection_check(&s));
+        // A collection only *can* embed when a provider is configured at all;
+        // offline deployments keep `embed = true` and have no vectors by design.
+        let embeds = cfg.vectors_enabled()
+            && cfg.collection(&s.name).map(|c| c.embed).unwrap_or(false);
+        checks.push(helpers::collection_check(&s, embeds));
     }
-    let all_ok = checks.iter().all(|c| c["ok"].as_bool().unwrap_or(false));
-    Ok(json!({ "ok": all_ok, "checks": checks }))
+    // Same verdict as `keen doctor`: a degraded check (a collection with a
+    // vector backlog) is not green either.
+    let failed = checks.iter().filter(|c| !c["ok"].as_bool().unwrap_or(false)).count();
+    let degraded = checks.iter().filter(|c| c["degraded"].as_bool().unwrap_or(false)).count();
+    Ok(json!({
+        "ok": failed == 0 && degraded == 0,
+        "failed": failed,
+        "degraded": degraded,
+        "checks": checks,
+    }))
 }
 
 fn metadata(cfg: &Config, index_dir: &PathBuf, a: MetadataArgs) -> Result<Value> {

@@ -117,11 +117,32 @@ pub fn storage_dims(configured: usize, embeds: bool, name: &str) -> Result<usize
 
 /// One `doctor` check for one collection. A collection that is missing or
 /// unreadable fails, with the action that fixes it.
-pub fn collection_check(s: &CollectionStats) -> Value {
+/// One `doctor` row for a collection.
+///
+/// `embed_configured` is the collection's own `embed` switch, not whether a
+/// provider happens to be reachable: a collection built offline, or refreshed
+/// with `--no-embed`, is a valid configuration and must not be reported as
+/// broken. A collection that *is* configured to embed but has chunks without a
+/// stored vector has genuinely degraded recall — those hits can never come back
+/// from the vector arm — so the row says `vectors_pending=<n> (vector recall
+/// degraded)` and sets `degraded: true`. The top-level verdict treats degraded
+/// as not-green, which is the whole point: `doctor` used to report a collection
+/// with a 20k-chunk vector backlog as healthy.
+pub fn collection_check(s: &CollectionStats, embed_configured: bool) -> Value {
+    let pending = (s.chunks - s.vectors).max(0);
     let (ok, detail) = if let Some(err) = &s.error {
         (false, format!("unreadable: {err}"))
     } else if s.stale {
         (false, format!("not built: run keen index --collection {}", s.name))
+    } else if embed_configured && pending > 0 {
+        // Still readable and searchable, but the vector arm is incomplete.
+        (
+            true,
+            format!(
+                "docs={} chunks={} vectors={} vectors_pending={pending} (vector recall degraded) built_at={}",
+                s.docs, s.chunks, s.vectors, s.built_at
+            ),
+        )
     } else {
         (
             s.chunks > 0,
@@ -131,7 +152,13 @@ pub fn collection_check(s: &CollectionStats) -> Value {
             ),
         )
     };
-    json!({ "component": format!("collection:{}", s.name), "ok": ok, "detail": detail })
+    let degraded = ok && embed_configured && pending > 0;
+    json!({
+        "component": format!("collection:{}", s.name),
+        "ok": ok,
+        "degraded": degraded,
+        "detail": detail,
+    })
 }
 
 /// The collections a `get` reads, in config order. Empty means every

@@ -64,7 +64,7 @@ interpreter, no shared libraries), built and smoke-tested on Ubuntu, Debian,
 Rocky and Alpine by `.github/workflows/release.yml`:
 
 ```bash
-v=v0.2.1; base=https://github.com/bsbofmusic/keen/releases/download/$v
+v=v0.2.2; base=https://github.com/bsbofmusic/keen/releases/download/$v
 curl -fsSLO $base/keen-linux-x86_64 -fsSLO $base/keen-linux-x86_64.sha256
 sha256sum -c keen-linux-x86_64.sha256 && install -m 0755 keen-linux-x86_64 ~/.local/bin/keen
 ```
@@ -196,7 +196,11 @@ exits 1 with a JSON error on stderr:
 - a malformed `--filter` (an unterminated quote used to abort the process);
 - `get` on a path that is not an indexed document (`nope.md`,
   `../../etc/passwd`): only exact indexed paths are ever read;
-- `doctor` when any check fails (the JSON report is still printed on stdout).
+- `doctor` when any check fails *or is degraded* (the JSON report is still
+  printed on stdout, with `failed` and `degraded` counted separately);
+- `index` when any document could not be read: `ok: false`, `partial: true`, a
+  non-zero exit, and the documents named in `reports[].failed_documents` — a
+  partial pass is reported, never dressed up as a clean one.
 
 Search defaults (`limit`, `min_score`, `context_chunks`) come from `[search]`.
 `get --path` returns the indexed chunks; with `--from-line` / `--max-lines` it
@@ -468,6 +472,27 @@ are redone.
 
 ## Changelog
 
+### v0.2.2
+
+Two verdict fixes: `doctor` and `index` no longer say `ok: true` when part of
+the answer is missing.
+
+- **A vector backlog is no longer a clean bill of health.** A collection
+  configured to embed but holding chunks with no stored vector still answers
+  from BM25F, so `doctor` passed it as healthy while its vector recall was
+  silently short. The row now reads `vectors_pending=<n> (vector recall
+  degraded)` with `"degraded": true`, and the top-level verdict counts degraded
+  checks separately from failed ones (`failed` / `degraded`, exit 1 for either).
+  A collection that cannot embed by design — `provider.kind = "none"`, or a
+  collection with `embed = false` — is never called degraded, so offline
+  deployments and `--no-embed` refreshes stay green. `keen doctor` and
+  `keen_doctor` compute this from the same helper and report the same numbers.
+- **A partial index run is not a success.** `keen index` printed `"ok": true`
+  next to `errors > 0`, so an automation checking `jq .ok` never looked at
+  `failed_documents`. The top level is now `ok: false, partial: true` with a
+  non-zero exit and the error count, while every per-collection report is still
+  printed in full and the healthy documents stay indexed.
+
 ### v0.2.1
 
 Post-release audit fixes; no behaviour change on a healthy collection.
@@ -567,7 +592,9 @@ Precision-audit release; every item below has a regression test.
   tool; non-numeric or out-of-range flags and MCP arguments are rejected; `get`
   on a non-indexed path is `not_found`; `keen_metadata {}` says `collection is
   required`; `doctor` exits 1 when a check fails and no longer reports a
-  disabled reranker, offline mode or a key-less local server as failures.
+  disabled reranker, offline mode or a key-less local server as failures; a
+  collection whose vector backlog is not empty is `degraded`, not green
+  (v0.2.2), and a partial `index` is `ok: false` (v0.2.2).
 - **No silent index damage.** A file moved away and back is re-indexed (the
   soft-deleted row used to match the "unchanged" shortcut forever); vector and
   FTS deletes propagate errors instead of `.ok()`; `format_rev` is recorded only

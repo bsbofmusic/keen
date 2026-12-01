@@ -1,7 +1,7 @@
 # TODO
 
 Live progress ledger. "DONE" means the behaviour is exercised by a test or a
-recorded real run, not that the file exists. Snapshot: v0.2.0, 29 mechanisms
+recorded real run, not that the file exists. Snapshot: v0.2.2, 29 mechanisms
 reported by `keen status`, plus the new `capabilities` and `orphans` blocks.
 
 ## Shipped
@@ -104,6 +104,7 @@ exit 1 with the accepted list" cheap to enforce.
 | MCP on `rmcp` 3.12.0 | DONE | `tests/mcp_stdio.rs` (18 tests) spawns the real binary: handshake, five tools, every guard, notification silence, EOF exit 0 |
 | Hot-swap boundaries | DONE | `search::hot_swap` (5 tests): dead reranker / dead embedder / unusable cache / corrupt collection each degrade only themselves; `prune` removes only orphans |
 | Post-release audit fixes | DONE | `a_document_that_can_never_be_indexed_does_not_freeze_the_revision` (revision converges, `failed_docs` retries, fixing the file clears it); `files_hidden_by_an_ignore_file_are_reported`; MCP `keen_status` now carries `capabilities`/`orphans` like the CLI; a self-comparing assertion removed |
+| Verdict parity (`doctor` degraded, `index` partial) | DONE | `doctor_reports_a_vector_backlog_as_degraded_instead_of_green` (backlog → `degraded:1` + `vectors_pending=<n> (vector recall degraded)` + exit 1; after embedding → green; offline → never degraded); `index_with_a_failing_document_is_not_reported_as_success` (`ok:false, partial:true, errors:1`, `failed_documents` named, healthy notes still searchable) |
 | `chunking = "markdown"` | OPT-IN, NOT DEFAULT | cost measured: 7-17% chunk-hash reuse, whole corpus ~94M chars / ~66M tokens; no retrieval-quality evidence yet |
 
 ## Known gaps

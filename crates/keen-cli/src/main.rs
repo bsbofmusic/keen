@@ -465,7 +465,20 @@ fn cmd_index(args: IndexArgs) -> Result<()> {
         reports.push(entry);
     }
 
-    print_json(&json!({ "ok": true, "reports": reports }));
+    // A run that could not index some documents is not a success: `ok: true`
+    // with `errors > 0` is a trap for `jq .ok` automations, which would miss
+    // `failed_documents` entirely. Partial results are still printed in full.
+    let errors: usize = reports.iter().map(|r| r["errors"].as_u64().unwrap_or(0) as usize).sum();
+    let ok = errors == 0;
+    print_json(&json!({
+        "ok": ok,
+        "partial": !ok,
+        "errors": errors,
+        "reports": reports,
+    }));
+    if !ok {
+        bail!("index: {errors} document(s) could not be indexed; see reports[].failed_documents");
+    }
     Ok(())
 }
 
@@ -580,7 +593,11 @@ fn cmd_doctor(args: DoctorArgs) -> Result<()> {
 
     let engine = Engine::new(&cfg, index_dir.clone());
     for s in engine.status() {
-        checks.push(helpers::collection_check(&s));
+        // A collection only *can* embed when a provider is configured at all;
+        // offline deployments keep `embed = true` and have no vectors by design.
+        let embeds = cfg.vectors_enabled()
+            && cfg.collection(&s.name).map(|c| c.embed).unwrap_or(false);
+        checks.push(helpers::collection_check(&s, embeds));
     }
 
     let mut smoke = Value::Null;
@@ -616,16 +633,28 @@ fn cmd_doctor(args: DoctorArgs) -> Result<()> {
         }
     }
 
+    // Two kinds of not-green, reported separately: a failed check is broken,
+    // a degraded one still answers but has lost part of its recall (a
+    // collection whose vector backlog is not empty can never return those
+    // chunks from the vector arm). Both make the verdict false — that is the
+    // difference between "doctor passed" and "doctor found nothing to say".
     let failed = checks.iter().filter(|c| !c["ok"].as_bool().unwrap_or(false)).count();
+    let degraded = checks
+        .iter()
+        .filter(|c| c["degraded"].as_bool().unwrap_or(false))
+        .count();
+    let ok = failed == 0 && degraded == 0;
     print_json(&json!({
-        "ok": failed == 0,
+        "ok": ok,
+        "failed": failed,
+        "degraded": degraded,
         "checks": checks,
         "smoke": smoke,
     }));
     // The report stays on stdout; the exit status carries the verdict so
     // `keen doctor && …` means what it says.
-    if failed > 0 {
-        bail!("doctor: {failed} check(s) failed");
+    if !ok {
+        bail!("doctor: {failed} check(s) failed, {degraded} degraded");
     }
     Ok(())
 }
@@ -973,12 +1002,29 @@ mod offline_tests {
 
         // `empty` is configured but never built: doctor must fail.
         let e = run(command(&f, "doctor", &[])).unwrap_err();
-        assert_eq!(format!("{e:#}"), "doctor: 1 check(s) failed");
+        assert_eq!(format!("{e:#}"), "doctor: 1 check(s) failed, 0 degraded");
         let stats = Engine::new(&f.cfg, f.index_dir.clone()).status();
         let empty = stats.iter().find(|s| s.name == "empty").unwrap();
-        let check = helpers::collection_check(empty);
+        let check = helpers::collection_check(empty, false);
         assert_eq!(check["ok"], false);
+        assert_eq!(check["degraded"], false);
         assert_eq!(check["detail"], "not built: run keen index --collection empty");
+
+        // A collection configured to embed but holding chunks without vectors
+        // is readable yet degraded: `doctor` must not call that green.
+        let mut lagging = empty.clone();
+        lagging.name = "lagging".into();
+        lagging.stale = false;
+        lagging.chunks = 100;
+        lagging.vectors = 60;
+        let degraded = helpers::collection_check(&lagging, true);
+        assert_eq!(degraded["ok"], true, "it still answers");
+        assert_eq!(degraded["degraded"], true);
+        assert!(degraded["detail"].as_str().unwrap().contains("vectors_pending=40 (vector recall degraded)"), "{degraded}");
+        // Offline collections (embed = false) never look degraded.
+        let offline = helpers::collection_check(&lagging, false);
+        assert_eq!(offline["degraded"], false, "{offline}");
+        assert!(!offline["detail"].as_str().unwrap().contains("vectors_pending"));
     }
 
     #[test]

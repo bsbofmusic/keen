@@ -142,7 +142,9 @@ structural pass only; `--embed-limit N` (default 5000) refuses to start an
 embedding pass for more than N waiting chunks and reports `embed_skipped`
 instead; `--embed-all` lifts the limit. A pass that skips is exit 0 and says why
 — check `pending_chunks` in the report and finish it later, because a search
-over a collection with a big backlog silently loses vector recall.
+over a collection with a big backlog silently loses vector recall — `keen
+doctor` reports that same backlog as `degraded`, so a green doctor means the
+vector arm is complete as well.
 
 Two report fields answer "why is a note missing": `failed_documents` names each
 document that could not be indexed and why (a document that can never be indexed
@@ -160,7 +162,8 @@ copy.
 ## Acceptance and troubleshooting
 
 ```bash
-keen doctor --smoke-query "已知短语"     # end-to-end: key, provider, collections, live query; exit 1 on any failed check
+keen doctor --smoke-query "已知短语"     # end-to-end: key, provider, collections, live query;
+                                        # exit 1 when a check fails OR is degraded
 keen status                              # effective switches + docs/chunks/vectors/vectors_pending per collection
 keen search --query "…" --explain        # score_breakdown + routing per query
 keen miss   --query "…" --path <rel>     # why did this specific note not come back?
@@ -179,6 +182,8 @@ Read `notes[]` before trusting a thin or empty result:
 | `lex_hint_unavailable:<coll>` | one `lex` sub-query failed in that collection | the main query still answered; check the hint text |
 | `vector_sparse:<n> hits` | vector arm returned almost nothing | usually means the index was built without embeddings |
 | `vectors_pending > 0` in `keen status` | that many chunks hold no stored vector yet (fresh text, or an interrupted embed pass); every chunk owns its own vector row, so this is never deduplication | `keen index --collection <coll>` closes the gap; unchanged chunks never re-embed |
+| `vectors_pending=<n> (vector recall degraded)` in `keen doctor` | same gap, seen from the health check: the collection still answers from BM25F, but those chunks can never come back from the vector arm. Sets `"degraded": true` and makes `doctor` exit 1. Collections that cannot embed by design (offline, `embed = false`) are never flagged | `keen index --collection <coll>`; if a spend guard skipped the pass, raise `--embed-limit` |
+| `index` prints `"ok": false, "partial": true` | at least one document could not be read (non-UTF-8, unreadable, over 64 MiB); the healthy ones are still indexed | read `reports[].failed_documents`; `jq .ok` is now safe to branch on |
 | `autocut:<n>` | the score curve fell off a cliff and `n` tail hits were dropped | expected; lower `limit` or raise `autocut_ratio` only if recall suffers |
 | `rerank_disabled_by_request` | the caller forced `rerank: false` | informational, not an error |
 | `query_cache_unavailable: …` | the cache database could not be opened; every query is embedded afresh | check the file under `<index_dir>/query_cache.db` |

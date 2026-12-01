@@ -499,7 +499,7 @@ fn doctor_exits_1_until_the_collection_is_built() {
         .unwrap_or_else(|| panic!("no collection check: {report}"));
     assert_eq!(check["ok"], false);
     assert!(check["detail"].as_str().unwrap().contains("not built"), "{check}");
-    assert_eq!(before.error(), "doctor: 1 check(s) failed");
+    assert_eq!(before.error(), "doctor: 1 check(s) failed, 0 degraded");
 
     sb.index(&[]);
     let after = sb.verb("doctor", &["--smoke-query", "zymurgy"]);
@@ -511,6 +511,103 @@ fn doctor_exits_1_until_the_collection_is_built() {
 
     // A smoke query that finds nothing fails the run.
     sb.verb("doctor", &["--smoke-query", "beer"]).assert_code(1);
+}
+
+#[test]
+fn doctor_reports_a_vector_backlog_as_degraded_instead_of_green() {
+    // K-DOC-04: a collection configured to embed but holding chunks with no
+    // stored vector still answers (BM25F), so it used to pass `doctor` as
+    // healthy. Vector recall is genuinely missing for those chunks, so the row
+    // must say how many and the verdict must not be a clean pass.
+    let stub = Stub::start();
+    let sb = stub_sandbox("doctor-backlog", &stub);
+
+    sb.index(&["--no-embed"]);
+
+    let behind = sb.verb("doctor", &[]);
+    behind.assert_code(1);
+    let report = behind.json();
+    assert_eq!(report["ok"], false, "{report}");
+    assert_eq!(report["degraded"], 1, "{report}");
+    assert_eq!(report["failed"], 0, "degraded is not a failure: {report}");
+    let check = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["component"] == "collection:wiki")
+        .unwrap_or_else(|| panic!("no collection check: {report}"));
+    assert_eq!(check["ok"], true, "the collection still answers: {check}");
+    assert_eq!(check["degraded"], true, "{check}");
+    let detail = check["detail"].as_str().unwrap();
+    assert!(detail.contains("vectors_pending=4 (vector recall degraded)"), "{detail}");
+    assert!(behind.error().contains("0 check(s) failed, 1 degraded"), "{}", behind.error());
+
+    // Embedding the backlog clears it; nothing else about the report changes.
+    sb.index(&[]);
+    let healthy = run_doctor_ok(&sb);
+    let check = healthy["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["component"] == "collection:wiki")
+        .unwrap()
+        .clone();
+    assert_eq!(check["degraded"], false, "{check}");
+    assert!(!check["detail"].as_str().unwrap().contains("vectors_pending"), "{check}");
+
+    // And an offline collection, which can never embed by design, is never
+    // called degraded: "no provider" is a configuration, not a regression.
+    let offline = Sandbox::offline("doctor-offline", &notes());
+    offline.index(&[]);
+    let report = run_doctor_ok(&offline);
+    let check = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["component"] == "collection:wiki")
+        .unwrap()
+        .clone();
+    assert_eq!(check["degraded"], false, "{check}");
+    assert_eq!(check["ok"], true, "{check}");
+}
+
+fn run_doctor_ok(sb: &Sandbox) -> Value {
+    let out = sb.verb("doctor", &[]);
+    out.assert_code(0);
+    assert_eq!(out.stderr, "", "a healthy doctor prints nothing on stderr");
+    out.json()
+}
+
+#[test]
+fn index_with_a_failing_document_is_not_reported_as_success() {
+    // K-IDX-03: `ok: true` next to `errors > 0` is a trap - an automation that
+    // checks `jq .ok` never sees `failed_documents`. Nothing is lost from the
+    // report, but the verdict and the exit status have to agree with it.
+    let sb = Sandbox::offline("index-partial", &notes());
+    // Invalid UTF-8: it can be listed and stat'd, but never read as text, so
+    // the pass records it in `failed_documents` without aborting the others.
+    std::fs::write(sb.root.join("vault/broken.md"), [0xffu8, 0xfe, 0x00, 0x01]).unwrap();
+
+    let out = sb.verb("index", &[]);
+    out.assert_code(1);
+    let report = out.json();
+    assert_eq!(report["ok"], false, "{report}");
+    assert_eq!(report["partial"], true, "{report}");
+    assert_eq!(report["errors"], 1, "{report}");
+    let failed = report["reports"][0]["failed_documents"].as_array().unwrap();
+    assert_eq!(failed.len(), 1, "{report}");
+    assert_eq!(failed[0][0], "broken.md", "{report}");
+    assert!(out.error().contains("1 document(s) could not be indexed"), "{}", out.error());
+    // The healthy notes are still indexed and searchable: a partial pass is
+    // reported, not rolled back.
+    let found = sb.verb("search", &["--query", "zymurgy"]);
+    found.assert_code(0);
+    assert_eq!(hit_paths(&found.json())[0], "zym.md");
+
+    // Removing the unreadable file returns the run to a clean success.
+    std::fs::remove_file(sb.root.join("vault/broken.md")).unwrap();
+    let clean = sb.index(&[]);
+    assert_eq!(clean["errors"], 0, "{clean}");
 }
 
 // ------------------------------------------------------------- the spend guard
