@@ -23,12 +23,14 @@
    a force-included header must be empty there. */
 #ifndef __ASSEMBLER__
 
-#include <stdint.h>
-
-typedef unsigned char u_int8_t;
-typedef unsigned short u_int16_t;
-typedef unsigned int u_int32_t;
-typedef unsigned long u_int64_t;
+/* The compiler's own choice of underlying type, i.e. exactly what <stdint.h>
+   defines for uint*_t here, so the `typedef u_int8_t uint8_t;` that follows in
+   sqlite-vec.c is a legal redeclaration of the same type (C11 6.7p3) on any
+   libc. */
+typedef __UINT8_TYPE__ u_int8_t;
+typedef __UINT16_TYPE__ u_int16_t;
+typedef __UINT32_TYPE__ u_int32_t;
+typedef __UINT64_TYPE__ u_int64_t;
 
 #endif /* __ASSEMBLER__ */
 #endif /* KEEN_MUSL_COMPAT_H */
