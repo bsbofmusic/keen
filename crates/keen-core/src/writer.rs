@@ -248,7 +248,9 @@ pub fn index_collection(plan: &IndexPlan<'_>) -> Result<IndexReport> {
             report.embedded = embed_missing(&conn, pass, plan.dims, plan.quant, &mut report)?;
         }
     }
-    report.pending_chunks = pending_chunks(&conn)?;
+    // Offline (no provider) a chunk never waits for a vector, so the backlog is
+    // only meaningful when embeddings are part of the profile.
+    report.pending_chunks = if plan.embed_enabled() { pending_chunks(&conn)? } else { 0 };
 
     // `built_at` is the time the index content last changed, not the time a
     // new file last appeared.

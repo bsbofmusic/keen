@@ -394,12 +394,7 @@ fn cmd_index(args: IndexArgs) -> Result<()> {
         }
         let db = index_dir.join("collections").join(format!("{name}.sqlite"));
 
-        let scan = ScanOptions {
-            include_prefixes: c.include_prefixes.clone(),
-            exclude_prefixes: c.exclude_prefixes.clone(),
-            latest_release_only: c.latest_release_only,
-            ..Default::default()
-        };
+        let scan = ScanOptions::for_collection(c);
         // `--no-embed` drops only the pass. `provider_id` and `model_id` below
         // stay the real ones: they feed the profile hash, and changing them
         // would make the next normal run treat the whole index as stale.
