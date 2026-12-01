@@ -79,6 +79,12 @@ pub fn analyze(cfg: &Config, index_dir: &PathBuf, req: &MissRequest<'_>) -> Resu
     let engine = Engine::new(cfg, index_dir.clone());
     let names = engine.resolve_collections(&req.collections)?;
     let compiled = filter::compile(req.filter.as_deref().unwrap_or(""), "c")?;
+    let real_sw = crate::switches::Switches::resolve(cfg, None, crate::switches::Mode::Hybrid);
+    if real_sw.query_operators {
+        // Validate operator syntax up front so malformed queries fail the same
+        // way as `search` even when the target path is absent or filtered out.
+        crate::query::Operators::parse(req.query)?;
+    }
     let mut t = Trace::new(req);
     let target = req.target_path;
 
@@ -169,10 +175,16 @@ pub fn analyze(cfg: &Config, index_dir: &PathBuf, req: &MissRequest<'_>) -> Resu
     drop(holders);
 
     // Pool run: real scoring, nothing pruned, no limit in effect.
-    let mut pool_cfg = cfg.clone();
+    // Materialize the real effective switches first and drop `full_blood`, so
+    // turning pruning/autocut off here actually takes effect while every other
+    // scoring mechanism (backlink, synonyms, operators, rerank) stays identical
+    // to the real run.
+    let mut pool_cfg = materialize_switches(cfg, &real_sw);
     pool_cfg.search.autocut_enabled = false;
+    pool_cfg.search.per_document_quota = false;
     pool_cfg.search.max_per_path = 0;
     pool_cfg.search.dedup_adjacent = false;
+    pool_cfg.search.mmr = false;
     pool_cfg.search.mmr_lambda = 1.0;
     let pool_engine = Engine::new(&pool_cfg, index_dir.clone());
     let mut pool = pool_engine.search(&search_request(req, &names, POOL_LIMIT, 0.0))?;
@@ -360,8 +372,8 @@ pub fn analyze(cfg: &Config, index_dir: &PathBuf, req: &MissRequest<'_>) -> Resu
 
     // Above the floor but not returned: AutoCut, or pruning and the limit.
     let uncut_run;
-    let uncut: &SearchResponse = if cfg.search.autocut_enabled {
-        let mut uncut_cfg = cfg.clone();
+    let uncut: &SearchResponse = if real_sw.autocut {
+        let mut uncut_cfg = materialize_switches(cfg, &real_sw);
         uncut_cfg.search.autocut_enabled = false;
         uncut_run = Engine::new(&uncut_cfg, index_dir.clone())
             .search(&search_request(req, &names, cfg.search.limit, floor))?;
@@ -388,6 +400,9 @@ pub fn analyze(cfg: &Config, index_dir: &PathBuf, req: &MissRequest<'_>) -> Resu
         return Ok(t.conclude(Some("autocut"), None, real_len));
     }
     let s = &cfg.search;
+    let eff_max_per_path = if real_sw.per_document_quota { s.max_per_path } else { 0 };
+    let eff_dedup = real_sw.dedup_adjacent;
+    let eff_mmr = if real_sw.mmr { s.mmr_lambda } else { 1.0 };
     t.push(
         "prune_or_limit",
         false,
@@ -397,9 +412,9 @@ pub fn analyze(cfg: &Config, index_dir: &PathBuf, req: &MissRequest<'_>) -> Resu
             "Its best chunk is #{pool_rank} of {} candidates, but after pruning (max_per_path {}, \
              dedup_adjacent {}, mmr_lambda {}) the limit of {} was filled by {} hit(s) ranked ahead of it.",
             pool.hits.len(),
-            s.max_per_path,
-            s.dedup_adjacent,
-            s.mmr_lambda,
+            eff_max_per_path,
+            eff_dedup,
+            eff_mmr,
             s.limit,
             uncut.hits.len()
         ),
@@ -477,6 +492,32 @@ fn num(x: f32) -> String {
     }
 }
 
+/// Copy `cfg` with `full_blood = false` and every individual switch pinned to
+/// its effective value in `sw`, so diagnostic runs can disable *one* stage
+/// (pruning or AutoCut) without `full_blood` silently turning it back on.
+fn materialize_switches(cfg: &Config, sw: &crate::switches::Switches) -> Config {
+    let mut out = cfg.clone();
+    out.search.full_blood = false;
+    out.reranker.enabled = sw.rerank;
+    out.reranker.margin_bypass.enabled = sw.margin_bypass;
+    out.search.query_cache_enabled = sw.query_cache;
+    out.search.proximity_boost = sw.proximity_boost;
+    out.search.autocut_enabled = sw.autocut;
+    out.search.per_document_quota = sw.per_document_quota;
+    out.search.mmr = sw.mmr;
+    out.search.dedup_adjacent = sw.dedup_adjacent;
+    out.search.identifier_split = sw.identifier_split;
+    out.search.cjk_long_query_fallback = sw.cjk_long_query_fallback;
+    out.search.off_topic_signal = sw.off_topic_signal;
+    out.search.off_topic_lexical_grounding = sw.off_topic_lexical_grounding;
+    out.provider.off_topic.enabled = sw.off_topic_signal;
+    out.search.neighbour_readback = sw.neighbour_readback;
+    out.search.backlink_boost = sw.backlink_boost;
+    out.search.query_operators = sw.query_operators;
+    out.synonyms.enabled = sw.synonyms;
+    out
+}
+
 fn search_request<'q>(req: &MissRequest<'q>, names: &[String], limit: usize, min_score: f32) -> SearchRequest<'q> {
     SearchRequest {
         query: req.query,
@@ -489,6 +530,11 @@ fn search_request<'q>(req: &MissRequest<'q>, names: &[String], limit: usize, min
         rerank: None,
         explain: true,
         lex_hints: Vec::new(),
+        // Miss analysis replays the real search, so it inherits the real mode and
+        // master switch: a diagnostic that ran a different pipeline would report
+        // on a run that never happens.
+        mode: crate::switches::Mode::Hybrid,
+        full_blood: None,
     }
 }
 
@@ -618,6 +664,8 @@ include_by_default = true
                 rerank: None,
                 explain: false,
                 lex_hints: Vec::new(),
+                mode: Default::default(),
+                full_blood: None,
             })
             .unwrap();
         r.hits.iter().any(|h| h.path == path)
@@ -769,6 +817,25 @@ include_by_default = true
         assert!(r.found, "{r:#?}");
         assert!(r.notes.iter().any(|n| n == "collection_not_built:ghost"), "{:?}", r.notes);
         assert!(r.notes.iter().any(|n| n.starts_with("collection_unavailable:broken:")), "{:?}", r.notes);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn malformed_query_operators_fail_even_when_target_is_absent() {
+        let (root, idx, vault) = build("bad-ops");
+        let cfg = config(&vault, "");
+        let err = analyze(
+            &cfg,
+            &idx,
+            &MissRequest {
+                query: "现金流 \"unterminated",
+                target_path: "does-not-exist.md",
+                collections: vec!["wiki".into()],
+                filter: None,
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("unterminated quote"), "{err:#}");
         let _ = fs::remove_dir_all(root);
     }
 }

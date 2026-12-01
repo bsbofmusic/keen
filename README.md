@@ -64,7 +64,7 @@ interpreter, no shared libraries), built and smoke-tested on Ubuntu, Debian,
 Rocky and Alpine by `.github/workflows/release.yml`:
 
 ```bash
-v=v0.2.2; base=https://github.com/bsbofmusic/keen/releases/download/$v
+v=v0.3.0; base=https://github.com/bsbofmusic/keen/releases/download/$v
 curl -fsSLO $base/keen-linux-x86_64 -fsSLO $base/keen-linux-x86_64.sha256
 sha256sum -c keen-linux-x86_64.sha256 && install -m 0755 keen-linux-x86_64 ~/.local/bin/keen
 ```
@@ -112,10 +112,16 @@ candidates = 40
 [reranker.margin_bypass]              # skip the remote call when top1 already wins
 enabled = true                        # margin = 0.15, floor = 0.60
 [search]                              # limit = 10, min_score = 0.0
+full_blood = true                     # master switch: forces every wired mechanism on (override per-call with --full-blood off)
 context_chunks = 1                    # neighbouring chunks attached per hit
 mmr_lambda = 0.72                     # 1.0 = relevance, 0.0 = diversity
 max_per_path = 2                      # per-document quota; 0 disables
 dedup_adjacent = true                 # collapse touching chunks from one file
+backlink_boost = true                 # bounded in-degree tiebreaker (+0.05 max) from [[wikilinks]] and sources:
+query_operators = true                # "exact phrase" and -exclusion across both arms
+[synonyms]
+enabled = true
+groups = [["K8s", "Kubernetes"]]      # optional bidirectional synonym groups -> lex hints
 [[collections]]
 name = "wiki"
 path = "~/memory-vault/wiki"
@@ -169,10 +175,12 @@ Seven verbs, all JSON on stdout, all flags `--kebab-case`.
 ```bash
 keen index  --collection wiki            # the only writer
 keen search --query "现金流 时间序列" --limit 5 --explain
+keen search --query '"现金流入与流出" -draft' --mode lexical  # exact phrase + exclusion, pure BM25F (0 provider calls)
 keen search --query "rust borrow" --filter "status == 'stable' && tag contains 'lang'"
 keen search --query "内存 对齐" --collections wiki,brain     # one flag, comma-separated
 keen search --query "内存 对齐" --collection wiki --collection brain   # repeats accumulate
 keen search --query "现金流" --lex "cash flow" --lex "资金周转"     # caller-supplied expansions
+keen search --query "现金流" --full-blood off --explain             # per-call override of full_blood master switch
 keen get    --ids 8f2c…,41ab…            # or --path concepts/现金流.md (relative to collection root)
 keen get    --path concepts/现金流.md --from-line 30 --max-lines 40   # exact file lines
 keen status                              # effective switches + per-collection counts
@@ -419,6 +427,9 @@ Two failure modes are reported by name rather than only counted:
 Direct crates only. Versions are the ones locked in `Cargo.lock`; `Cargo.toml`
 carries caret ranges except where a pin is deliberate. "Tracking" records what
 happens when upstream moves, not whether the current version is fashionable.
+Weekly Dependabot (`.github/dependabot.yml`) tracks upstream stable releases for
+both Cargo (minor/patch grouped) and GitHub Actions; each PR triggers CI tests
+(`.github/workflows/ci.yml`) automatically and is merged/released on demand.
 
 | crate | version | responsibility | tracking |
 |---|---|---|---|
@@ -472,6 +483,44 @@ Every run after that is incremental: only changed files and changed paragraphs
 are redone.
 
 ## Changelog
+
+### v0.3.0
+
+Master switch, per-mechanism controls, pure lexical mode, and three retrieval
+mechanisms (33 mechanisms reported by `keen status`).
+
+- **`full_blood` master switch + independent per-mechanism switches.**
+  `[search].full_blood` defaults to `true`, forcing every wired mechanism on
+  (while never conjuring an unconfigured provider or reranker); setting
+  `full_blood = false` (or `--full-blood off` / MCP `full_blood: false` per
+  call) hands control back to each individual boolean (`0`/`1`/`true`/`false`)
+  under `[search]`, `[reranker]`, and `[synonyms]`. Every run's resolved switch
+  table is visible in `keen status`, `keen_status`, and `--explain`.
+- **Per-call retrieval mode (`--mode hybrid|lexical`, MCP `mode`).**
+  `mode = "lexical"` runs pure BM25F with zero embedding or rerank calls while
+  keeping all local mechanics (proximity, backlinks, operators, pruning,
+  AutoCut). Combining `mode = "lexical"` with `rerank = true` is an explicit
+  error.
+- **Backlink graph weighting (`backlink_boost`).** `keen index` extracts
+  `[[wikilinks]]` and frontmatter `sources:` into per-collection `link_targets`
+  and `links` tables (backfilled once from stored `chunks` with zero re-embedding
+  and retried via `links_rev = "dirty"` if interrupted). Search looks up
+  in-degrees per candidate path via `idx_links_dst` and applies a bounded,
+  log-damped tiebreaker (`MAX_BOOST = 0.05`).
+- **Query operators (`query_operators`).** `"exact phrase"` and `-exclusion`
+  (including `-"excluded phrase"`, Unicode whitespace delimiters, and a uniform
+  `MAX_EXCLUSIONS = 16` bound) apply identically across BM25F (all tiers +
+  `lex` hints + NEAR proximity) and the vector arm (including frontmatter `tags`
+  and FTS5 token-boundary matching). Pure quoted phrases preserve
+  `Intent::Exact` (`alpha = 0.0`); an exclusion-only query falls back to literal
+  text with a note instead of returning arbitrary rows; an unterminated quote is
+  a clear error.
+- **Bidirectional synonym groups (`[synonyms]`).** Configured groups expand
+  matching queries through the single damped `lex`-hint channel with zero
+  built-in corpus jargon.
+- **Low-maintenance dependency tracking.** Added weekly `.github/dependabot.yml`
+  (grouped Cargo minor/patch + GitHub Actions) and `.github/workflows/ci.yml`
+  so dependency PRs run the full workspace test suite automatically.
 
 ### v0.2.2
 

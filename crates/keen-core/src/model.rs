@@ -110,9 +110,14 @@ pub struct ScoreBreakdown {
     pub vec_sim: f32,
     pub rrf: f32,
     pub alpha: f32,
-    pub path_boost: f32,
-    pub title_boost: f32,
-    pub tag_boost: f32,
+    /// Bounded graph bonus: how many other notes link here, log-damped to
+    /// [`crate::backlink::MAX_BOOST`]. Zero when the mechanism is off.
+    ///
+    /// (`path_boost`, `title_boost`, `tag_boost` and `metadata_boost` used to sit
+    /// here. They were never written by any code path, so every `--explain` output
+    /// printed four zeros — a breakdown that advertises a signal it does not
+    /// compute is worse than one that omits it.)
+    pub backlink_boost: f32,
     pub recency_boost: f32,
     /// Where `recency_boost` got its date: `frontmatter.date`, `path`,
     /// `frontmatter.updated` or `mtime`. `None` when decay is off.
@@ -122,7 +127,6 @@ pub struct ScoreBreakdown {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recency_date: Option<String>,
     pub proximity_boost: f32,
-    pub metadata_boost: f32,
     pub rerank: f32,
     pub rerank_applied: bool,
     pub fused: f32,
@@ -198,6 +202,15 @@ pub struct Routing {
     /// Absolute vector-confidence band: `high` / `medium` / `low`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub off_topic: Option<String>,
+    /// `hybrid` or `lexical`: what this run was asked to do.
+    pub mode: String,
+    /// Whether the master switch was on for this run.
+    pub full_blood: bool,
+    /// Every switch with its configured value, its effective value and whether
+    /// the master switch changed it. Present only with `--explain`, because it
+    /// is a page of JSON and a caller who did not ask why does not need it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub switches: Option<Vec<crate::switches::SwitchState>>,
 }
 
 /// Query intent drives the convex-combination weight `alpha`.

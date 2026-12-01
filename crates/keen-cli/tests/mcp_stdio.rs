@@ -455,7 +455,7 @@ fn a_path_window_returns_exactly_those_lines() {
 fn configured_search_defaults_apply_and_a_float_integer_is_accepted() {
     let env = Env::new();
     let mut config = std::fs::read_to_string(&env.config).unwrap();
-    config.push_str("\n[search]\nlimit = 1\nautocut_enabled = false\n");
+    config.push_str("\n[search]\nfull_blood = false\nlimit = 1\nautocut_enabled = false\n");
     std::fs::write(&env.config, config).unwrap();
     let mut c = Client::start(&env);
     let r = payload(&c.call("keen_search", json!({ "query": "zebra" })));
@@ -558,4 +558,39 @@ fn unknown_flags_and_missing_values_are_errors() {
         assert!(out.stdout.is_empty(), "{args:?}");
         assert!(!out.stderr.is_empty(), "{args:?}");
     }
+}
+
+#[test]
+fn mcp_search_supports_mode_and_full_blood_and_rejects_conflicts() {
+    let env = Env::new();
+    let mut c = Client::start(&env);
+
+    // Status exposes full_blood + switches parity with the CLI.
+    let st = payload(&c.call("keen_status", json!({})));
+    assert_eq!(st["full_blood"], true, "{st}");
+    assert!(st["switches"].as_array().unwrap().len() >= 15, "{st}");
+
+    // Lexical mode works and reports itself in routing.
+    let lex = payload(&c.call(
+        "keen_search",
+        json!({ "query": "zebra", "mode": "lexical", "explain": true }),
+    ));
+    assert_eq!(lex["routing"]["mode"], "lexical", "{lex}");
+    assert!(!lex["hits"].as_array().unwrap().is_empty(), "{lex}");
+
+    // Per-call full_blood override works.
+    let fb_off = payload(&c.call(
+        "keen_search",
+        json!({ "query": "zebra", "full_blood": false, "explain": true }),
+    ));
+    assert_eq!(fb_off["routing"]["full_blood"], false, "{fb_off}");
+
+    // Conflicting mode=lexical + rerank=true and unknown mode are explicit tool errors.
+    let conflict = c.call(
+        "keen_search",
+        json!({ "query": "zebra", "mode": "lexical", "rerank": true }),
+    );
+    assert_eq!(conflict["isError"], true, "{conflict}");
+    let bogus = c.call("keen_search", json!({ "query": "zebra", "mode": "turbo" }));
+    assert_eq!(bogus["isError"], true, "{bogus}");
 }

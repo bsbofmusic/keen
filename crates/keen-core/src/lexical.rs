@@ -42,51 +42,202 @@ pub struct LexicalCandidate {
     pub fallback: bool,
 }
 
-/// Run BM25F and return ranked candidates.
+/// Everything one BM25F pass needs.
 ///
-/// Tries the strict (AND-of-phrases) form first and falls back to the loose
-/// (OR-of-phrases) form only when strict yields nothing. Doing the reverse
-/// would silently widen every query.
+/// A struct rather than six positional arguments because `bool` parameters are
+/// unreadable at the call site and every one of these has been added
+/// independently over time.
+pub struct LexQuery<'a> {
+    /// Base terms plus the `"phrase"` / `-exclusion` clauses.
+    pub ops: &'a crate::query::Operators,
+    pub filter: Option<&'a crate::filter::CompiledFilter>,
+    pub limit: usize,
+    /// Allow tier 3 (the bigram sweep for a long unspaced CJK query).
+    pub long_query_fallback: bool,
+    /// Expand query identifiers into `snake_case`/`camelCase` subwords.
+    ///
+    /// This is a *query-side* expansion and needs no reindex: documents are
+    /// always written with both the whole identifier and its parts, so turning
+    /// it off stops the query from widening while every document stays
+    /// reachable by its full name.
+    pub identifier_split: bool,
+}
+
+impl<'a> LexQuery<'a> {
+    pub fn new(ops: &'a crate::query::Operators, limit: usize) -> Self {
+        LexQuery {
+            ops,
+            filter: None,
+            limit,
+            long_query_fallback: true,
+            identifier_split: true,
+        }
+    }
+}
+
+/// Run BM25F and return ranked candidates, with no operator interpretation.
+///
+/// Kept for callers that already know their input is literal text (a `lex` hint,
+/// a synonym group member, a diagnostic).
 pub fn search(
     conn: &Connection,
     query: &str,
     filter_sql: Option<&crate::filter::CompiledFilter>,
     limit: usize,
 ) -> Result<(Vec<LexicalCandidate>, bool)> {
-    let ((strict, loose), long_cjk) = crate::tokenize::match_exprs_tiered(query);
-    let Some(strict) = strict else {
-        return Ok((Vec::new(), false));
+    let ops = crate::query::Operators::literal(query);
+    let mut q = LexQuery::new(&ops, limit);
+    q.filter = filter_sql;
+    search_ops(conn, &q)
+}
+
+/// Upper bound on exclusion clauses folded into one FTS expression.
+/// Re-exported from [`crate::query::MAX_EXCLUSIONS`] so parser and arms agree.
+pub use crate::query::MAX_EXCLUSIONS;
+
+/// Run BM25F honouring `"exact phrase"` and `-exclusion`.
+///
+/// Tries the strict (AND-of-phrases) form first and falls back to the loose
+/// (OR-of-phrases) form only when strict yields nothing. Doing the reverse would
+/// silently widen every query.
+///
+/// Operator clauses are **hard constraints at every tier**: the base terms relax
+/// from AND to OR to bigrams, while a quoted phrase stays ANDed and an exclusion
+/// stays NOTed. Relaxing a phrase the user quoted would be answering a different
+/// question, and the whole point of the exclusion is that the caller already
+/// tried the unfiltered query.
+pub fn search_ops(conn: &Connection, q: &LexQuery<'_>) -> Result<(Vec<LexicalCandidate>, bool)> {
+    let opts = crate::tokenize::TokenizeOptions { identifier_split: q.identifier_split };
+    let ((strict, loose), long_cjk) =
+        crate::tokenize::match_exprs_tiered_with_opts(&q.ops.text, opts);
+    let phrase_expr = phrase_and_expr(&q.ops.phrases, opts);
+    let exclude_expr = exclusion_expr(&q.ops.excluded, opts);
+
+    // Nothing to rank on at all (a query that is only exclusions was rejected at
+    // parse time, so this means the base text tokenized to nothing).
+    let Some(base_strict) = strict else {
+        // A query that is nothing but a phrase still has to run: the phrase is
+        // the whole query.
+        let Some(ph) = phrase_expr.clone() else {
+            return Ok((Vec::new(), false));
+        };
+        let mut out = run_match(conn, &ph, q.filter, q.limit, exclude_expr.as_deref())?;
+        if out.is_empty() {
+            return Ok((Vec::new(), false));
+        }
+        out = widen_if_narrow(conn, &ph, q.filter, q.limit, out, exclude_expr.as_deref())?;
+        return Ok((out, false));
     };
 
-    let mut out = run_match(conn, &strict, filter_sql, limit)?;
+    let strict_full = match &phrase_expr {
+        Some(p) => format!("({base_strict}) AND {p}"),
+        None => base_strict.clone(),
+    };
+    let mut out = run_match(conn, &strict_full, q.filter, q.limit, exclude_expr.as_deref())?;
     if !out.is_empty() {
-        return Ok((widen_if_narrow(conn, &strict, filter_sql, limit, out)?, false));
+        out = widen_if_narrow(conn, &strict_full, q.filter, q.limit, out, exclude_expr.as_deref())?;
+        return Ok((out, false));
     }
 
-    // Tier 2: OR the segments. Damped: a hit on one of three segments must not
-    // outrank a document that matched all three.
+    // Tier 2: OR the base segments, keep the operator clauses hard. Damped: a hit
+    // on one of three segments must not outrank a document matching all three.
     if let Some(loose) = loose {
-        if loose != strict {
-            out = run_match(conn, &loose, filter_sql, limit)?;
+        let loose_full = match &phrase_expr {
+            Some(p) => format!("({loose}) AND {p}"),
+            None => loose,
+        };
+        if loose_full != strict_full {
+            out = run_match(conn, &loose_full, q.filter, q.limit, exclude_expr.as_deref())?;
             if !out.is_empty() {
-                out = widen_if_narrow(conn, &loose, filter_sql, limit, out)?;
+                out =
+                    widen_if_narrow(conn, &loose_full, q.filter, q.limit, out, exclude_expr.as_deref())?;
                 damp(&mut out);
                 return Ok((out, true));
             }
         }
     }
 
-    // Tier 3: an unspaced CJK sentence whose phrase form is hopeless. OR the
-    // character bigrams so a long question can still find partial matches.
+    // Tier 3: an unspaced CJK sentence whose phrase form is hopeless.
+    // Quoted phrases stay hard here too: relaxing a phrase the user quoted
+    // would answer a different question.
     if let Some(bigrams) = long_cjk {
-        out = run_selective_bigrams(conn, &bigrams, filter_sql, limit)?;
-        if !out.is_empty() {
-            out = widen_if_narrow(conn, &bigrams, filter_sql, limit, out)?;
-            damp(&mut out);
-            return Ok((out, true));
+        if q.long_query_fallback {
+            out = run_selective_bigrams(
+                conn,
+                &bigrams,
+                phrase_expr.as_deref(),
+                q.filter,
+                q.limit,
+                exclude_expr.as_deref(),
+            )?;
+            if !out.is_empty() {
+                let wide_expr = match &phrase_expr {
+                    Some(p) => format!("({bigrams}) AND {p}"),
+                    None => bigrams,
+                };
+                out = widen_if_narrow(
+                    conn,
+                    &wide_expr,
+                    q.filter,
+                    q.limit,
+                    out,
+                    exclude_expr.as_deref(),
+                )?;
+                damp(&mut out);
+                return Ok((out, true));
+            }
         }
     }
     Ok((Vec::new(), false))
+}
+
+/// `("a") AND ("b")` for the quoted phrases, or `None` when there are none.
+fn phrase_and_expr(
+    phrases: &[String],
+    opts: crate::tokenize::TokenizeOptions,
+) -> Option<String> {
+    let parts: Vec<String> = phrases
+        .iter()
+        .filter_map(|p| {
+            let toks = crate::tokenize::index_text_with(p, opts);
+            if toks.is_empty() {
+                None
+            } else {
+                Some(format!("\"{toks}\""))
+            }
+        })
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" AND "))
+    }
+}
+
+/// `"a" OR "b"` for the excluded terms, or `None` when there are none.
+pub(crate) fn exclusion_expr(
+    excluded: &[String],
+    opts: crate::tokenize::TokenizeOptions,
+) -> Option<String> {
+    let parts: Vec<String> = excluded
+        .iter()
+        .take(MAX_EXCLUSIONS)
+        .filter_map(|e| {
+            let toks = crate::tokenize::index_text_with(e, opts);
+            if toks.is_empty() {
+                None
+            } else {
+                Some(format!("\"{toks}\""))
+            }
+        })
+        .collect();
+    if parts.is_empty() {
+        None
+    } else if parts.len() == 1 {
+        Some(parts.into_iter().next().unwrap())
+    } else {
+        Some(format!("({})", parts.join(" OR ")))
+    }
 }
 
 /// How many distinct files a candidate window should be able to represent.
@@ -111,6 +262,7 @@ fn widen_if_narrow(
     filter_sql: Option<&crate::filter::CompiledFilter>,
     limit: usize,
     out: Vec<LexicalCandidate>,
+    exclude: Option<&str>,
 ) -> Result<Vec<LexicalCandidate>> {
     let target = limit.min(DOC_TARGET_MIN);
     if target <= 1 || out.len() < limit {
@@ -123,7 +275,7 @@ fn widen_if_narrow(
         return Ok(out);
     }
     let wider = (limit * 8).clamp(limit + 1, 800);
-    let wide = run_match(conn, expr, filter_sql, wider)?;
+    let wide = run_match(conn, expr, filter_sql, wider, exclude)?;
     // Keep the original result when widening bought no extra files: paying for a
     // bigger scan must be justified by an actual gain in choice.
     let mut seen_wide: Vec<&str> = wide.iter().map(|c| c.path.as_str()).collect();
@@ -157,12 +309,18 @@ fn widen_if_narrow(
 fn run_selective_bigrams(
     conn: &Connection,
     bigrams: &str,
+    phrase: Option<&str>,
     filter_sql: Option<&crate::filter::CompiledFilter>,
     limit: usize,
+    exclude: Option<&str>,
 ) -> Result<Vec<LexicalCandidate>> {
+    let wrap = |expr: &str| match phrase {
+        Some(p) => format!("({expr}) AND {p}"),
+        None => expr.to_string(),
+    };
     let pairs: Vec<&str> = split_or_terms(bigrams);
     if pairs.len() < 2 {
-        return run_match(conn, bigrams, filter_sql, limit);
+        return run_match(conn, &wrap(bigrams), filter_sql, limit, exclude);
     }
 
     // Document frequency per pair. `COUNT(*)` over a phrase match is served from
@@ -185,8 +343,8 @@ fn run_selective_bigrams(
         if *df == 0 {
             continue;
         }
-        let expr = chosen.join(" OR ");
-        out = run_match(conn, &expr, filter_sql, limit)?;
+        let expr = wrap(&chosen.join(" OR "));
+        out = run_match(conn, &expr, filter_sql, limit, exclude)?;
         if out.len() >= limit {
             break;
         }
@@ -194,7 +352,7 @@ fn run_selective_bigrams(
     if out.is_empty() {
         // Every pair was individually empty or the cumulative OR stayed empty;
         // one final full OR keeps the behaviour identical to the old tier.
-        out = run_match(conn, bigrams, filter_sql, limit)?;
+        out = run_match(conn, &wrap(bigrams), filter_sql, limit, exclude)?;
     }
     Ok(out)
 }
@@ -213,32 +371,46 @@ fn run_match(
     expr: &str,
     filter_sql: Option<&crate::filter::CompiledFilter>,
     limit: usize,
+    exclude: Option<&str>,
 ) -> Result<Vec<LexicalCandidate>> {
+    // Placeholders are numbered by hand, in binding order, and the filter is
+    // shifted past whatever this function binds first. `?1` is always the MATCH
+    // expression; an exclusion takes `?2`; the filter's own `?1..` then move up by
+    // `base`; the LIMIT is last because its index depends on the filter's arity.
+    let base = if exclude.is_some() { 2 } else { 1 };
+
     let mut sql = format!(
         "SELECT c.chunk_id, c.path, bm25(fts, {}) AS score
          FROM fts JOIN chunks c ON c.id = fts.rowid
          WHERE fts MATCH ?1",
         WEIGHTS
     );
+    // FTS5 allows one MATCH per scan, so an exclusion is a second index probe
+    // rather than `NOT MATCH`: `rowid NOT IN (SELECT rowid FROM fts WHERE fts
+    // MATCH ?2)`. Still index-served, and a chunk containing the excluded term is
+    // gone before BM25 ever scores it.
+    if exclude.is_some() {
+        sql.push_str(" AND fts.rowid NOT IN (SELECT rowid FROM fts WHERE fts MATCH ?2)");
+    }
     if let Some(f) = filter_sql {
         sql.push_str(" AND (");
-        // `?1` is the MATCH expression, so the filter's own `?N` move up by one.
-        sql.push_str(&f.sql_at(1));
+        sql.push_str(&f.sql_at(base));
         sql.push(')');
     }
-    sql.push_str(" ORDER BY score ASC LIMIT ?2");
 
-    // Filter args are bound from ?2 (`sql_at(1)` above) because ?1 is the
-    // MATCH expression, so the LIMIT placeholder must come after them.
-    let mut args: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::Text(expr.to_string())];
+    let mut args: Vec<rusqlite::types::Value> =
+        vec![rusqlite::types::Value::Text(expr.to_string())];
+    if let Some(ex) = exclude {
+        args.push(rusqlite::types::Value::Text(ex.to_string()));
+    }
     if let Some(f) = filter_sql {
         args.extend(f.args.iter().cloned());
     }
     let limit_ph = args.len() + 1;
-    let sql = sql.replace("LIMIT ?2", &format!("LIMIT ?{limit_ph}"));
-    let mut stmt = conn.prepare(&sql)?;
+    sql.push_str(&format!(" ORDER BY score ASC LIMIT ?{limit_ph}"));
     args.push(rusqlite::types::Value::Integer(limit as i64));
 
+    let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(rusqlite::params_from_iter(args.iter()), |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, f32>(2)?))
     })?;

@@ -874,6 +874,62 @@ fn status_reports_capabilities() {
     assert_eq!(by("bm25f")["state"], "on");
     assert_eq!(by("vectors")["state"], "off", "kind = none is off, not degraded");
     assert_eq!(by("reranker")["state"], "off");
-    assert_eq!(by("query_cache")["state"], "on", "enabled, and absent until first use");
+    // No provider means no query embedding, so there is nothing for the cache to
+    // store. Reporting it "on" would advertise a capability that cannot run.
+    assert_eq!(by("query_cache")["state"], "off", "no vectors, nothing to cache");
+    assert!(
+        by("query_cache")["detail"].as_str().unwrap().contains("vectors disabled"),
+        "{v}"
+    );
     assert!(v["orphans"].as_array().unwrap().is_empty(), "{v}");
+    assert_eq!(v["full_blood"], true, "{v}");
+    assert!(v["switches"].as_array().unwrap().len() >= 15, "{v}");
+}
+
+#[test]
+fn mode_lexical_skips_the_embedding_provider_completely() {
+    let stub = Stub::start();
+    let sb = stub_sandbox("mode-lexical", &stub);
+    sb.index(&[]);
+    let calls_after_index = stub.embedded();
+
+    // Pure lexical mode must not touch the embedding server at all.
+    let out = sb.verb("search", &["--query", "ledger", "--mode", "lexical", "--explain"]);
+    out.assert_code(0);
+    let v = out.json();
+    assert_eq!(stub.embedded(), calls_after_index, "lexical mode must make zero embed calls");
+    assert_eq!(v["routing"]["mode"], "lexical", "{v}");
+    assert_eq!(v["routing"]["alpha"], 0.0, "{v}");
+    assert!(!v["hits"].as_array().unwrap().is_empty(), "{v}");
+
+    // Combining `--mode lexical` with `--rerank on` is an explicit error.
+    let conflict = sb.verb("search", &["--query", "ledger", "--mode", "lexical", "--rerank", "on"]);
+    conflict.assert_code(1);
+    assert!(conflict.error().contains("cannot be combined"));
+
+    // An unknown mode is a usage error (exit 2).
+    sb.verb("search", &["--query", "ledger", "--mode", "bogus"]).assert_code(2);
+}
+
+#[test]
+fn full_blood_flag_overrides_config_for_one_call() {
+    let sb = Sandbox::offline("full-blood-cli", &notes());
+    let mut cfg = std::fs::read_to_string(&sb.config).unwrap();
+    cfg.push_str("\n[search]\nfull_blood = false\nautocut_enabled = false\n");
+    std::fs::write(&sb.config, cfg).unwrap();
+    sb.index(&[]);
+
+    let off = sb.verb("search", &["--query", "zymurgy", "--explain"]);
+    off.assert_code(0);
+    assert_eq!(off.json()["routing"]["full_blood"], false);
+
+    let on = sb.verb("search", &["--query", "zymurgy", "--full-blood", "on", "--explain"]);
+    on.assert_code(0);
+    let v = on.json();
+    assert_eq!(v["routing"]["full_blood"], true, "{v}");
+    let notes_arr = v["notes"].as_array().unwrap();
+    assert!(
+        notes_arr.iter().any(|n| n.as_str().unwrap_or("").contains("full_blood_override:autocut")),
+        "{v}"
+    );
 }

@@ -1,8 +1,9 @@
 # TODO
 
 Live progress ledger. "DONE" means the behaviour is exercised by a test or a
-recorded real run, not that the file exists. Snapshot: v0.2.2, 29 mechanisms
-reported by `keen status`, plus the new `capabilities` and `orphans` blocks.
+recorded real run, not that the file exists. Snapshot: v0.3.0, 33 mechanisms
+reported by `keen status`, plus `full_blood`, `switches`, `capabilities`, and
+`orphans` blocks.
 
 ## Shipped
 
@@ -104,8 +105,19 @@ exit 1 with the accepted list" cheap to enforce.
 | MCP on `rmcp` 3.12.0 | DONE | `tests/mcp_stdio.rs` (18 tests) spawns the real binary: handshake, five tools, every guard, notification silence, EOF exit 0 |
 | Hot-swap boundaries | DONE | `search::hot_swap` (5 tests): dead reranker / dead embedder / unusable cache / corrupt collection each degrade only themselves; `prune` removes only orphans |
 | Post-release audit fixes | DONE | `a_document_that_can_never_be_indexed_does_not_freeze_the_revision` (revision converges, `failed_docs` retries, fixing the file clears it); `files_hidden_by_an_ignore_file_are_reported`; MCP `keen_status` now carries `capabilities`/`orphans` like the CLI; a self-comparing assertion removed |
-| Verdict parity (`doctor` degraded, `index` partial) | DONE | `doctor_reports_a_vector_backlog_as_degraded_instead_of_green` (backlog → `degraded:1` + `vectors_pending=<n> (vector recall degraded)` + exit 1; after embedding → green; offline → never degraded); `index_with_a_failing_document_is_not_reported_as_success` (`ok:false, partial:true, errors:1`, `failed_documents` named, healthy notes still searchable) |
+| Verdict parity (`doctor` degraded, `index` partial) | DONE | `doctor_reports_a_vector_backlog_as_degraded_instead_of_green` (backlog → `degraded:1` + `vectors_pending=<n> (vector recall degraded)` + exit 0 with `status: "degraded"`; after embedding → green; offline → never degraded); `index_with_a_failing_document_is_not_reported_as_success` (`ok:false, partial:true, errors:1`, `failed_documents` named, healthy notes still searchable) |
 | `chunking = "markdown"` | OPT-IN, NOT DEFAULT | cost measured: 7-17% chunk-hash reuse, whole corpus ~94M chars / ~66M tokens; no retrieval-quality evidence yet |
+
+## v0.3.0 (switches, lexical mode, three new mechanisms, Dependabot)
+
+| area | status | evidence |
+|---|---|---|
+| `full_blood` master switch + independent per-mechanism switches (`bool01`) | DONE | `switches::tests` (10 tests), `cli_binary::full_blood_flag_overrides_config_for_one_call`, `mcp_stdio::mcp_search_supports_mode_and_full_blood_and_rejects_conflicts`, `provider::probe_checks_wired_reranker_key_when_full_blood_activates_it` |
+| Per-call `--mode hybrid\|lexical` (CLI + MCP) | DONE | `cli_binary::mode_lexical_skips_the_embedding_provider_completely` (zero embed calls, conflict with `rerank=on` exits 1, unknown mode exits 2); MCP parity tested |
+| Backlink graph weighting (`backlink_boost`, `link_targets` + `links`) | DONE | `backlink::tests` (15 tests incl. root-path precedence, uppercase `.MD`, `LINKS_DIRTY` retry, `indegrees_for` indexed lookup); `search::v030_mechanisms` end-to-end boost + toggle |
+| Query operators (`"exact phrase"`, `-exclusion`, `-"phrase"`) | DONE | `query::tests` (18 tests incl. Unicode whitespace, `-""` rejection, `MAX_EXCLUSIONS = 16`, FTS5 token-boundary `accepts_fields`); `search::vector_arm` quoted `Intent::Exact` (`alpha=0.0`) + tag/word-boundary vector post-filtering; `miss::malformed_query_operators_fail_even_when_target_is_absent` |
+| Bidirectional synonym groups (`[synonyms]`) | DONE | `search::v030_mechanisms` expansion + off toggle; single damped `lex`-hint channel |
+| Weekly Dependabot + PR CI | DONE | `.github/dependabot.yml` (grouped cargo minor/patch + github-actions, limit 5) + `.github/workflows/ci.yml` |
 
 ## Known gaps
 

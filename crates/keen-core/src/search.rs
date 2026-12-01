@@ -46,6 +46,12 @@ pub struct SearchRequest<'a> {
     /// query's own words, so a hint's normalized BM25 is damped like an OR
     /// fallback. At most [`MAX_LEX_HINTS`] are used.
     pub lex_hints: Vec<String>,
+    /// Per-call retrieval mode. `Lexical` skips the query embedding and the
+    /// reranker: a caller asking for BM25F wants the work not done, not merely
+    /// a different blend.
+    pub mode: crate::switches::Mode,
+    /// Per-call override of `[search].full_blood`. `None` uses the config.
+    pub full_blood: Option<bool>,
 }
 
 /// Upper bound on `lex_hints`; each one is a full BM25F pass per collection.
@@ -122,7 +128,59 @@ impl<'a> Engine<'a> {
             return Ok(self.empty(req, names, notes, started));
         }
 
-        let intent = fuse::classify_intent(req.query);
+        // Resolve every switch once, here. Nothing below reads `cfg.search.*`
+        // directly: a switch with two readers is a switch with two meanings.
+        let sw = crate::switches::Switches::resolve(self.cfg, req.full_blood, req.mode);
+        if sw.mode == crate::switches::Mode::Lexical && req.rerank == Some(true) {
+            anyhow::bail!("mode `lexical` cannot be combined with rerank = true");
+        }
+        routing.full_blood = sw.full_blood;
+        routing.mode = sw.mode.as_str().to_string();
+        if req.explain {
+            routing.switches = Some(sw.states.clone());
+        }
+        let overridden = sw.overridden_names();
+        if !overridden.is_empty() {
+            notes.push(format!("full_blood_override:{}", overridden.join(",")));
+        }
+        let unavailable = sw.unavailable_names();
+        if !unavailable.is_empty() {
+            notes.push(format!("unavailable:{}", unavailable.join(",")));
+        }
+
+        // `"exact phrase"` / `-exclusion`. With the switch off the whole query
+        // is literal text, including any quote characters, which is what a
+        // caller who turned the feature off asked for.
+        let ops = if sw.query_operators {
+            crate::query::Operators::parse(req.query)?
+        } else {
+            crate::query::Operators::literal(req.query)
+        };
+        if ops.text.trim().is_empty() && ops.phrases.is_empty() {
+            notes.push("nothing_to_search_for".into());
+            return Ok(self.empty_routed(req, names, notes, started, routing));
+        }
+        if !ops.is_plain() {
+            notes.push(format!(
+                "query_operators:{} phrases, {} exclusions",
+                ops.phrases.len(),
+                ops.excluded.len()
+            ));
+        }
+        if ops.operator_fallback {
+            notes.push("query_operators_not_applied:nothing_to_rank_on".into());
+        }
+
+        let clean_query = ops.snippet_query();
+        // A pure quoted-phrase query (`"exact phrase"`, with optional `-exclusions`)
+        // is an exact lookup: `Operators::parse` strips the quotes into `ops.phrases`,
+        // so classify it as `Intent::Exact` before calling `classify_intent` on the
+        // de-quoted text.
+        let intent = if ops.text.is_empty() && !ops.phrases.is_empty() {
+            crate::model::Intent::Exact
+        } else {
+            fuse::classify_intent(&clean_query)
+        };
         let mut hints: Vec<&str> = Vec::new();
         for h in &req.lex_hints {
             let h = h.trim();
@@ -133,9 +191,34 @@ impl<'a> Engine<'a> {
         if hints.len() > MAX_LEX_HINTS {
             anyhow::bail!("at most {MAX_LEX_HINTS} lex hints are allowed, got {}", hints.len());
         }
+        // Synonym groups are hints the config supplies. They enter the same
+        // channel as caller hints, which is deliberate: one expansion path with
+        // one damping rule is auditable, two would drift. Config synonyms fill
+        // remaining slots up to `MAX_LEX_HINTS` instead of making a valid query
+        // error out.
+        let synonym_hints = sw.synonyms.then(|| self.cfg.synonyms.hints_for(&ops.text));
+        if let Some(syn) = &synonym_hints {
+            let mut applied: Vec<&str> = Vec::new();
+            for h in syn {
+                let h = h.trim();
+                if hints.len() >= MAX_LEX_HINTS {
+                    break;
+                }
+                if !h.is_empty() && !hints.contains(&h) {
+                    hints.push(h);
+                    applied.push(h);
+                }
+            }
+            if !applied.is_empty() {
+                notes.push(format!("synonyms:{}", applied.join(",")));
+            }
+        }
         // Snippets look for the hint terms too, or a hit found only through a
         // hint would show an arbitrary opening window.
-        let snippet_query: String = std::iter::once(req.query).chain(hints.iter().copied()).collect::<Vec<_>>().join(" ");
+        let snippet_query: String = std::iter::once(clean_query.clone())
+            .chain(hints.iter().map(|h| h.to_string()))
+            .collect::<Vec<_>>()
+            .join(" ");
         routing.alpha = 0.0;
 
         let filter_sql = match filter::compile(req.filter.as_deref().unwrap_or(""), "c")? {
@@ -154,22 +237,38 @@ impl<'a> Engine<'a> {
         let mut chunk_date: HashMap<String, crate::dates::BusinessDate> = HashMap::new();
         let mut proximity: HashMap<String, f32> = HashMap::new();
         let mut chunk_half_life: HashMap<String, Option<f32>> = HashMap::new();
+        // Bounded graph bonus per (collection, path). Keyed by path because the
+        // graph is per-file, and reported per hit through `backlink_boost`.
+        let mut chunk_backlink: HashMap<(String, String), f32> = HashMap::new();
+        // Which (collection, path) each candidate chunk belongs to. A chunk id
+        // already encodes its path, but resolving it back would need a query per
+        // candidate; the arms know the path when they push the candidate, so it
+        // is recorded there. First writer wins: two collections holding the same
+        // chunk text share a chunk id, and hydrate does the same.
+        let mut chunk_key: HashMap<String, (String, String)> = HashMap::new();
 
         // A provider that cannot be constructed (unreadable key, bad mode) is a
         // degradation, not a failure, but it must be named: swallowing it left
         // only `profile_mismatch` notes that advised deleting the index.
-        let embedder = match crate::provider::Embedder::from_config(self.cfg) {
-            Ok(e) => e,
-            Err(err) => {
-                notes.push(format!("vector_unavailable: {err:#}"));
-                None
+        let embedder = if sw.vectors {
+            match crate::provider::Embedder::from_config(self.cfg) {
+                Ok(e) => e,
+                Err(err) => {
+                    notes.push(format!("vector_unavailable: {err:#}"));
+                    None
+                }
             }
+        } else {
+            if sw.mode == crate::switches::Mode::Lexical {
+                notes.push("mode:lexical".into());
+            }
+            None
         };
 
         let mut cache_hit = false;
         // The cache is optional: a cache that cannot be opened costs one provider
         // round trip per query, and is named instead of silently ignored.
-        let cache = if self.cfg.search.query_cache_enabled {
+        let cache = if sw.query_cache {
             match crate::qcache::QueryCache::open(
                 &self.index_dir.join("query_cache.db"),
                 self.cfg.search.query_cache_max_entries,
@@ -194,7 +293,7 @@ impl<'a> Engine<'a> {
                 e.model_id(),
                 e.native_dims(),
                 e.instruction_template(),
-                req.query,
+                &clean_query,
             );
             let cached = cache.as_ref().and_then(|c| c.get(&cache_key, e.native_dims()));
             match cached {
@@ -202,7 +301,7 @@ impl<'a> Engine<'a> {
                     cache_hit = true;
                     Some(v)
                 }
-                None => match e.embed_query(req.query) {
+                None => match e.embed_query(&clean_query) {
                     Ok(v) => {
                         if let Some(c) = &cache {
                             let _ = c.put(&cache_key, e.native_dims(), &v);
@@ -296,8 +395,19 @@ impl<'a> Engine<'a> {
                 vectorless.push(name.clone());
             }
 
-            if self.cfg.search.proximity_boost {
-                if let Ok(near) = crate::proximity::near_hits(&conn, req.query, filter_sql.as_ref(), ARM_K) {
+            let tok_opts = crate::tokenize::TokenizeOptions {
+                identifier_split: sw.identifier_split,
+            };
+            if sw.proximity_boost {
+                let near_ex = lexical::exclusion_expr(&ops.excluded, tok_opts);
+                if let Ok(near) = crate::proximity::near_hits_with(
+                    &conn,
+                    &clean_query,
+                    filter_sql.as_ref(),
+                    ARM_K,
+                    near_ex.as_deref(),
+                    sw.identifier_split,
+                ) {
                     for (cid, rank) in near {
                         proximity.insert(cid, crate::proximity::boost(rank));
                     }
@@ -305,7 +415,16 @@ impl<'a> Engine<'a> {
             }
 
             let t_kw = Instant::now();
-            let kw_result = lexical::search(&conn, req.query, filter_sql.as_ref(), ARM_K);
+            let kw_result = lexical::search_ops(
+                &conn,
+                &lexical::LexQuery {
+                    ops: &ops,
+                    filter: filter_sql.as_ref(),
+                    limit: ARM_K,
+                    long_query_fallback: sw.cjk_long_query_fallback,
+                    identifier_split: sw.identifier_split,
+                },
+            );
             bm25_elapsed += t_kw.elapsed();
             match kw_result {
                 Ok((hits, fallback)) => {
@@ -314,6 +433,9 @@ impl<'a> Engine<'a> {
                     }
                     for h in hits {
                         chunk_vec_capable.insert(h.chunk_id.clone(), has_vectors);
+                        chunk_key.entry(h.chunk_id.clone()).or_insert_with(|| {
+                            (name.clone(), h.path.clone())
+                        });
                         combined.keyword.push((h.chunk_id.clone(), h.rank));
                         bm25_norm.insert(h.chunk_id.clone(), h.bm25_norm);
                         bm25_raw.insert(h.chunk_id.clone(), h.bm25_raw);
@@ -336,13 +458,34 @@ impl<'a> Engine<'a> {
 
             for hint in &hints {
                 let t_kw = Instant::now();
-                let hint_result = lexical::search(&conn, hint, filter_sql.as_ref(), ARM_K);
+                // Hints expand the base terms, never relax the caller's quoted
+                // phrases or exclusions: a synonym must not smuggle in a term
+                // the caller explicitly wrote `-term` to drop.
+                let hint_ops = crate::query::Operators {
+                    text: (*hint).to_string(),
+                    phrases: ops.phrases.clone(),
+                    excluded: ops.excluded.clone(),
+                    operator_fallback: false,
+                };
+                let hint_result = lexical::search_ops(
+                    &conn,
+                    &lexical::LexQuery {
+                        ops: &hint_ops,
+                        filter: filter_sql.as_ref(),
+                        limit: ARM_K,
+                        long_query_fallback: sw.cjk_long_query_fallback,
+                        identifier_split: sw.identifier_split,
+                    },
+                );
                 bm25_elapsed += t_kw.elapsed();
                 match hint_result {
                     Ok((hits, _)) => {
                         for h in hits {
                             let damped = h.bm25_norm * lexical::FALLBACK_DAMPING;
                             chunk_vec_capable.insert(h.chunk_id.clone(), has_vectors);
+                            chunk_key.entry(h.chunk_id.clone()).or_insert_with(|| {
+                                (name.clone(), h.path.clone())
+                            });
                             combined.keyword.push((h.chunk_id.clone(), h.rank));
                             let e = bm25_norm.entry(h.chunk_id.clone()).or_insert(0.0);
                             *e = e.max(damped);
@@ -366,9 +509,15 @@ impl<'a> Engine<'a> {
 
             if let (Some(qv), true) = (&query_vec, has_vectors) {
                 let t_v = Instant::now();
-                let k = if filter_sql.is_some() { FILTERED_KNN_K } else { ARM_K };
+                let k = if filter_sql.is_some() || !ops.is_plain() {
+                    FILTERED_KNN_K
+                } else {
+                    ARM_K
+                };
                 let vec_result = vector::knn(&conn, qv, dims, &collection.quantization, k)
-                    .and_then(|rows| resolve_vector_rows(&conn, rows, filter_sql.as_ref(), ARM_K));
+                    .and_then(|rows| {
+                        resolve_vector_rows(&conn, rows, filter_sql.as_ref(), &ops, tok_opts, ARM_K)
+                    });
                 vec_elapsed += t_v.elapsed();
                 match vec_result {
                     Ok(rows) => {
@@ -377,6 +526,15 @@ impl<'a> Engine<'a> {
                         }
                         for (rank, (cid, distance)) in rows.into_iter().enumerate() {
                             chunk_vec_capable.insert(cid.clone(), has_vectors);
+                            if !chunk_key.contains_key(&cid) {
+                                if let Ok(p) = conn.query_row(
+                                    "SELECT path FROM chunks WHERE chunk_id = ?1",
+                                    [cid.as_str()],
+                                    |r| r.get::<_, String>(0),
+                                ) {
+                                    chunk_key.insert(cid.clone(), (name.clone(), p));
+                                }
+                            }
                             combined.vector.push((cid.clone(), rank + 1));
                             vec_sim.insert(cid.clone(), vector::distance_to_sim(distance));
                             chunk_half_life
@@ -398,6 +556,21 @@ impl<'a> Engine<'a> {
                         }
                     }
                     Err(err) => notes.push(format!("vector_unavailable:{name}: {err:#}")),
+                }
+            }
+
+            // In-degree per candidate document, looked up via `idx_links_dst`
+            // only for files that actually entered this collection's candidate
+            // arms (avoids scanning the entire `links` table on every search).
+            if sw.backlink_boost {
+                let cand_paths: Vec<&str> = chunk_key
+                    .values()
+                    .filter_map(|(coll, p)| if coll == name { Some(p.as_str()) } else { None })
+                    .collect();
+                if !cand_paths.is_empty() {
+                    for (p, d) in crate::backlink::indegrees_for(&conn, cand_paths) {
+                        chunk_backlink.insert((name.clone(), p), crate::backlink::boost(d));
+                    }
                 }
             }
         }
@@ -449,11 +622,16 @@ impl<'a> Engine<'a> {
                 _ => Some(v),
             })
             .filter(|v| *v > 0.0);
-        let off_topic = crate::autocut::off_topic_verdict(
-            top_vec_sim,
-            !combined.keyword.is_empty(),
-            &self.cfg.provider.off_topic,
-        );
+        let off_topic = if sw.off_topic_signal {
+            crate::autocut::off_topic_verdict_with(
+                top_vec_sim,
+                !combined.keyword.is_empty(),
+                sw.off_topic_lexical_grounding,
+                &self.cfg.provider.off_topic,
+            )
+        } else {
+            None
+        };
 
         // No lexical support at all: the vector arm is returning the k nearest
         // chunks whether or not the corpus covers the topic. Combined with a
@@ -508,13 +686,22 @@ impl<'a> Engine<'a> {
                 *chunk_half_life.get(&cand.chunk_id).unwrap_or(&None),
             );
             let prox = *proximity.get(&cand.chunk_id).unwrap_or(&0.0);
-            let bonus = fuse::clamp_bonus(recency + prox);
+            // Total bonus ceiling (`MAX_BONUS = 0.25`) accommodates recency
+            // (0.05) + proximity (0.06) + backlink (0.05) = 0.16, so folding
+            // all three into `clamp_bonus` keeps `fuse::finalize` as the single
+            // source of truth for `final_score`.
+            let backlink = chunk_key
+                .get(&cand.chunk_id)
+                .and_then(|k| chunk_backlink.get(k).copied())
+                .unwrap_or(0.0);
+            let bonus = fuse::clamp_bonus(recency + prox + backlink);
             let cand_alpha = if alpha > 0.0 && *chunk_vec_capable.get(&cand.chunk_id).unwrap_or(&false) {
                 alpha
             } else {
                 0.0
             };
             let (score, mut bd) = fuse::finalize(cand_alpha, raw, bm, vs, bonus, cand.rrf);
+            bd.backlink_boost = backlink;
             bd.recency_boost = recency;
             bd.proximity_boost = prox;
             bd.keyword_rank = cand.keyword_rank;
@@ -547,55 +734,64 @@ impl<'a> Engine<'a> {
         // Margin bypass before spending an API call.
         let mb = &self.cfg.reranker.margin_bypass;
         let scores: Vec<f32> = scored.iter().map(|h| h.score).collect();
-        let bypass = fuse::margin_bypass(&scores, mb.enabled, mb.margin, mb.floor);
+        let bypass = if sw.margin_bypass {
+            fuse::margin_bypass(&scores, true, mb.margin, mb.floor)
+        } else {
+            None
+        };
         if let Some(reason) = &bypass {
             routing.rerank_skipped = true;
             routing.rerank_skip_reason = Some(reason.clone());
         }
 
-        let want_rerank = req
-            .rerank
-            .unwrap_or(self.cfg.reranker.enabled);
+        // A per-request `rerank: false` still wins over `full_blood`: turning a
+        // paid call back on because a master switch is set would be exactly the
+        // kind of override a caller cannot work around.
+        let want_rerank = req.rerank.unwrap_or(sw.rerank);
         if want_rerank && bypass.is_none() {
-            if let Ok(Some(client)) = crate::provider::RerankerClient::from_config(self.cfg) {
-                let t = Instant::now();
-                let pool = self.cfg.reranker.candidates.min(scored.len());
-                let candidates: Vec<&Hit> = scored.iter().take(pool).collect();
-                // Hydrate text for the reranker only.
-                let mut docs = Vec::with_capacity(candidates.len());
-                let mut ids = Vec::with_capacity(candidates.len());
-                for c in &candidates {
-                    ids.push(c.chunk_id.clone());
-                }
-                if let Ok(m) = self.hydrate_text(&names, &ids) {
-                    for id in &ids {
-                        docs.push(m.get(id).cloned().unwrap_or_default());
+            match crate::provider::RerankerClient::from_config_forced(self.cfg, true) {
+                Ok(Some(client)) => {
+                    let t = Instant::now();
+                    let pool = self.cfg.reranker.candidates.min(scored.len());
+                    let candidates: Vec<&Hit> = scored.iter().take(pool).collect();
+                    // Hydrate text for the reranker only.
+                    let mut docs = Vec::with_capacity(candidates.len());
+                    let mut ids = Vec::with_capacity(candidates.len());
+                    for c in &candidates {
+                        ids.push(c.chunk_id.clone());
                     }
-                    match client.rerank(req.query, &docs) {
-                        Ok(scores) => {
-                            for (h, rs) in scored.iter_mut().zip(scores.iter()) {
-                                let blended = 0.4 * h.score + 0.6 * rs;
-                                h.score = blended.clamp(0.0, 1.0);
-                                if let Some(bd) = h.score_breakdown.as_mut() {
-                                    bd.rerank = *rs;
-                                    bd.rerank_applied = true;
-                                    bd.final_score = h.score;
-                                }
-                            }
-                            scored.sort_by(|a, b| {
-                                b.score
-                                    .partial_cmp(&a.score)
-                                    .unwrap_or(std::cmp::Ordering::Equal)
-                            });
+                    if let Ok(m) = self.hydrate_text(&names, &ids) {
+                        for id in &ids {
+                            docs.push(m.get(id).cloned().unwrap_or_default());
                         }
-                        Err(err) => notes.push(format!("rerank_unavailable: {err:#}")),
+                        match client.rerank(&clean_query, &docs) {
+                            Ok(scores) => {
+                                for (h, rs) in scored.iter_mut().zip(scores.iter()) {
+                                    let blended = 0.4 * h.score + 0.6 * rs;
+                                    h.score = blended.clamp(0.0, 1.0);
+                                    if let Some(bd) = h.score_breakdown.as_mut() {
+                                        bd.rerank = *rs;
+                                        bd.rerank_applied = true;
+                                        bd.final_score = h.score;
+                                    }
+                                }
+                                scored.sort_by(|a, b| {
+                                    b.score
+                                        .partial_cmp(&a.score)
+                                        .unwrap_or(std::cmp::Ordering::Equal)
+                                });
+                            }
+                            Err(err) => notes.push(format!("rerank_unavailable: {err:#}")),
+                        }
                     }
+                    routing.rerank_ms = t.elapsed().as_millis();
                 }
-                routing.rerank_ms = t.elapsed().as_millis();
+                Ok(None) => {}
+                Err(err) => notes.push(format!("rerank_unavailable: {err:#}")),
             }
         } else if want_rerank && bypass.is_some() {
             // already recorded
-        } else if self.cfg.reranker.enabled && !want_rerank {
+        } else if sw.rerank && !want_rerank {
             notes.push("rerank_disabled_by_request".into());
         }
 
@@ -625,15 +821,18 @@ impl<'a> Engine<'a> {
 
         let opts = PruneOptions {
             min_score: req.min_score,
-            mmr_lambda: self.cfg.search.mmr_lambda,
-            max_per_path: self.cfg.search.max_per_path,
-            dedup_adjacent: self.cfg.search.dedup_adjacent,
+            // A disabled MMR is `lambda = 1.0`, not a separate branch: the
+            // ordering it produces is the same pure-relevance order, so there is
+            // one code path to reason about instead of two.
+            mmr_lambda: if sw.mmr { self.cfg.search.mmr_lambda } else { 1.0 },
+            max_per_path: if sw.per_document_quota { self.cfg.search.max_per_path } else { 0 },
+            dedup_adjacent: sw.dedup_adjacent,
         };
         let mut pruned = prune(filled, req.limit, &opts);
 
         // AutoCut: drop the tail when the score curve falls off a cliff.
         let autocut = crate::autocut::AutoCutOptions {
-            enabled: self.cfg.search.autocut_enabled,
+            enabled: sw.autocut,
             ratio: self.cfg.search.autocut_ratio,
             min_keep: self.cfg.search.autocut_min_keep,
         };
@@ -650,7 +849,8 @@ impl<'a> Engine<'a> {
                 .map(|h| (h.chunk_id.clone(), (h.score, h.score_breakdown.clone())))
                 .collect();
         let survivor_ids: Vec<String> = pruned.iter().map(|h| h.chunk_id.clone()).collect();
-        let with_ctx = self.hydrate_by_ids(&names, &survivor_ids, &snippet_query, req.context_chunks);
+        let context = if sw.neighbour_readback { req.context_chunks } else { 0 };
+        let with_ctx = self.hydrate_by_ids(&names, &survivor_ids, &snippet_query, context);
         for h in pruned.iter_mut() {
             if let Some(ctx) = with_ctx.get(&h.chunk_id) {
                 h.neighbors = ctx.neighbors.clone();
@@ -796,7 +996,8 @@ impl<'a> Engine<'a> {
             }
         }
         let mut out: Vec<OrphanIndex> = found.into_values().collect();
-        if !self.cfg.search.query_cache_enabled {
+        let sw = crate::switches::Switches::resolve(self.cfg, None, crate::switches::Mode::Hybrid);
+        if !sw.query_cache {
             let mut files = Vec::new();
             let mut bytes = 0;
             for suffix in ["", "-wal", "-shm"] {
@@ -883,23 +1084,44 @@ fn apply_autocut(hits: &mut Vec<Hit>, opts: &crate::autocut::AutoCutOptions) -> 
     before - hits.len()
 }
 
-/// Map KNN rows to chunk ids, applying the metadata filter, keeping `want`.
+/// Map KNN rows to chunk ids, applying both the metadata filter and query
+/// operators (`"exact phrase"`, `-exclusion`), keeping `want`.
 ///
-/// The filter is the same compiled fragment the lexical arm uses, so both arms
-/// answer the same question; ranks are positions among the surviving rows.
+/// The filter and operators are the same constraints the lexical arm enforces,
+/// so both arms answer the same question; ranks are positions among the
+/// surviving rows. When `ops.is_plain()` no text is read from disk.
 fn resolve_vector_rows(
     conn: &rusqlite::Connection,
     rows: Vec<(i64, f32)>,
     filter_sql: Option<&filter::CompiledFilter>,
+    ops: &crate::query::Operators,
+    tok_opts: crate::tokenize::TokenizeOptions,
     want: usize,
 ) -> Result<Vec<(String, f32)>> {
-    let sql = match filter_sql {
-        Some(f) => format!(
+    let check_ops = !ops.is_plain();
+    let sql = match (filter_sql, check_ops) {
+        (Some(f), true) => format!(
+            "SELECT c.chunk_id, c.path, COALESCE(d.title, ''), COALESCE(c.heading, ''), c.text, c.meta_json \
+             FROM vectors v \
+             JOIN chunks c ON c.chunk_id = v.chunk_id \
+             LEFT JOIN docs d ON d.path = c.path \
+             WHERE v.rowid = ?1 AND ({})",
+            f.sql_at(1)
+        ),
+        (None, true) => {
+            "SELECT c.chunk_id, c.path, COALESCE(d.title, ''), COALESCE(c.heading, ''), c.text, c.meta_json \
+             FROM vectors v \
+             JOIN chunks c ON c.chunk_id = v.chunk_id \
+             LEFT JOIN docs d ON d.path = c.path \
+             WHERE v.rowid = ?1"
+                .to_string()
+        }
+        (Some(f), false) => format!(
             "SELECT c.chunk_id FROM vectors v JOIN chunks c ON c.chunk_id = v.chunk_id \
              WHERE v.rowid = ?1 AND ({})",
             f.sql_at(1)
         ),
-        None => "SELECT chunk_id FROM vectors WHERE rowid = ?1".to_string(),
+        (None, false) => "SELECT chunk_id FROM vectors WHERE rowid = ?1".to_string(),
     };
     let mut stmt = conn.prepare(&sql)?;
     let mut out = Vec::new();
@@ -910,13 +1132,41 @@ fn resolve_vector_rows(
         }
         let mut q = stmt.query(rusqlite::params_from_iter(args.iter()))?;
         if let Some(r) = q.next()? {
-            out.push((r.get::<_, String>(0)?, distance));
+            let cid: String = r.get(0)?;
+            if check_ops {
+                let path: String = r.get(1)?;
+                let title: String = r.get(2)?;
+                let heading: String = r.get(3)?;
+                let text: String = r.get(4)?;
+                let meta_json: String = r.get(5)?;
+                let tags = extract_tags_text(&meta_json);
+                if !ops.accepts_fields(&[&path, &title, &heading, &text, &tags], tok_opts) {
+                    continue;
+                }
+            }
+            out.push((cid, distance));
             if out.len() >= want {
                 break;
             }
         }
     }
     Ok(out)
+}
+
+/// Extract space-joined tags from `chunks.meta_json` so vector-arm operator
+/// checks cover the same five columns (`path`, `title`, `heading`, `body`, `tags`)
+/// that FTS5 indexes.
+fn extract_tags_text(meta_json: &str) -> String {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(meta_json) else {
+        return String::new();
+    };
+    let Some(arr) = v.get("tags").and_then(|t| t.as_array()) else {
+        return String::new();
+    };
+    arr.iter()
+        .filter_map(|t| t.as_str())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[cfg(test)]
@@ -979,6 +1229,8 @@ include_by_default = true
             rerank: Some(false),
             explain: true,
             lex_hints: Vec::new(),
+            mode: Default::default(),
+            full_blood: None,
         }
     }
 
@@ -1126,6 +1378,8 @@ include_by_default = true
                 rerank: Some(false),
                 explain: true,
                 lex_hints: Vec::new(),
+            mode: Default::default(),
+            full_blood: None,
                 })
             .unwrap()
     }
@@ -1235,6 +1489,8 @@ recency_half_life_days = 365
                 rerank: Some(false),
                 explain: true,
                 lex_hints: Vec::new(),
+            mode: Default::default(),
+            full_blood: None,
                 })
             .unwrap()
     }
@@ -1347,6 +1603,8 @@ include_by_default = true
                 rerank: Some(false),
                 explain: true,
                 lex_hints: Vec::new(),
+            mode: Default::default(),
+            full_blood: None,
                 })
             .unwrap();
         r.hits.first().map(|h| h.path.clone()).unwrap_or_default()
@@ -1373,6 +1631,8 @@ include_by_default = true
                 rerank: Some(false),
                 explain: true,
                 lex_hints: Vec::new(),
+            mode: Default::default(),
+            full_blood: None,
                 })
             .unwrap();
         for h in &r.hits {
@@ -1402,6 +1662,7 @@ model = "{model}"
 native_dims = 8
 
 [search]
+full_blood = false
 autocut_enabled = false
 max_per_path = 0
 
@@ -1459,6 +1720,8 @@ include_by_default = true
             rerank: Some(false),
             explain: true,
             lex_hints: Vec::new(),
+            mode: Default::default(),
+            full_blood: None,
         }
     }
 
@@ -1482,6 +1745,84 @@ include_by_default = true
         assert!(
             filtered.hits.iter().any(|h| h.score_breakdown.as_ref().unwrap().vector_rank.is_some()),
             "the vector arm still contributes, restricted to the filter"
+        );
+    }
+
+    #[test]
+    fn quoted_phrase_keeps_exact_intent_alpha_zero() {
+        let (idx, vault, url) = build("quoted-intent");
+        let cfg = cfg_for(&url, "mock-embed", &vault);
+        let e = Engine::new(&cfg, idx);
+        let r = e.search(&req(r#""现金流""#)).unwrap();
+        assert_eq!(
+            r.routing.as_ref().unwrap().alpha,
+            0.0,
+            "a pure quoted phrase must classify as Intent::Exact (alpha=0.0): {:?}",
+            r.routing
+        );
+        assert_eq!(r.hits.first().map(|h| h.path.as_str()), Some("concepts/a.md"));
+    }
+
+    #[test]
+    fn vector_arm_exclusions_match_tags_and_word_boundaries() {
+        let (url, _log) = start_stub();
+        let root = std::env::temp_dir().join(format!("keen-vec-ops-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        fs::write(
+            vault.join("tagged.md"),
+            "---\ntags: [draft]\n---\n# Ledger\n\nCashflow ledger entry.\n",
+        )
+        .unwrap();
+        fs::write(
+            vault.join("good.md"),
+            "# Rust\n\nA good rust guide for systems programming.\n",
+        )
+        .unwrap();
+        let idx = root.join("state");
+        let db = idx.join("collections/wiki.sqlite");
+        let cfg = cfg_for(&url, "mock-embed", &vault);
+        let emb = crate::provider::Embedder::from_config(&cfg).unwrap().unwrap();
+        index_collection(&IndexPlan {
+            vault_root: &vault,
+            db_path: &db,
+            collection: "wiki",
+            scan: ScanOptions::default(),
+            chunk: ChunkOptions::default(),
+            dims: 8,
+            quant: "int8",
+            provider_id: emb.provider_id(),
+            model_id: emb.model_id(),
+            embed: Some(EmbedPass {
+                embedder: &emb,
+                dims: 8,
+                quant: "int8",
+                concurrency: 1,
+                max_pending: 0,
+            }),
+        })
+        .unwrap();
+
+        let e = Engine::new(&cfg, idx);
+        // `-draft` must exclude `tagged.md` (which has `draft` only in frontmatter tags)
+        // from the vector arm too, not just BM25F.
+        let r = e.search(&req("rust -draft")).unwrap();
+        assert!(
+            r.hits.iter().all(|h| h.path != "tagged.md"),
+            "tagged.md leaked through the vector arm: {:?}",
+            r.hits.iter().map(|h| &h.path).collect::<Vec<_>>()
+        );
+        // `-go` must NOT exclude `good.md` (substring inside `good`) from the vector arm.
+        let r2 = e.search(&req("rust -go")).unwrap();
+        let good = r2
+            .hits
+            .iter()
+            .find(|h| h.path == "good.md")
+            .expect("good.md must survive `-go`");
+        assert!(
+            good.score_breakdown.as_ref().unwrap().vector_rank.is_some(),
+            "vector arm must keep whole-word non-matches like `good` under `-go`"
         );
     }
 
@@ -1646,6 +1987,8 @@ include_by_default = true
             rerank: None,
             explain: true,
             lex_hints: Vec::new(),
+            mode: Default::default(),
+            full_blood: None,
         }
     }
 
@@ -1731,6 +2074,7 @@ model = "mock-embed"
 native_dims = 8
 
 [search]
+full_blood = false
 query_cache_enabled = false
 
 [[collections]]
@@ -1760,5 +2104,336 @@ include_by_default = true
         assert!(!f.idx.join("query_cache.db").exists());
         // The collection that stays is intact.
         assert!(e.search(&req("现金流")).unwrap().hits.len() == 1);
+    }
+}
+
+#[cfg(test)]
+mod v030_mechanisms {
+    use super::*;
+    use crate::chunk::ChunkOptions;
+    use crate::scan::ScanOptions;
+    use crate::writer::{index_collection, IndexPlan};
+    use std::fs;
+
+    /// A vault with a hub note two others link to, a draft-only phrase, and a
+    /// synonym pair. Offline (provider `none`) so every assertion is about
+    /// keyword-side mechanics and costs no provider call.
+    fn build(name: &str, extra_search: &str) -> (std::path::PathBuf, Config) {
+        let root = std::env::temp_dir().join(format!("keen-v030-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        fs::create_dir_all(vault.join("concepts")).unwrap();
+        fs::create_dir_all(vault.join("notes")).unwrap();
+
+        // The hub: pointed at by two other notes.
+        fs::write(
+            vault.join("concepts/hub.md"),
+            "# 资金流\n\n资金流是现金流入与流出的时间序列，衡量企业的支付能力。\n",
+        )
+        .unwrap();
+        fs::write(
+            vault.join("notes/a.md"),
+            "# 笔记甲\n\n继续看 [[concepts/hub]] 里的资金流定义。\n",
+        )
+        .unwrap();
+        fs::write(
+            vault.join("notes/b.md"),
+            "# 笔记乙\n\n资金流的另一处提及，也指向 [[concepts/hub|Hub]]。\n",
+        )
+        .unwrap();
+        // Two notes that both mention 资金流, so a boost has something to order.
+        fs::write(
+            vault.join("notes/leaf.md"),
+            "# 叶子\n\n资金流这个说法在这里只出现一次，没有任何人链接它。\n",
+        )
+        .unwrap();
+        // A note that mentions the excluded term.
+        fs::write(
+            vault.join("notes/draft.md"),
+            "# 草稿\n\n这是一份资金流的 draft 草稿，还没定稿。\n",
+        )
+        .unwrap();
+        // A note containing the K8s acronym, for the synonym group.
+        fs::write(
+            vault.join("notes/k8s.md"),
+            "# K8s\n\nK8s 是 Kubernetes 的缩写，负责编排。\n",
+        )
+        .unwrap();
+        fs::write(
+            vault.join("notes/cluster.md"),
+            "# 集群\n\nKubernetes 的调度与节点管理，与缩写无关的正文。\n",
+        )
+        .unwrap();
+
+        let idx = root.join("state");
+        fs::create_dir_all(idx.join("collections")).unwrap();
+        let db = idx.join("collections/wiki.sqlite");
+        let plan = IndexPlan {
+            vault_root: &vault,
+            db_path: &db,
+            collection: "wiki",
+            scan: ScanOptions::default(),
+            chunk: ChunkOptions::default(),
+            dims: 8,
+            quant: "int8",
+            provider_id: "none",
+            model_id: "",
+            embed: None,
+        };
+        index_collection(&plan).unwrap();
+
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[provider]
+kind = "none"
+
+{synonyms}
+
+[search]
+{extra_search}
+
+[[collections]]
+name = "wiki"
+path = "{}"
+include_by_default = true
+"#,
+            vault.display(),
+            synonyms = r#"[synonyms]
+groups = [["K8s", "Kubernetes"]]"#,
+        ))
+        .unwrap();
+        (idx, cfg)
+    }
+
+    fn ask<'a>(q: &'a str, limit: usize) -> SearchRequest<'a> {
+        SearchRequest {
+            query: q,
+            collections: vec!["wiki".into()],
+            limit,
+            min_score: 0.0,
+            filter: None,
+            context_chunks: 0,
+            rerank: Some(false),
+            explain: true,
+            lex_hints: Vec::new(),
+            mode: crate::switches::Mode::Hybrid,
+            full_blood: None,
+        }
+    }
+
+    fn paths(r: &crate::model::SearchResponse) -> Vec<String> {
+        r.hits.iter().map(|h| h.path.clone()).collect()
+    }
+
+    fn has_note(r: &crate::model::SearchResponse, want: &str) -> bool {
+        r.notes.iter().any(|n| n.starts_with(want))
+    }
+
+    #[test]
+    fn the_index_builds_a_link_graph_and_reports_it() {
+        let (idx, _cfg) = build("graph", "");
+        let db = idx.join("collections/wiki.sqlite");
+        let conn = crate::schema::open_ro(&db).unwrap();
+        let deg = crate::backlink::indegrees(&conn);
+        assert_eq!(deg.get("concepts/hub.md"), Some(&2), "two notes link here: {deg:?}");
+        assert!(!deg.contains_key("notes/leaf.md"), "nothing links to the leaf");
+        assert_eq!(crate::backlink::count_links(&conn), 2);
+    }
+
+    #[test]
+    fn a_linked_note_outranks_an_unlinked_note_it_would_tie_with() {
+        let (idx, cfg) = build("boost", "full_blood = false\nautocut_enabled = false\n");
+        let e = Engine::new(&cfg, idx);
+        let r = e.search(&ask("资金流", 10)).unwrap();
+        let hub = r
+            .hits
+            .iter()
+            .find(|h| h.path == "concepts/hub.md")
+            .unwrap_or_else(|| panic!("hub missing: {:?}", paths(&r)));
+        let leaf = r
+            .hits
+            .iter()
+            .find(|h| h.path == "notes/leaf.md")
+            .unwrap_or_else(|| panic!("leaf missing: {:?}", paths(&r)));
+        let hb = hub.score_breakdown.as_ref().unwrap().backlink_boost;
+        let lb = leaf.score_breakdown.as_ref().unwrap().backlink_boost;
+        assert!(hb > 0.0, "the hub earns a graph bonus: {hb}");
+        assert_eq!(lb, 0.0, "the leaf earns none");
+        assert!(hub.score > leaf.score, "hub {} vs leaf {}", hub.score, leaf.score);
+    }
+
+    #[test]
+    fn the_graph_can_be_switched_off_without_touching_the_index() {
+        let (idx, cfg) = build("boost-off", "backlink_boost = false\nfull_blood = false\n");
+        let e = Engine::new(&cfg, idx);
+        let r = e.search(&ask("资金流", 10)).unwrap();
+        for h in &r.hits {
+            assert_eq!(
+                h.score_breakdown.as_ref().unwrap().backlink_boost,
+                0.0,
+                "{} still got a graph bonus",
+                h.path
+            );
+        }
+    }
+
+    #[test]
+    fn a_quoted_phrase_is_required_verbatim() {
+        let (idx, cfg) = build("phrase", "");
+        let e = Engine::new(&cfg, idx);
+        // A two-word phrase that exists in the hub note only.
+        let r = e.search(&ask(r#""现金流入与流出""#, 10)).unwrap();
+        assert_eq!(paths(&r), ["concepts/hub.md"], "{:?}", r.notes);
+        assert!(has_note(&r, "query_operators:"), "{:?}", r.notes);
+        // The same terms in the other order are a different phrase: zero hits.
+        let r = e.search(&ask(r#""流出与流入现金""#, 10)).unwrap();
+        assert!(r.hits.is_empty(), "order matters: {:?}", paths(&r));
+    }
+
+    #[test]
+    fn an_exclusion_removes_only_the_notes_that_contain_it() {
+        let (idx, cfg) = build("exclude", "full_blood = false\nautocut_enabled = false\n");
+        let e = Engine::new(&cfg, idx);
+        let all = e.search(&ask("资金流", 20)).unwrap();
+        assert!(paths(&all).contains(&"notes/draft.md".to_string()), "{:?}", paths(&all));
+        let filtered = e.search(&ask("资金流 -draft", 20)).unwrap();
+        assert!(
+            !paths(&filtered).contains(&"notes/draft.md".to_string()),
+            "the excluded note survived: {:?}",
+            paths(&filtered)
+        );
+        assert!(paths(&filtered).contains(&"concepts/hub.md".to_string()), "{:?}", paths(&filtered));
+    }
+
+    #[test]
+    fn an_exclusion_that_would_leave_nothing_falls_back_to_literal_text() {
+        let (idx, cfg) = build("exclude-only", "");
+        let e = Engine::new(&cfg, idx);
+        // `-draft` alone has nothing to rank on: it must not error and must not
+        // return the whole corpus in arbitrary order.
+        let r = e.search(&ask("-draft", 10)).unwrap();
+        assert!(has_note(&r, "query_operators_not_applied"), "{:?}", r.notes);
+        assert!(r.hits.len() <= 10);
+    }
+
+    #[test]
+    fn an_unterminated_quote_is_a_clear_error() {
+        let (idx, cfg) = build("quote-err", "");
+        let e = Engine::new(&cfg, idx);
+        let err = format!("{:#}", e.search(&ask(r#"资金流 "现金流入"#, 5)).unwrap_err());
+        assert!(err.contains("unterminated quote"), "{err}");
+        assert!(err.contains("byte "), "{err}");
+    }
+
+    #[test]
+    fn operators_off_treats_the_query_as_literal_text() {
+        let (idx, cfg) = build("ops-off", "query_operators = false\nfull_blood = false\n");
+        let e = Engine::new(&cfg, idx);
+        // With the switch off, the quotes are literal characters and the
+        // unterminated form is not an error.
+        let r = e.search(&ask(r#"资金流 "现金流入"#, 10)).unwrap();
+        assert!(!has_note(&r, "query_operators:"), "{:?}", r.notes);
+    }
+
+    #[test]
+    fn a_synonym_group_injects_a_hint_that_finds_the_other_spelling() {
+        let (idx, cfg) = build("synonyms", "full_blood = false\nautocut_enabled = false\n");
+        let e = Engine::new(&cfg, idx);
+        // `K8s` occurs only in k8s.md; the hint `Kubernetes` also reaches
+        // cluster.md, which the query alone cannot.
+        let r = e.search(&ask("K8s", 10)).unwrap();
+        assert!(has_note(&r, "synonyms:"), "{:?}", r.notes);
+        assert_eq!(paths(&r)[0], "notes/k8s.md", "the exact note still wins first");
+        assert!(
+            paths(&r).contains(&"notes/cluster.md".to_string()),
+            "the synonym reached the other spelling: {:?}",
+            paths(&r)
+        );
+    }
+
+    #[test]
+    fn synonyms_off_means_zero_cost_and_no_hint() {
+        let (idx, mut cfg) = build("synonyms-off", "full_blood = false\nautocut_enabled = false\n");
+        cfg.synonyms.enabled = false;
+        let e = Engine::new(&cfg, idx);
+        let r = e.search(&ask("K8s", 10)).unwrap();
+        assert!(!has_note(&r, "synonyms:"), "synonyms.enabled=false with full_blood=false must not expand: {:?}", r.notes);
+        assert!(!paths(&r).contains(&"notes/cluster.md".to_string()), "{:?}", paths(&r));
+        // Turning full_blood back on per-call overrides synonyms.enabled=false.
+        let r_fb = e
+            .search(&SearchRequest { full_blood: Some(true), ..ask("K8s", 10) })
+            .unwrap();
+        assert!(has_note(&r_fb, "synonyms:"), "full_blood=true turns wired synonyms back on: {:?}", r_fb.notes);
+    }
+
+    #[test]
+    fn full_blood_is_reported_in_routing_and_can_be_overridden_per_call() {
+        let (idx, cfg) = build("full-blood", "full_blood = false\nautocut_enabled = false\n");
+        let e = Engine::new(&cfg, idx);
+        let off = e.search(&ask("资金流", 10)).unwrap();
+        let r = off.routing.as_ref().unwrap();
+        assert!(!r.full_blood);
+        assert_eq!(r.mode, "hybrid");
+        let sw = r.switches.as_ref().unwrap();
+        let autocut = sw.iter().find(|s| s.name == "autocut").unwrap();
+        assert!(!autocut.effective && !autocut.overridden, "{autocut:?}");
+
+        let on = e
+            .search(&SearchRequest { full_blood: Some(true), ..ask("资金流", 10) })
+            .unwrap();
+        let r = on.routing.as_ref().unwrap();
+        assert!(r.full_blood);
+        let autocut = r.switches.as_ref().unwrap().iter().find(|s| s.name == "autocut").unwrap().clone();
+        assert!(autocut.effective && autocut.overridden, "full_blood overrode it: {autocut:?}");
+        assert!(has_note(&on, "full_blood_override:autocut"), "{:?}", on.notes);
+    }
+
+    #[test]
+    fn lexical_mode_skips_the_provider_entirely() {
+        let (idx, cfg) = build("mode", "");
+        let e = Engine::new(&cfg, idx);
+        let r = e
+            .search(&SearchRequest { mode: crate::switches::Mode::Lexical, ..ask("资金流", 10) })
+            .unwrap();
+        let routing = r.routing.as_ref().unwrap();
+        assert_eq!(routing.mode, "lexical");
+        assert_eq!(routing.alpha, 0.0, "no semantic weight in lexical mode");
+        assert_eq!(routing.vector_ms, 0, "no vector arm ran");
+        assert!(!r.hits.is_empty(), "keyword search still answers");
+        let sw = routing.switches.as_ref().unwrap();
+        for name in ["vectors", "rerank", "query_cache"] {
+            let s = sw.iter().find(|s| s.name == name).unwrap();
+            assert!(!s.effective, "{name} must be off in lexical mode: {s:?}");
+        }
+    }
+
+    #[test]
+    fn lexical_mode_with_rerank_is_a_usage_error() {
+        let (idx, cfg) = build("mode-rerank", "");
+        let e = Engine::new(&cfg, idx);
+        let err = e
+            .search(&SearchRequest {
+                mode: crate::switches::Mode::Lexical,
+                rerank: Some(true),
+                ..ask("资金流", 10)
+            })
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("cannot be combined"), "{err:#}");
+    }
+
+    #[test]
+    fn the_three_new_mechanisms_appear_in_the_status_report() {
+        let (_idx, cfg) = build("status", "");
+        let ms = crate::mechanisms::global(&cfg);
+        for name in ["full_blood", "backlink_boost", "query_operators", "synonyms"] {
+            let m = ms
+                .iter()
+                .find(|m| m.name == name)
+                .unwrap_or_else(|| panic!("{name} missing from the report"));
+            assert!(m.enabled, "{name} should be on by default: {m:?}");
+            assert!(!m.value.is_empty(), "{name} reports no value");
+        }
+        let fb = ms.iter().find(|m| m.name == "full_blood").unwrap();
+        assert!(fb.value.contains("on"), "{fb:?}");
     }
 }

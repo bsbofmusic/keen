@@ -180,9 +180,17 @@ struct SearchArgs {
     /// Rerank the candidates: on, off, true or false [default: the config]
     #[arg(long, value_name = "on|off", value_parser = parse_rerank)]
     rerank: Option<bool>,
-    /// Include the score breakdown of each hit
+    /// Include the score breakdown and every resolved switch of this run
     #[arg(long)]
     explain: bool,
+    /// Retrieval mode: `hybrid` (BM25F + vector + rerank) or `lexical` (pure
+    /// BM25F: no query embedding, no rerank call) [default: hybrid]
+    #[arg(long, value_name = "hybrid|lexical", value_parser = parse_mode)]
+    mode: Option<keen_core::switches::Mode>,
+    /// Force every wired-up mechanism on for this call, or restore the config's
+    /// master switch with `off`
+    #[arg(long, value_name = "on|off", value_parser = parse_rerank)]
+    full_blood: Option<bool>,
     /// Extra lexical hint (synonym, translation, spelling); repeatable, never split on commas
     #[arg(long, value_name = "TEXT", allow_hyphen_values = true, value_parser = text_value)]
     lex: Vec<String>,
@@ -269,6 +277,12 @@ fn parse_rerank(v: &str) -> Result<bool, String> {
         "off" | "false" => Ok(false),
         _ => Err("expected on, off, true or false".to_string()),
     }
+}
+
+/// `--mode hybrid|lexical`, validated by the engine so the two spellings live in
+/// one place.
+fn parse_mode(raw: &str) -> std::result::Result<keen_core::switches::Mode, String> {
+    keen_core::switches::Mode::parse(raw).map_err(|e| format!("{e:#}"))
 }
 
 /// Exit codes:
@@ -450,6 +464,7 @@ fn cmd_index(args: IndexArgs) -> Result<()> {
             "chunks_reused": report.chunks_reused,
             "embedded": report.embedded,
             "pending_chunks": report.pending_chunks,
+            "links_resolved": report.links_resolved,
             "errors": report.errors,
             "first_error": report.first_error,
             "frontmatter_warnings": report.frontmatter_warnings,
@@ -503,6 +518,8 @@ fn cmd_search(args: SearchArgs) -> Result<()> {
         rerank: args.rerank,
         explain: args.explain,
         lex_hints: args.lex,
+        mode: args.mode.unwrap_or_default(),
+        full_blood: args.full_blood,
     })?;
 
     print_json(&serde_json::to_value(&resp)?);
@@ -570,11 +587,14 @@ fn cmd_status(common: &Common) -> Result<()> {
     let (cfg, index_dir) = load_config(common)?;
     let engine = Engine::new(&cfg, index_dir.clone());
     let stats = engine.status();
+    let sw = keen_core::switches::Switches::resolve(&cfg, None, keen_core::switches::Mode::Hybrid);
     print_json(&json!({
         "ok": true,
         "index_dir": index_dir.display().to_string(),
+        "full_blood": sw.full_blood,
         "vectors_enabled": cfg.vectors_enabled(),
-        "reranker_enabled": cfg.reranker.enabled,
+        "reranker_enabled": sw.rerank,
+        "switches": sw.states,
         "mechanisms": keen_core::mechanisms::global(&cfg),
         "capabilities": keen_core::mechanisms::capabilities(&cfg, &index_dir),
         "collections": keen_core::mechanisms::collections(&cfg, &stats),
@@ -612,6 +632,10 @@ fn cmd_doctor(args: DoctorArgs) -> Result<()> {
             rerank: Some(false),
             explain: false,
             lex_hints: Vec::new(),
+            // A smoke test is about the provider round trip, so it uses the
+            // configured mode and master switch rather than pinning them.
+            mode: Default::default(),
+            full_blood: None,
         }) {
             Ok(r) => {
                 smoke = json!({

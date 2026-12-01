@@ -44,6 +44,9 @@ pub struct IndexReport {
     /// Chunks that have no stored vector after this run (fresh text waiting for
     /// an embedding, or a backlog an interrupted run left behind).
     pub pending_chunks: usize,
+    /// Edges resolved from `[[wikilinks]]` and frontmatter `sources` into the
+    /// `links` table, which feeds the bounded in-degree boost.
+    pub links_resolved: usize,
     /// Why the embedding pass did not run, when it was skipped on purpose: it
     /// would have exceeded [`EmbedPass::max_pending`].
     pub embed_skipped: Option<String>,
@@ -321,6 +324,31 @@ pub fn index_collection(plan: &IndexPlan<'_>) -> Result<IndexReport> {
         upsert_meta(&conn, "built_at", &now_iso())?;
     }
 
+    // Backfill `link_targets` from already-stored chunks on an index predating
+    // `links_rev`, then resolve the edge table once per run when anything
+    // changed or backfilled. Idle runs keep their existing edges in O(1).
+    let needs_links = report.indexed + report.updated + report.removed > 0
+        || get_meta(&conn, crate::backlink::LINKS_META).as_deref()
+            != Some(crate::backlink::LINKS_REV);
+    if needs_links {
+        // Once `link_targets` is up to date, mark `links_rev = "dirty"` before
+        // running `rebuild_links` so a transient failure (or crash) leaves a
+        // marker that the next idle run retries without re-scanning all chunks.
+        let res = crate::backlink::backfill_targets_if_needed(&conn).and_then(|_| {
+            upsert_meta(&conn, crate::backlink::LINKS_META, crate::backlink::LINKS_DIRTY)?;
+            crate::backlink::rebuild_links(&conn)
+        });
+        match res {
+            Ok(n) => report.links_resolved = n,
+            Err(e) => {
+                report.errors += 1;
+                report.first_error.get_or_insert(format!("links: {e:#}"));
+            }
+        }
+    } else {
+        report.links_resolved = crate::backlink::count_links(&conn);
+    }
+
     // Record the revision once the whole pass completed. A document that could
     // never be indexed (non-UTF-8 bytes, no permission, over the size cap) must
     // not block it: gated on "no errors at all", one such file would keep
@@ -569,6 +597,17 @@ fn write_document(
         }
     }
 
+    // Link edges are derived from text the writer already holds, so recording
+    // them costs no provider call and invalidates no vector. Only the raw targets
+    // are stored here; resolving them needs the full document set and happens
+    // once per index run (`rebuild_links`).
+    let mut body = String::with_capacity(doc.body.len());
+    for chunk in &chunks {
+        body.push_str(&chunk.text);
+        body.push('\n');
+    }
+    crate::backlink::write_document_targets(&tx, &doc.path, &body, &meta_json)?;
+
     tx.commit()?;
     Ok((written, reused))
 }
@@ -781,6 +820,16 @@ fn delete_document(conn: &Connection, path: &str) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
     delete_chunk_rows(&tx, path)?;
     tx.execute("UPDATE docs SET active = 0 WHERE path = ?1", [path])?;
+    // A retired note must not keep emitting edges: its outbound links were
+    // evidence about the corpus, and the note is no longer part of it. Before
+    // link extraction ever ran the table does not exist, and there is nothing
+    // to clean up — that is the only case where the delete may fail.
+    if let Err(e) = tx.execute("DELETE FROM link_targets WHERE src_path = ?1", [path]) {
+        if !e.to_string().contains("no such table") {
+            return Err(anyhow::Error::new(e))
+                .with_context(|| format!("delete link targets of {path}"));
+        }
+    }
     tx.commit()?;
     Ok(())
 }

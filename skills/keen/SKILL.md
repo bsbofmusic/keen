@@ -23,8 +23,18 @@ Reach for `keen` when the user remembers the *meaning* but not the *wording*:
 
 Use `keen_search` (MCP) or `keen search --query …` (CLI). Useful arguments:
 
+- Query operators (on by default via `query_operators`): `"exact phrase"` requires
+  verbatim wording across both BM25F and the vector arm (pure quoted phrases
+  keep `alpha = 0.0`), and `-term` / `-"excluded phrase"` drops chunks matching
+  that term in path, title, heading, body, or frontmatter tags (≤ 16 exclusions).
+- `mode`: `"hybrid"` (default) or `"lexical"` (pure BM25F: zero embedding and
+  zero rerank calls, fast offline fallback; cannot be combined with `rerank: true`).
+- `full_blood`: override `[search].full_blood` (default `true`) for one call
+  (`--full-blood on|off` on CLI); when `true`, forces every wired mechanism on
+  without inventing an unconfigured provider.
 - `lex: ["cash flow", "资金周转"]` (≤ 8): your own synonyms, translations or
-  spellings; each runs as an extra BM25F sub-query and joins the fusion.
+  spellings; each runs as an extra BM25F sub-query and joins the fusion (configured
+  `[synonyms].groups` also expand through this same damped channel).
 - `filter`: `path startswith 'concepts/'`, `status == 'stable'`,
   `type == 'concept'`, `started_at startswith '2026-11'`, `tag == 'rust'`,
   `has:created`. Any frontmatter key `keen_metadata` lists is filterable; the
@@ -45,7 +55,7 @@ you removed from the config. Fix a failed call; do not retry it unchanged.
 | intent | route | why not keen |
 |---|---|---|
 | exact string, path, code identifier, symbol | `rg`, or `iwe_find --lexical QUERY` (route `/mcp/memory`) | you already know the bytes; grep is exact and instant |
-| graph / structure / "who links here" / backlinks / orphans | `/mcp/memory` → `iwe_retrieve`, `iwe_find`, `iwe_tree` | keen stores text, not the link graph |
+| graph / structure / "who links here" / backlinks / orphans | `/mcp/memory` → `iwe_retrieve`, `iwe_find`, `iwe_tree` | keen uses in-degree only as a bounded +0.05 ranking tiebreaker, not for graph traversal |
 | verbatim past conversation or tool output | `/mcp/sessions` → `search_content` (also `search_sessions`, `get_messages`) | keen indexes vault notes, not the session archive |
 | which frontmatter fields exist / value distribution | `keen_metadata` (`collection:` required, optional `key`) | discovery, not retrieval |
 | you need an exact quotation | `/mcp/sessions` `search_content` or `keen_get` on a known chunk | a snippet is a window, not a citation |
@@ -73,7 +83,7 @@ because they are pure engineering.
 | model | `collection.recency_half_life_days` | off | the corpus is notes, not books |
 | model | `reranker.enabled` | off | ~0.4–1.4 s is affordable and ordering matters |
 | model | `reranker.endpoint_path` | `/rerank` | the vendor spells it differently (DashScope: `/reranks`) |
-| mechanics | per-collection DB, content addressing, shared prefilter, breadcrumbs, BM25F, CJK tokens, convex fusion, MMR/quota/dedup | on | leave alone; `keen status` shows the effective values |
+| mechanics | `full_blood` master switch + per-mechanism switches (`backlink_boost`, `query_operators`, `[synonyms]`, proximity, autocut, MMR/quota/dedup, BM25F, CJK tokens) | on (`full_blood = true`) | leave alone; `keen status` shows the resolved `switches[]` table; set `full_blood = false` to tune sub-switches individually |
 
 ## Three states
 

@@ -189,10 +189,31 @@ pub fn match_exprs_tiered(query: &str) -> ((Option<String>, Option<String>), Opt
 pub fn match_exprs_tiered_with_pairs(
     query: &str,
 ) -> (((Option<String>, Option<String>), Option<String>), Option<Vec<String>>) {
+    match_exprs_tiered_with_pairs_and_opts(query, TokenizeOptions::default())
+}
+
+/// [`match_exprs_tiered`] with explicit tokenizer options.
+///
+/// The `identifier_split` switch is applied here rather than at index time
+/// because the index always stores both forms: turning it off must stop the
+/// *query* from widening to subwords, and must not require a reindex to be
+/// honest about it.
+pub fn match_exprs_tiered_with_opts(
+    query: &str,
+    opts: TokenizeOptions,
+) -> ((Option<String>, Option<String>), Option<String>) {
+    match_exprs_tiered_with_pairs_and_opts(query, opts).0
+}
+
+/// [`match_exprs_tiered_with_pairs`] with explicit tokenizer options.
+pub fn match_exprs_tiered_with_pairs_and_opts(
+    query: &str,
+    opts: TokenizeOptions,
+) -> (((Option<String>, Option<String>), Option<String>), Option<Vec<String>>) {
     let mut phrases: Vec<String> = Vec::new();
     let mut segments: Vec<String> = Vec::new();
     for seg in query.split_whitespace() {
-        let toks = index_text(seg);
+        let toks = index_text_with(seg, opts);
         if toks.is_empty() {
             continue;
         }

@@ -13,8 +13,30 @@ use crate::config::{Collection, Config};
 use crate::model::Mechanism;
 
 /// Build the global (non-collection) half of the report.
+///
+/// Every switchable mechanism is reported at its *effective* value from
+/// [`crate::switches::Switches`], so `keen status` never disagrees with what
+/// `Engine::search` actually executes.
 pub fn global(cfg: &Config) -> Vec<Mechanism> {
+    let sw = crate::switches::Switches::resolve(cfg, None, crate::switches::Mode::Hybrid);
     let mut out = Vec::new();
+
+    out.push(Mechanism {
+        name: "full_blood".into(),
+        layer: "default-on".into(),
+        enabled: sw.full_blood,
+        value: if sw.full_blood {
+            let overridden = sw.overridden_names();
+            if overridden.is_empty() {
+                "on (all wired mechanisms active)".into()
+            } else {
+                format!("on (overriding: {})", overridden.join(", "))
+            }
+        } else {
+            "off (individual sub-switches govern)".into()
+        },
+        note: "master switch: forces every available mechanism on without inventing credentials; turn off to tune individual sub-switches".into(),
+    });
 
     out.push(Mechanism {
         name: "bm25f".into(),
@@ -88,24 +110,24 @@ pub fn global(cfg: &Config) -> Vec<Mechanism> {
     out.push(Mechanism {
         name: "mmr".into(),
         layer: "default-on".into(),
-        enabled: true,
-        value: format!("lambda={}", cfg.search.mmr_lambda),
+        enabled: sw.mmr,
+        value: if sw.mmr { format!("lambda={}", cfg.search.mmr_lambda) } else { "off (pure relevance order)".into() },
         note: "re-orders survivors so one file cannot monopolize the window".into(),
     });
 
     out.push(Mechanism {
         name: "per_document_quota".into(),
         layer: "default-on".into(),
-        enabled: cfg.search.max_per_path > 0,
-        value: if cfg.search.max_per_path == 0 { "disabled".into() } else { format!("max {} chunks/file", cfg.search.max_per_path) },
+        enabled: sw.per_document_quota,
+        value: if sw.per_document_quota { format!("max {} chunks/file", cfg.search.max_per_path) } else { "disabled".into() },
         note: "a 1 MiB transcript yields hundreds of chunks; without a cap it fills every slot".into(),
     });
 
     out.push(Mechanism {
         name: "adjacent_dedup".into(),
         layer: "default-on".into(),
-        enabled: cfg.search.dedup_adjacent,
-        value: if cfg.search.dedup_adjacent { "on".into() } else { "off".into() },
+        enabled: sw.dedup_adjacent,
+        value: if sw.dedup_adjacent { "on".into() } else { "off".into() },
         note: "drops a chunk whose line range touches an already-kept chunk from the same file".into(),
     });
 
@@ -120,24 +142,28 @@ pub fn global(cfg: &Config) -> Vec<Mechanism> {
     out.push(Mechanism {
         name: "neighbour_readback".into(),
         layer: "default-on".into(),
-        enabled: cfg.search.context_chunks > 0,
-        value: format!("{} neighbour chunk(s)", cfg.search.context_chunks),
+        enabled: sw.neighbour_readback && cfg.search.context_chunks > 0,
+        value: if sw.neighbour_readback { format!("{} neighbour chunk(s)", cfg.search.context_chunks) } else { "off".into() },
         note: "recovers sentences cut at a chunk boundary".into(),
     });
 
     out.push(Mechanism {
         name: "identifier_split".into(),
         layer: "default-on".into(),
-        enabled: cfg.search.identifier_split,
-        value: if cfg.search.identifier_split { "snake_case/camelCase/kebab-case -> parts + whole".into() } else { "off (whole identifiers only)".into() },
+        enabled: sw.identifier_split,
+        value: if sw.identifier_split { "snake_case/camelCase/kebab-case -> parts + whole".into() } else { "off (whole identifiers only)".into() },
         note: "searching `bypass` must find `margin_bypass`; the full identifier is kept too".into(),
     });
 
     out.push(Mechanism {
         name: "cjk_long_query_fallback".into(),
         layer: "default-on".into(),
-        enabled: true,
-        value: "tier 3: character bigrams, rarest-first widening, only when tiers 1-2 return zero".into(),
+        enabled: sw.cjk_long_query_fallback,
+        value: if sw.cjk_long_query_fallback {
+            "tier 3: character bigrams, rarest-first widening, only when tiers 1-2 return zero".into()
+        } else {
+            "off".into()
+        },
         note: "an unspaced Chinese sentence is one phrase; without this it matches nothing. \
                Pair document frequencies come from the FTS index, so the widening stops before \
                BM25-scoring tens of thousands of rows that match one common bigram".into(),
@@ -146,16 +172,36 @@ pub fn global(cfg: &Config) -> Vec<Mechanism> {
     out.push(Mechanism {
         name: "proximity_boost".into(),
         layer: "default-on".into(),
-        enabled: cfg.search.proximity_boost,
-        value: if cfg.search.proximity_boost { format!("FTS5 NEAR(.., 10), cap +{}", crate::proximity::MAX_PROXIMITY_BOOST) } else { "off".into() },
+        enabled: sw.proximity_boost,
+        value: if sw.proximity_boost { format!("FTS5 NEAR(.., 10), cap +{}", crate::proximity::MAX_PROXIMITY_BOOST) } else { "off".into() },
         note: "promotes passages where the query terms sit close together; can never drop a result".into(),
+    });
+
+    out.push(Mechanism {
+        name: "backlink_boost".into(),
+        layer: "default-on".into(),
+        enabled: sw.backlink_boost,
+        value: if sw.backlink_boost {
+            format!("wikilinks + sources in-degree, log-damped cap +{}", crate::backlink::MAX_BOOST)
+        } else {
+            "off".into()
+        },
+        note: "tiebreaker bonus for structural notes linked by other documents; zero re-embedding cost".into(),
+    });
+
+    out.push(Mechanism {
+        name: "query_operators".into(),
+        layer: "default-on".into(),
+        enabled: sw.query_operators,
+        value: if sw.query_operators { "\"exact phrase\" and -exclusion on both arms".into() } else { "off (literal queries)".into() },
+        note: "enforces quoted phrases and exclusions in FTS5 and as a post-filter on vector hits".into(),
     });
 
     out.push(Mechanism {
         name: "autocut".into(),
         layer: "default-on".into(),
-        enabled: cfg.search.autocut_enabled,
-        value: if cfg.search.autocut_enabled {
+        enabled: sw.autocut,
+        value: if sw.autocut {
             format!("cut at the largest drop >= {} (min keep {})", cfg.search.autocut_ratio, cfg.search.autocut_min_keep)
         } else {
             "off (always fill to limit)".into()
@@ -166,8 +212,8 @@ pub fn global(cfg: &Config) -> Vec<Mechanism> {
     out.push(Mechanism {
         name: "off_topic_signal".into(),
         layer: "configured".into(),
-        enabled: cfg.provider.off_topic.enabled && cfg.vectors_enabled(),
-        value: if cfg.provider.off_topic.enabled {
+        enabled: sw.off_topic_signal,
+        value: if sw.off_topic_signal {
             format!("high>={}, low<{}", cfg.provider.off_topic.high, cfg.provider.off_topic.low)
         } else {
             "off".into()
@@ -179,7 +225,7 @@ pub fn global(cfg: &Config) -> Vec<Mechanism> {
         name: "business_date_recency".into(),
         layer: "default-on".into(),
         enabled: true,
-        value: "frontmatter.date -> path date -> frontmatter.updated -> mtime".into(),
+        value: "frontmatter.date -> started_at -> created -> path date -> frontmatter.updated -> mtime".into(),
         note: "a bulk re-clean rewrites old files with a fresh mtime; decaying on mtime would \
                make a 2022 chat tie with a 2026 one. The resolved source is reported per hit".into(),
     });
@@ -187,8 +233,12 @@ pub fn global(cfg: &Config) -> Vec<Mechanism> {
     out.push(Mechanism {
         name: "off_topic_lexical_grounding".into(),
         layer: "default-on".into(),
-        enabled: cfg.provider.off_topic.enabled,
-        value: "no lexical support -> band `low` regardless of cosine".into(),
+        enabled: sw.off_topic_lexical_grounding,
+        value: if sw.off_topic_lexical_grounding {
+            "no lexical support -> band `low` regardless of cosine".into()
+        } else {
+            "off".into()
+        },
         note: "a vector arm always returns k neighbours; cosine alone cannot separate \
                `best passage` from `least unrelated passage`".into(),
     });
@@ -196,13 +246,27 @@ pub fn global(cfg: &Config) -> Vec<Mechanism> {
     out.push(Mechanism {
         name: "query_embedding_cache".into(),
         layer: "default-on".into(),
-        enabled: cfg.search.query_cache_enabled && cfg.vectors_enabled(),
-        value: if cfg.search.query_cache_enabled {
+        enabled: sw.query_cache,
+        value: if sw.query_cache {
             format!("{} entries in <index_dir>/query_cache.db", cfg.search.query_cache_max_entries)
         } else {
             "off".into()
         },
         note: "keyed on provider|endpoint|model|dims|instruction-state|query, so switching models, servers or the query instruction cannot serve a stale vector".into(),
+    });
+
+    out.push(Mechanism {
+        name: "synonyms".into(),
+        layer: "configured".into(),
+        enabled: sw.synonyms,
+        value: if sw.synonyms {
+            format!("{} synonym group(s)", cfg.synonyms.groups.len())
+        } else if cfg.synonyms.groups.is_empty() {
+            "off (no groups configured)".into()
+        } else {
+            "off".into()
+        },
+        note: "config-driven synonym groups injected into the damped lex-hint channel".into(),
     });
 
     out.push(Mechanism {
@@ -262,8 +326,8 @@ pub fn global(cfg: &Config) -> Vec<Mechanism> {
     out.push(Mechanism {
         name: "rerank".into(),
         layer: "configured".into(),
-        enabled: cfg.reranker.enabled,
-        value: if cfg.reranker.enabled {
+        enabled: sw.rerank,
+        value: if sw.rerank {
             format!("{} @ {}{}", cfg.reranker.model, cfg.reranker.base_url, cfg.reranker.endpoint_path)
         } else {
             "off".into()
@@ -274,8 +338,8 @@ pub fn global(cfg: &Config) -> Vec<Mechanism> {
     out.push(Mechanism {
         name: "margin_bypass".into(),
         layer: "configured".into(),
-        enabled: cfg.reranker.margin_bypass.enabled && cfg.reranker.enabled,
-        value: if cfg.reranker.margin_bypass.enabled {
+        enabled: sw.margin_bypass,
+        value: if sw.margin_bypass {
             format!("margin={}, floor={}", cfg.reranker.margin_bypass.margin, cfg.reranker.margin_bypass.floor)
         } else {
             "off".into()
@@ -314,12 +378,13 @@ pub struct Capability {
 }
 
 pub fn capabilities(cfg: &Config, index_dir: &std::path::Path) -> Vec<Capability> {
+    let sw = crate::switches::Switches::resolve(cfg, None, crate::switches::Mode::Hybrid);
     let mut out = vec![Capability {
         name: "bm25f",
         state: "on",
         detail: "SQLite FTS5, always available".into(),
     }];
-    out.push(if !cfg.vectors_enabled() {
+    out.push(if !sw.vectors {
         Capability { name: "vectors", state: "off", detail: "provider.kind = none: pure BM25F".into() }
     } else {
         match crate::provider::Embedder::from_config(cfg) {
@@ -336,10 +401,10 @@ pub fn capabilities(cfg: &Config, index_dir: &std::path::Path) -> Vec<Capability
             },
         }
     });
-    out.push(if !cfg.reranker.enabled {
-        Capability { name: "reranker", state: "off", detail: "reranker.enabled = false".into() }
+    out.push(if !sw.rerank {
+        Capability { name: "reranker", state: "off", detail: "reranker off or unconfigured".into() }
     } else {
-        match crate::provider::RerankerClient::from_config(cfg) {
+        match crate::provider::RerankerClient::from_config_forced(cfg, true) {
             Ok(Some(_)) => Capability {
                 name: "reranker",
                 state: "on",
@@ -353,8 +418,16 @@ pub fn capabilities(cfg: &Config, index_dir: &std::path::Path) -> Vec<Capability
             },
         }
     });
-    out.push(if !cfg.search.query_cache_enabled {
-        Capability { name: "query_cache", state: "off", detail: "search.query_cache_enabled = false".into() }
+    out.push(if !sw.query_cache {
+        Capability {
+            name: "query_cache",
+            state: "off",
+            detail: if !cfg.search.query_cache_enabled {
+                "search.query_cache_enabled = false".into()
+            } else {
+                "vectors disabled: there is no query embedding to cache".into()
+            },
+        }
     } else {
         match crate::qcache::QueryCache::check(&index_dir.join("query_cache.db")) {
             Ok(()) => Capability {
@@ -423,6 +496,7 @@ mod tests {
 kind = "none"
 
 [search]
+full_blood = false
 mmr_lambda = 0.5
 max_per_path = 1
 dedup_adjacent = false

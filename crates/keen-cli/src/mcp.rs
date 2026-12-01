@@ -204,6 +204,10 @@ struct SearchArgs {
     /// Optional explicit lexical sub-queries (caller-supplied query expansion: synonyms, translations, spellings). Each runs as its own BM25F query.
     #[schemars(length(max = MAX_LEX_HINTS))]
     lex: Option<Vec<String>>,
+    /// Retrieval mode: `hybrid` (default: BM25F + vector + rerank) or `lexical` (pure BM25F: no query embedding, no rerank).
+    mode: Option<String>,
+    /// Per-call override of `[search].full_blood`. `true` turns on every wired mechanism; `false` lets individual sub-switches govern.
+    full_blood: Option<bool>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -322,6 +326,13 @@ fn search(cfg: &Config, index_dir: &PathBuf, a: SearchArgs) -> Result<Value> {
     let context_chunks = a.context_chunks.unwrap_or(cfg.search.context_chunks);
     let min_score = a.min_score.unwrap_or(cfg.search.min_score);
     let lex_hints = a.lex.unwrap_or_default();
+    let mode = match a.mode.as_deref() {
+        Some(raw) => keen_core::switches::Mode::parse(raw).map_err(|e| bad(format!("{e:#}")))?,
+        None => keen_core::switches::Mode::Hybrid,
+    };
+    if mode == keen_core::switches::Mode::Lexical && a.rerank == Some(true) {
+        return Err(bad("mode `lexical` cannot be combined with rerank = true"));
+    }
     helpers::validate_search(limit, context_chunks, min_score, &lex_hints).map_err(|e| bad(format!("{e:#}")))?;
     let response = Engine::new(cfg, index_dir.clone()).search(&SearchRequest {
         query: &query,
@@ -333,6 +344,8 @@ fn search(cfg: &Config, index_dir: &PathBuf, a: SearchArgs) -> Result<Value> {
         rerank: a.rerank,
         explain: a.explain.unwrap_or(false),
         lex_hints,
+        mode,
+        full_blood: a.full_blood,
     })?;
     Ok(serde_json::to_value(&response)?)
 }
@@ -351,11 +364,14 @@ fn get(cfg: &Config, index_dir: &PathBuf, a: GetArgs) -> Result<Value> {
 fn status(cfg: &Config, index_dir: &PathBuf) -> Result<Value> {
     let engine = Engine::new(cfg, index_dir.clone());
     let stats = engine.status();
+    let sw = keen_core::switches::Switches::resolve(cfg, None, keen_core::switches::Mode::Hybrid);
     Ok(json!({
         "ok": true,
         "index_dir": index_dir.display().to_string(),
+        "full_blood": sw.full_blood,
         "vectors_enabled": cfg.vectors_enabled(),
-        "reranker_enabled": cfg.reranker.enabled,
+        "reranker_enabled": sw.rerank,
+        "switches": sw.states,
         "mechanisms": keen_core::mechanisms::global(cfg),
         "capabilities": keen_core::mechanisms::capabilities(cfg, index_dir),
         "collections": keen_core::mechanisms::collections(cfg, &stats),

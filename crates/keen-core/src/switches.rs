@@ -1,0 +1,384 @@
+//! Resolution of every behavioural switch into its *effective* value.
+//!
+//! There are three inputs and one output. The inputs are the config file's
+//! individual switches, the `full_blood` master switch, and the per-call
+//! `--mode`. The output is one struct that the engine reads instead of reading
+//! `cfg.search.*` directly — because a switch with two readers is a switch with
+//! two meanings eventually.
+//!
+//! The rules, in order:
+//!
+//! 1. **`mode = lexical`** turns the vector arm off. It is a promise about the
+//!    *work done*, not about the ranking: a caller asking for lexical wants a BM25F
+//!    answer with no embedding call, no rerank call and no provider latency. If it
+//!    silently still embedded the query, `--mode lexical` would be a ranking
+//!    preference that costs money, which is the opposite of its purpose.
+//! 2. **`full_blood = true`** turns on every mechanism that *can* run, ignoring
+//!    the sub-switch. This is the "null config" answer: a fresh install with no
+//!    tuning should use everything the box is wired for.
+//! 3. Otherwise each mechanism follows its own switch.
+//!
+//! The one thing `full_blood` cannot do is conjure a credential. A vector arm with
+//! no provider, or a reranker with no key, resolves to *unavailable*, not *on*:
+//! the search still answers from BM25F and reports why. "Full blood" means "use
+//! everything that is actually connected", never "pretend the rest is".
+
+use crate::config::Config;
+
+/// Per-call retrieval mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mode {
+    /// BM25F + vector + rerank, as configured.
+    #[default]
+    Hybrid,
+    /// Pure BM25F: no query embedding, no rerank. For exact lookups and A/B.
+    Lexical,
+}
+
+impl Mode {
+    pub fn parse(raw: &str) -> anyhow::Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "hybrid" => Ok(Mode::Hybrid),
+            "lexical" | "lex" | "bm25" => Ok(Mode::Lexical),
+            other => anyhow::bail!(
+                "unknown mode `{other}`: expected `hybrid` or `lexical`"
+            ),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Mode::Hybrid => "hybrid",
+            Mode::Lexical => "lexical",
+        }
+    }
+}
+
+/// One switch: what the file said, what actually runs, and why they differ.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SwitchState {
+    pub name: &'static str,
+    /// The value written in the config (or the built-in default).
+    pub configured: bool,
+    /// The value the engine will use for this request.
+    pub effective: bool,
+    /// `true` when `full_blood` (or `--mode`) changed the answer.
+    pub overridden: bool,
+    /// `false` when the mechanism is switched on but cannot run: no provider, no
+    /// key, no reranker endpoint. `effective` is `false` in that case, and the
+    /// reason belongs to the caller's notes, not here.
+    pub available: bool,
+}
+
+impl SwitchState {
+    fn new(name: &'static str, configured: bool, available: bool, full: bool, mode_off: bool) -> Self {
+        let effective = available && !mode_off && (full || configured);
+        SwitchState {
+            name,
+            configured,
+            effective,
+            overridden: effective != configured,
+            available,
+        }
+    }
+}
+
+/// The resolved switches for one request.
+#[derive(Debug, Clone)]
+pub struct Switches {
+    pub full_blood: bool,
+    pub mode: Mode,
+    pub states: Vec<SwitchState>,
+
+    pub vectors: bool,
+    pub rerank: bool,
+    pub margin_bypass: bool,
+    pub query_cache: bool,
+    pub proximity_boost: bool,
+    pub autocut: bool,
+    pub mmr: bool,
+    pub per_document_quota: bool,
+    pub dedup_adjacent: bool,
+    pub identifier_split: bool,
+    pub cjk_long_query_fallback: bool,
+    pub off_topic_signal: bool,
+    pub off_topic_lexical_grounding: bool,
+    pub neighbour_readback: bool,
+    pub backlink_boost: bool,
+    pub query_operators: bool,
+    pub synonyms: bool,
+}
+
+impl Switches {
+    /// Resolve for one request.
+    ///
+    /// `full_blood` overrides the config's master switch for this call only
+    /// (`--full-blood` / `--no-full-blood`); `mode` overrides the vector arm.
+    pub fn resolve(cfg: &Config, full_blood: Option<bool>, mode: Mode) -> Self {
+        let full = full_blood.unwrap_or(cfg.search.full_blood);
+        let s = &cfg.search;
+        // `--mode lexical` is a per-call scope, not a config edit: it must not
+        // leak into `status` or the next request.
+        let lexical = mode == Mode::Lexical;
+        let vec_configured = cfg.provider.kind != "none";
+        let vec_available = cfg.vectors_enabled();
+        let rerank_available = !cfg.reranker.base_url.trim().is_empty()
+            && !cfg.reranker.model.trim().is_empty();
+        let syn_available = !cfg.synonyms.groups.is_empty();
+
+        let mut states = Vec::new();
+        let mut push = |name, configured, available, mode_off: bool| {
+            let st = SwitchState::new(name, configured, available, full, mode_off);
+            states.push(st.clone());
+            st.effective
+        };
+
+        let vectors = push("vectors", vec_configured, vec_available, lexical);
+        let rerank = push("rerank", cfg.reranker.enabled, rerank_available, lexical);
+        let margin_bypass = push(
+            "margin_bypass",
+            cfg.reranker.enabled && cfg.reranker.margin_bypass.enabled,
+            rerank_available,
+            lexical,
+        );
+        let query_cache = push(
+            "query_cache",
+            vec_configured && s.query_cache_enabled,
+            vec_available,
+            lexical,
+        );
+        let proximity_boost = push("proximity_boost", s.proximity_boost, true, false);
+        let autocut = push("autocut", s.autocut_enabled, true, false);
+        // A quota of 0 means "no cap" whatever the switch says: the number is the
+        // dynamic parameter and 0 is its documented off value.
+        let per_document_quota = push(
+            "per_document_quota",
+            s.per_document_quota && s.max_per_path > 0,
+            s.max_per_path > 0,
+            false,
+        );
+        let mmr = push("mmr", s.mmr, true, false);
+        let dedup_adjacent = push("adjacent_dedup", s.dedup_adjacent, true, false);
+        let identifier_split = push("identifier_split", s.identifier_split, true, false);
+        let cjk_long_query_fallback =
+            push("cjk_long_query_fallback", s.cjk_long_query_fallback, true, false);
+        // The off-topic band is read off the vector arm; without vectors there is
+        // no absolute similarity to band.
+        let off_topic_signal = push(
+            "off_topic_signal",
+            vec_configured && s.off_topic_signal && cfg.provider.off_topic.enabled,
+            vec_available,
+            lexical,
+        );
+        let off_topic_lexical_grounding = push(
+            "off_topic_lexical_grounding",
+            vec_configured
+                && s.off_topic_signal
+                && s.off_topic_lexical_grounding
+                && cfg.provider.off_topic.enabled,
+            vec_available && off_topic_signal,
+            lexical,
+        );
+        let neighbour_readback = push("neighbour_readback", s.neighbour_readback, true, false);
+        let backlink_boost = push("backlink_boost", s.backlink_boost, true, false);
+        let query_operators = push("query_operators", s.query_operators, true, false);
+        let synonyms = push("synonyms", cfg.synonyms.enabled && syn_available, syn_available, false);
+
+        Switches {
+            full_blood: full,
+            mode,
+            states,
+            vectors,
+            rerank,
+            margin_bypass,
+            query_cache,
+            proximity_boost,
+            autocut,
+            mmr,
+            per_document_quota,
+            dedup_adjacent,
+            identifier_split,
+            cjk_long_query_fallback,
+            off_topic_signal,
+            off_topic_lexical_grounding,
+            neighbour_readback,
+            backlink_boost,
+            query_operators,
+            synonyms,
+        }
+    }
+
+    /// Switches that `full_blood` turned on against the config's wishes. Reported
+    /// once per run so "I turned that off" has an auditable answer.
+    pub fn overridden_names(&self) -> Vec<&'static str> {
+        self.states
+            .iter()
+            .filter(|s| s.overridden && s.effective)
+            .map(|s| s.name)
+            .collect()
+    }
+
+    /// Switches that are switched on but cannot run (no credential, no endpoint).
+    pub fn unavailable_names(&self) -> Vec<&'static str> {
+        self.states
+            .iter()
+            .filter(|s| !s.available && s.configured)
+            .map(|s| s.name)
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    fn cfg(toml: &str) -> Config {
+        toml::from_str(toml).expect("test config parses")
+    }
+
+    const OFFLINE: &str = "[provider]\nkind = \"none\"\n";
+    const WIRED: &str = r#"
+[provider]
+kind = "openai-compatible"
+base_url = "https://example.invalid/v1"
+model = "m"
+native_dims = 8
+
+[reranker]
+enabled = true
+base_url = "https://example.invalid/v1"
+model = "r"
+"#;
+
+    #[test]
+    fn full_blood_defaults_on_and_forces_every_configured_mechanism() {
+        let c = cfg(&format!("{WIRED}\n[search]\nautocut_enabled = false\nmmr = false\nproximity_boost = 0\n"));
+        assert!(c.search.full_blood, "full_blood defaults to true");
+        let sw = Switches::resolve(&c, None, Mode::Hybrid);
+        assert!(sw.autocut, "full_blood overrides autocut_enabled = false");
+        assert!(sw.mmr, "full_blood overrides mmr = false");
+        assert!(sw.proximity_boost, "full_blood overrides proximity_boost = 0");
+        assert!(sw.rerank && sw.vectors);
+        let names = sw.overridden_names();
+        assert!(names.contains(&"autocut") && names.contains(&"mmr"), "{names:?}");
+    }
+
+    #[test]
+    fn full_blood_off_hands_control_back_to_the_sub_switches() {
+        let c = cfg(&format!(
+            "{WIRED}\n[search]\nfull_blood = false\nautocut_enabled = false\nmmr = 0\ndedup_adjacent = true\n"
+        ));
+        let sw = Switches::resolve(&c, None, Mode::Hybrid);
+        assert!(!sw.autocut, "an explicit sub-switch off must be honoured");
+        assert!(!sw.mmr);
+        assert!(sw.dedup_adjacent, "a sub-switch left on stays on");
+        assert!(sw.rerank, "reranker.enabled = true is its own switch");
+        assert!(sw.overridden_names().is_empty(), "nothing overridden in this mode");
+    }
+
+    #[test]
+    fn full_blood_cannot_conjure_a_provider() {
+        let c = cfg(OFFLINE);
+        let sw = Switches::resolve(&c, None, Mode::Hybrid);
+        assert!(sw.full_blood);
+        assert!(!sw.vectors, "no provider, so no vector arm");
+        assert!(!sw.states.iter().any(|s| s.name == "vectors" && s.effective));
+        let vectors = sw.states.iter().find(|s| s.name == "vectors").unwrap();
+        assert!(!vectors.available, "unavailable is reported in SwitchState");
+        // Offline mode is deliberate, not misconfigured: no noisy warning note.
+        assert!(sw.unavailable_names().is_empty(), "{:?}", sw.unavailable_names());
+    }
+
+    #[test]
+    fn full_blood_overrides_disabled_reranker_and_synonyms_when_wired() {
+        let c = cfg(r#"
+[provider]
+kind = "openai-compatible"
+base_url = "https://example.invalid/v1"
+model = "m"
+native_dims = 8
+
+[reranker]
+enabled = false
+base_url = "https://example.invalid/v1"
+model = "r"
+
+[synonyms]
+enabled = false
+groups = [["K8s", "Kubernetes"]]
+"#);
+        let sw = Switches::resolve(&c, None, Mode::Hybrid);
+        assert!(sw.rerank, "wired reranker turns on under full_blood");
+        assert!(sw.synonyms, "wired synonym groups turn on under full_blood");
+        let off = Switches::resolve(&c, Some(false), Mode::Hybrid);
+        assert!(!off.rerank && !off.synonyms, "with full_blood off, sub-switches win");
+    }
+
+    #[test]
+    fn a_misconfigured_provider_is_reported_unavailable() {
+        let c = cfg("[provider]\nkind = \"openai-compatible\"\nbase_url = \"https://example.invalid/v1\"\n");
+        let sw = Switches::resolve(&c, None, Mode::Hybrid);
+        assert!(!sw.vectors);
+        assert!(sw.unavailable_names().contains(&"vectors"));
+    }
+
+    #[test]
+    fn per_call_mode_lexical_skips_the_vector_and_rerank_arms() {
+        let c = cfg(WIRED);
+        let sw = Switches::resolve(&c, None, Mode::Lexical);
+        assert!(sw.full_blood);
+        assert!(!sw.vectors, "lexical mode must not embed the query");
+        assert!(!sw.rerank, "lexical mode must not call the reranker");
+        assert!(!sw.margin_bypass);
+        assert!(!sw.query_cache, "no query embedding means nothing to cache");
+        assert!(sw.autocut, "lexical mode still cuts, prunes and dedups");
+        assert!(sw.mmr && sw.proximity_boost && sw.backlink_boost);
+    }
+
+    #[test]
+    fn a_per_call_full_blood_override_does_not_touch_the_config() {
+        let c = cfg(&format!("{WIRED}\n[search]\nfull_blood = false\nautocut_enabled = false\n"));
+        let off = Switches::resolve(&c, None, Mode::Hybrid);
+        assert!(!off.autocut);
+        let on = Switches::resolve(&c, Some(true), Mode::Hybrid);
+        assert!(on.autocut, "--full-blood overrides for this call");
+        // The config value is unchanged, so the next call is back to its own rules.
+        let again = Switches::resolve(&c, None, Mode::Hybrid);
+        assert!(!again.autocut);
+        assert!(!c.search.full_blood);
+    }
+
+    #[test]
+    fn a_switched_on_mechanism_with_no_endpoint_is_unavailable_not_silent() {
+        let c = cfg("[provider]\nkind = \"openai-compatible\"\nmodel = \"m\"\n\n[reranker]\nenabled = true\n");
+        let sw = Switches::resolve(&c, None, Mode::Hybrid);
+        assert!(!sw.rerank, "reranker.enabled with no base_url cannot run");
+        let r = sw.states.iter().find(|s| s.name == "rerank").unwrap();
+        assert!(r.configured && !r.available);
+        assert!(sw.unavailable_names().contains(&"rerank"));
+    }
+
+    #[test]
+    fn mode_parsing_rejects_nonsense() {
+        assert_eq!(Mode::parse("hybrid").unwrap(), Mode::Hybrid);
+        assert_eq!(Mode::parse(" LEXICAL ").unwrap(), Mode::Lexical);
+        assert_eq!(Mode::parse("bm25").unwrap(), Mode::Lexical);
+        let err = Mode::parse("semantic").unwrap_err().to_string();
+        assert!(err.contains("semantic") && err.contains("hybrid"), "{err}");
+    }
+
+    #[test]
+    fn lexical_grounding_follows_off_topic_signal_when_full_blood_is_off() {
+        let c = cfg(&format!(
+            "{WIRED}\n[search]\nfull_blood = false\noff_topic_signal = false\noff_topic_lexical_grounding = true\n"
+        ));
+        let sw = Switches::resolve(&c, None, Mode::Hybrid);
+        assert!(!sw.off_topic_signal);
+        assert!(
+            !sw.off_topic_lexical_grounding,
+            "lexical grounding cannot be effective when off_topic_signal is off"
+        );
+        assert!(!sw.unavailable_names().contains(&"off_topic_lexical_grounding"));
+    }
+}

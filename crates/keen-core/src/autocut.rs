@@ -69,8 +69,39 @@ pub fn off_topic_verdict(
     has_lexical_evidence: bool,
     cfg: &OffTopic,
 ) -> Option<Band> {
-    let band = off_topic_band(top_sim, cfg)?;
-    if !has_lexical_evidence && band != Band::Low {
+    if !cfg.enabled {
+        return None;
+    }
+    off_topic_verdict_with(top_sim, has_lexical_evidence, true, cfg)
+}
+
+/// [`off_topic_verdict`] with the grounding rule made optional.
+///
+/// `grounded` is the `off_topic_lexical_grounding` switch. When it is off, the
+/// band is the raw absolute-similarity band and a vector-only result set is
+/// reported as whatever the cosine measured. That is a legitimate setting for
+/// someone whose corpus is deliberately paraphrase-only (no shared vocabulary by
+/// construction), but it is not the default: for most corpora a vector arm that
+/// found no lexical support has found *nothing*, and calling that `high` is how
+/// a search engine starts answering questions the vault does not cover.
+pub fn off_topic_verdict_with(
+    top_sim: Option<f32>,
+    has_lexical_evidence: bool,
+    grounded: bool,
+    cfg: &OffTopic,
+) -> Option<Band> {
+    // Callers that invoke `_with` have already resolved the `off_topic_signal`
+    // switch (including `full_blood`), so honour the thresholds even when the
+    // raw `cfg.enabled` sub-switch was false.
+    let sim = top_sim?;
+    let band = if sim >= cfg.high {
+        Band::High
+    } else if sim >= cfg.low {
+        Band::Medium
+    } else {
+        Band::Low
+    };
+    if grounded && !has_lexical_evidence && band != Band::Low {
         // No token of the query occurs anywhere in the searched collections.
         return Some(Band::Low);
     }

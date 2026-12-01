@@ -1,4 +1,4 @@
-//! Configuration: two layers of switches.
+//! Configuration: two layers of switches, plus the master switch.
 //!
 //! **Model-dependent switches default OFF** (`mrl_dimensions`, `query_instruction`,
 //! `quantization`, `reranker`, `recency_half_life_days`) because their correct
@@ -7,11 +7,68 @@
 //! **Zero-model mechanics default ON** (per-collection SQLite, content-addressed
 //! dedup, metadata prefilter, breadcrumbs, BM25F, convex combination, MMR) because
 //! they are pure engineering and always help.
+//!
+//! **`full_blood` overrides both.** When it is on, every mechanism that *can* run
+//! on this box runs, ignoring the individual sub-switch's off state. What it
+//! cannot do is invent a credential: a provider with no key still degrades
+//! visibly (`vector_unavailable`, `degraded` in `doctor`) rather than failing the
+//! query. See [`crate::switches`] for the resolution rule.
+//!
+//! Every switch accepts `true`/`false` and the integers `1`/`0`, and so does
+//! `full_blood` — a config file written by a shell script should not need to
+//! know whether a value is a boolean or a number.
 
 use crate::chunk::Strategy;
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
+
+/// Deserialize a `bool` that is also allowed to be `1`/`0` or `"true"`/`"false"`.
+///
+/// TOML has a real boolean type, but configuration here is routinely generated
+/// from shell (`printf 'full_blood = %s\n' "$FLAG"`), environment templates and
+/// other languages' serializers, all of which happily emit `1`. Rejecting those
+/// would produce a parse error pointing at a line that looks correct.
+fn bool01<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
+    use serde::de::Error;
+    struct V;
+    impl serde::de::Visitor<'_> for V {
+        type Value = bool;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("true/false or 1/0")
+        }
+        fn visit_bool<E>(self, v: bool) -> std::result::Result<bool, E> {
+            Ok(v)
+        }
+        fn visit_i64<E: Error>(self, v: i64) -> std::result::Result<bool, E> {
+            match v {
+                0 => Ok(false),
+                1 => Ok(true),
+                other => Err(E::invalid_value(
+                    serde::de::Unexpected::Signed(other),
+                    &"0 or 1",
+                )),
+            }
+        }
+        fn visit_u64<E: Error>(self, v: u64) -> std::result::Result<bool, E> {
+            self.visit_i64(v as i64)
+        }
+        fn visit_str<E: Error>(self, v: &str) -> std::result::Result<bool, E> {
+            // An env-var template produces strings; accepting the obvious
+            // spellings costs nothing and removes a whole class of support
+            // question. Anything else is still a hard error.
+            match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "on" | "yes" => Ok(true),
+                "0" | "false" | "off" | "no" => Ok(false),
+                other => Err(E::invalid_value(
+                    serde::de::Unexpected::Str(other),
+                    &"true/false or 1/0",
+                )),
+            }
+        }
+    }
+    d.deserialize_any(V)
+}
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -22,6 +79,8 @@ pub struct Config {
     pub reranker: Reranker,
     #[serde(default)]
     pub search: SearchDefaults,
+    #[serde(default)]
+    pub synonyms: Synonyms,
     #[serde(default)]
     pub collections: Vec<Collection>,
 }
@@ -90,7 +149,7 @@ impl Default for Provider {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OffTopic {
-    #[serde(default = "d_true")]
+    #[serde(default = "d_true", deserialize_with = "bool01")]
     pub enabled: bool,
     /// Top-1 cosine similarity at or above this is `high`.
     #[serde(default = "d_off_high")]
@@ -112,7 +171,7 @@ fn d_off_low() -> f32 { 0.35 }
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct QueryInstruction {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "bool01")]
     pub enabled: bool,
     /// `{q}` is replaced with the raw query. Applied to queries only — never to
     /// documents, per the Qwen3-Embedding model card.
@@ -123,7 +182,7 @@ pub struct QueryInstruction {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Reranker {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "bool01")]
     pub enabled: bool,
     #[serde(default)]
     pub base_url: String,
@@ -163,7 +222,7 @@ impl Default for Reranker {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MarginBypass {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "bool01")]
     pub enabled: bool,
     /// Skip reranking when top1 - top2 >= margin on the normalized scale.
     #[serde(default = "d_margin")]
@@ -186,6 +245,15 @@ impl Default for MarginBypass {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SearchDefaults {
+    /// Master switch: turn every mechanism that *can* run on this box on,
+    /// ignoring the individual sub-switch's off state.
+    ///
+    /// It cannot invent a credential. A provider with no key, or no provider at
+    /// all, still degrades visibly instead of failing the query — "full blood"
+    /// means "use everything that is actually wired up", not "pretend the rest
+    /// is".
+    #[serde(default = "d_true", deserialize_with = "bool01")]
+    pub full_blood: bool,
     #[serde(default = "d_limit")]
     pub limit: usize,
     #[serde(default)]
@@ -195,22 +263,28 @@ pub struct SearchDefaults {
     /// MMR lambda: 1.0 = pure relevance, 0.0 = pure diversity.
     #[serde(default = "d_mmr")]
     pub mmr_lambda: f32,
-    /// Max surviving chunks per file. 0 disables the quota.
+    /// Re-order survivors so one file cannot monopolize the window.
+    #[serde(default = "d_true", deserialize_with = "bool01")]
+    pub mmr: bool,
+    /// Max surviving chunks per file. 0 disables the quota regardless of `quota`.
     #[serde(default = "d_max_per_path")]
     pub max_per_path: usize,
+    /// Enforce `max_per_path`.
+    #[serde(default = "d_true", deserialize_with = "bool01")]
+    pub per_document_quota: bool,
     /// Collapse a chunk whose line range touches an already-kept chunk from
     /// the same file.
-    #[serde(default = "d_true")]
+    #[serde(default = "d_true", deserialize_with = "bool01")]
     pub dedup_adjacent: bool,
     /// Split `snake_case` / `camelCase` / `kebab-case` identifiers into parts,
     /// keeping the whole identifier too.
-    #[serde(default = "d_true")]
+    #[serde(default = "d_true", deserialize_with = "bool01")]
     pub identifier_split: bool,
     /// Weight neighbouring query terms higher using FTS5 proximity.
-    #[serde(default = "d_true")]
+    #[serde(default = "d_true", deserialize_with = "bool01")]
     pub proximity_boost: bool,
     /// Cut the tail off at a sharp score cliff instead of padding to `limit`.
-    #[serde(default = "d_true")]
+    #[serde(default = "d_true", deserialize_with = "bool01")]
     pub autocut_enabled: bool,
     /// Relative drop that counts as a cliff (0.25 = next is 25% below this).
     #[serde(default = "d_autocut_ratio")]
@@ -220,10 +294,30 @@ pub struct SearchDefaults {
     pub autocut_min_keep: usize,
     /// Persist query embeddings in a small LRU database, outside the collection
     /// indexes.
-    #[serde(default = "d_true")]
+    #[serde(default = "d_true", deserialize_with = "bool01")]
     pub query_cache_enabled: bool,
     #[serde(default = "d_query_cache_entries")]
     pub query_cache_max_entries: usize,
+    /// Tier-3 character-bigram sweep for an unspaced CJK sentence whose phrase
+    /// form matches nothing.
+    #[serde(default = "d_true", deserialize_with = "bool01")]
+    pub cjk_long_query_fallback: bool,
+    /// Report the absolute-similarity band of the top vector hit.
+    #[serde(default = "d_true", deserialize_with = "bool01")]
+    pub off_topic_signal: bool,
+    /// Force band `low` when the keyword arm found nothing, whatever the cosine
+    /// says.
+    #[serde(default = "d_true", deserialize_with = "bool01")]
+    pub off_topic_lexical_grounding: bool,
+    /// Attach neighbouring chunks around each hit.
+    #[serde(default = "d_true", deserialize_with = "bool01")]
+    pub neighbour_readback: bool,
+    /// Weight documents that many notes link to (wikilink / `sources`).
+    #[serde(default = "d_true", deserialize_with = "bool01")]
+    pub backlink_boost: bool,
+    /// Honour `"exact phrase"` and `-excluded` query operators.
+    #[serde(default = "d_true", deserialize_with = "bool01")]
+    pub query_operators: bool,
 }
 
 fn d_autocut_ratio() -> f32 { 0.25 }
@@ -233,11 +327,14 @@ fn d_query_cache_entries() -> usize { 512 }
 impl Default for SearchDefaults {
     fn default() -> Self {
         Self {
+            full_blood: true,
             limit: 10,
             min_score: 0.0,
             context_chunks: 1,
             mmr_lambda: d_mmr(),
+            mmr: true,
             max_per_path: d_max_per_path(),
+            per_document_quota: true,
             dedup_adjacent: true,
             identifier_split: true,
             proximity_boost: true,
@@ -246,8 +343,102 @@ impl Default for SearchDefaults {
             autocut_min_keep: d_autocut_min(),
             query_cache_enabled: true,
             query_cache_max_entries: d_query_cache_entries(),
+            cjk_long_query_fallback: true,
+            off_topic_signal: true,
+            off_topic_lexical_grounding: true,
+            neighbour_readback: true,
+            backlink_boost: true,
+            query_operators: true,
         }
     }
+}
+
+/// A personal thesaurus for the `lex` expansion path.
+///
+/// `groups = [["K8s", "Kubernetes"], ["LRU", "least recently used"]]` — matching
+/// any member of a group injects the other members as lexical sub-queries. It is
+/// deliberately a config file, not a built-in list: a public binary that ships
+/// one person's acronyms is a binary that gets them wrong for everyone else, and
+/// the groups here are the ones that actually appear in *this* corpus.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Synonyms {
+    #[serde(default = "d_true", deserialize_with = "bool01")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub groups: Vec<Vec<String>>,
+}
+
+impl Default for Synonyms {
+    fn default() -> Self {
+        Self { enabled: true, groups: Vec::new() }
+    }
+}
+
+impl Synonyms {
+    /// The `lex` hints a query earns from the configured groups.
+    ///
+    /// A group matches on a case-insensitive substring of the query, because the
+    /// corpus never repeats a term exactly (`K8s` appears as `K8s cluster`,
+    /// `kubernetes` as `Kubernetes`). Hints are capped by
+    /// [`crate::search::MAX_LEX_HINTS`] downstream, so a query matching many
+    /// groups cannot turn into an unbounded number of BM25F passes.
+    pub fn hints_for(&self, query: &str) -> Vec<String> {
+        self.hints_for_with(query, true)
+    }
+
+    pub fn hints_for_with(&self, query: &str, enabled: bool) -> Vec<String> {
+        if !enabled || self.groups.is_empty() {
+            return Vec::new();
+        }
+        let q = query.to_lowercase();
+        let mut out: Vec<String> = Vec::new();
+        for group in &self.groups {
+            let members: Vec<&str> = group.iter().map(|m| m.trim()).filter(|m| !m.is_empty()).collect();
+            let hit = members.iter().any(|m| term_matches(&q, &m.to_lowercase()));
+            if !hit {
+                continue;
+            }
+            for m in members {
+                if term_matches(&q, &m.to_lowercase()) {
+                    // Already in the query: the query's own words are not a hint.
+                    continue;
+                }
+                if !out.iter().any(|e| e.eq_ignore_ascii_case(m)) {
+                    out.push(m.to_string());
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Does `needle` (already lowercased) appear in `haystack` (already lowercased)?
+///
+/// CJK terms match as substrings because Chinese prose has no spaces; pure-ASCII
+/// terms require non-alphanumeric boundaries so a short acronym like `go` does
+/// not match inside `good`.
+fn term_matches(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    if !needle.is_ascii() {
+        return haystack.contains(needle);
+    }
+    let bytes = haystack.as_bytes();
+    let nlen = needle.len();
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let pos = start + rel;
+        let end = pos + nlen;
+        let left_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -256,7 +447,7 @@ pub struct Collection {
     pub name: String,
     /// Absolute or `~`-relative vault subpath.
     pub path: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "bool01")]
     pub include_by_default: bool,
     /// `null`/absent keeps the model's native dimension.
     #[serde(default)]
@@ -271,17 +462,17 @@ pub struct Collection {
     pub include_prefixes: Vec<String>,
     #[serde(default)]
     pub exclude_prefixes: Vec<String>,
-    #[serde(default = "d_true")]
+    #[serde(default = "d_true", deserialize_with = "bool01")]
     pub latest_release_only: bool,
     /// Honour `.gitignore`, `.ignore` and `.keenignore` files found inside the
     /// collection root (never in a parent directory, never the global ones).
-    #[serde(default = "d_true")]
+    #[serde(default = "d_true", deserialize_with = "bool01")]
     pub respect_ignore: bool,
     /// Gitignore-style globs, relative to the collection root, whose matches
     /// are never indexed. They apply even when `respect_ignore = false`.
     #[serde(default)]
     pub exclude_globs: Vec<String>,
-    #[serde(default = "d_embed_true")]
+    #[serde(default = "d_embed_true", deserialize_with = "bool01")]
     pub embed: bool,
     /// `window` (default) or `markdown`. Chunk text is the key of every stored
     /// embedding: changing this on an indexed collection re-embeds the chunks
@@ -512,5 +703,13 @@ mrl_dimensions = 512
             let err = format!("{:#}", cfg.validate().unwrap_err());
             assert!(err.contains("collection `wiki`: exclude_globs"), "{bad}: {err}");
         }
+    }
+
+    #[test]
+    fn include_by_default_accepts_numeric_and_boolean_spellings() {
+        let on: Config = toml::from_str("[[collections]]\nname = \"a\"\npath = \"/a\"\ninclude_by_default = 1\n").unwrap();
+        assert!(on.collections[0].include_by_default);
+        let off: Config = toml::from_str("[[collections]]\nname = \"a\"\npath = \"/a\"\ninclude_by_default = 0\n").unwrap();
+        assert!(!off.collections[0].include_by_default);
     }
 }

@@ -272,8 +272,14 @@ struct RerankDatum {
 
 impl RerankerClient {
     pub fn from_config(cfg: &Config) -> Result<Option<Self>> {
+        Self::from_config_forced(cfg, cfg.reranker.enabled)
+    }
+
+    /// Build a reranker client with an explicit effective switch (for
+    /// `full_blood` or a per-call `--rerank on` when `reranker.enabled = false`).
+    pub fn from_config_forced(cfg: &Config, enabled: bool) -> Result<Option<Self>> {
         let r: &Reranker = &cfg.reranker;
-        if !r.enabled {
+        if !enabled {
             return Ok(None);
         }
         if r.base_url.trim().is_empty() || r.model.trim().is_empty() {
@@ -385,7 +391,8 @@ pub fn probe(cfg: &Config) -> Vec<(String, bool, String)> {
             "disabled (pure BM25F)".into()
         },
     ));
-    if cfg.reranker.enabled {
+    let sw = crate::switches::Switches::resolve(cfg, None, crate::switches::Mode::Hybrid);
+    if cfg.reranker.enabled || sw.rerank {
         let (ok, detail) = match read_key(cfg.reranker.api_key_file.as_deref()) {
             Ok(_) if cfg.reranker.base_url.trim().is_empty() || cfg.reranker.model.trim().is_empty() => {
                 (false, "enabled but base_url or model is empty".to_string())
@@ -517,5 +524,38 @@ endpoint_path = "/reranks"
         assert_eq!(normalize_path("reranks", "/rerank"), "/reranks");
         assert_eq!(normalize_path("/reranks", "/rerank"), "/reranks");
         assert_eq!(normalize_path("  ", "/rerank"), "/rerank");
+    }
+
+    #[test]
+    fn probe_checks_wired_reranker_key_when_full_blood_activates_it() {
+        let missing = std::env::temp_dir().join(format!("keen-missing-rerank-{}", std::process::id()));
+        let _ = std::fs::remove_file(&missing);
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[provider]
+kind = "none"
+
+[reranker]
+enabled = false
+base_url = "https://example.invalid/v1"
+model = "rerank-model"
+api_key_file = "{}"
+"#,
+            missing.display()
+        ))
+        .unwrap();
+        // Default `full_blood = true` activates the wired reranker, so `doctor`
+        // must validate its key file too instead of reporting "disabled".
+        let checks = probe(&cfg);
+        let r = checks.iter().find(|(k, _, _)| k == "reranker").unwrap();
+        assert!(!r.1, "missing key must fail probe under full_blood: {r:?}");
+        assert!(r.2.contains("api_key_file"), "{r:?}");
+
+        // With full_blood off and reranker.enabled = false, it stays disabled.
+        let mut off = cfg.clone();
+        off.search.full_blood = false;
+        let checks = probe(&off);
+        let r = checks.iter().find(|(k, _, _)| k == "reranker").unwrap();
+        assert!(r.1 && r.2 == "disabled", "{r:?}");
     }
 }

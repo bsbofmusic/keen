@@ -5,6 +5,7 @@
 //! lives outside the vault and can be deleted and rebuilt at any time.
 
 pub mod autocut;
+pub mod backlink;
 pub mod chunk;
 pub mod config;
 pub mod dates;
@@ -23,7 +24,9 @@ pub mod qcache;
 pub mod scan;
 pub mod snippet;
 pub mod schema;
+pub mod query;
 pub mod search;
+pub mod switches;
 pub mod tokenize;
 pub mod vector;
 
