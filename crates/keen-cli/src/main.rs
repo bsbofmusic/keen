@@ -454,6 +454,8 @@ fn cmd_index(args: IndexArgs) -> Result<()> {
             "first_error": report.first_error,
             "frontmatter_warnings": report.frontmatter_warnings,
             "first_frontmatter_warning": report.first_frontmatter_warning,
+            "failed_documents": report.failed_paths,
+            "ignored_by_ignore_files": report.ignored_by_ignore_files,
         });
         // Present only when the guard stopped the pass: a skipped pass is not
         // an error (exit 0), so this key is how a caller learns of it.

@@ -85,6 +85,14 @@ pub struct ScanReport {
     /// Unreadable directories, malformed ignore-file lines and the like. The
     /// affected paths are missing from `files`, so callers should surface them.
     pub warnings: Vec<String>,
+    /// Markdown files that an ignore file inside the root excluded.
+    ///
+    /// Only populated when the root actually holds a `.gitignore`, `.ignore` or
+    /// `.keenignore`: honouring ignore rules is new in v0.2.0, and a stale
+    /// `scratch/` line would otherwise make a whole subtree vanish from a
+    /// collection with no trace. The writer reports the count and the first few
+    /// paths, so "my notes disappeared" has an answer.
+    pub ignored: Vec<String>,
 }
 
 /// Compile `exclude_globs` into a matcher that treats every entry as an
@@ -197,12 +205,50 @@ pub fn scan_report(root: &Path, opts: &ScanOptions) -> ScanReport {
         }
     }
 
+    if opts.respect_ignore && has_ignore_file(root) {
+        report.ignored = ignored_markdown(root, opts, &report.files);
+    }
     if opts.latest_release_only {
         report.files = keep_latest_releases(report.files);
     }
     report.files.sort_by(|a, b| a.rel.cmp(&b.rel));
+    report.ignored.sort();
     report.warnings.sort();
     report
+}
+
+/// Whether the root itself carries an ignore file (the only kind honoured).
+fn has_ignore_file(root: &Path) -> bool {
+    [".gitignore", ".ignore", KEENIGNORE].iter().any(|n| root.join(n).is_file())
+}
+
+/// Markdown files the ignore rules hide, found by walking again with them
+/// switched off and subtracting. Bounded by the collection size and only run
+/// when an ignore file is actually present.
+fn ignored_markdown(root: &Path, opts: &ScanOptions, kept: &[ScannedFile]) -> Vec<String> {
+    let mut loose = WalkBuilder::new(root);
+    loose
+        .follow_links(false)
+        .hidden(false)
+        .parents(false)
+        .git_global(false)
+        .git_exclude(false)
+        .require_git(false)
+        .ignore(false)
+        .git_ignore(false)
+        .filter_entry(|e| {
+            !e.file_type().is_some_and(|t| t.is_dir()) || !is_skip_dir_name(e.file_name())
+        });
+    let seen: std::collections::HashSet<&str> = kept.iter().map(|f| f.rel.as_str()).collect();
+    let mut out = Vec::new();
+    for entry in loose.build().flatten() {
+        if let Some(f) = accept(root, opts, &entry) {
+            if !seen.contains(f.rel.as_str()) {
+                out.push(f.rel);
+            }
+        }
+    }
+    out
 }
 
 /// The per-file rules: a regular `.md` file whose root-relative path passes the
@@ -561,6 +607,33 @@ mod tests {
         let missing = std::env::temp_dir().join(format!("keen-scan-missing-{}", std::process::id()));
         let _ = fs::remove_dir_all(&missing);
         assert!(scan_report(&missing, &ScanOptions::default()).files.is_empty());
+    }
+
+    /// Honouring ignore files is new in v0.2.0, so a rule that hides notes must
+    /// be reported rather than silently shrinking a collection.
+    #[test]
+    fn files_hidden_by_an_ignore_file_are_reported() {
+        let root = std::env::temp_dir().join(format!("keen-scan-ignored-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("scratch")).unwrap();
+        std::fs::write(root.join("keep.md"), "# k\n").unwrap();
+        std::fs::write(root.join("scratch/hidden.md"), "# h\n").unwrap();
+        // Without an ignore file nothing is hidden and nothing is reported.
+        let plain = scan_report(&root, &ScanOptions::default());
+        assert_eq!(rels(&plain.files), vec!["keep.md", "scratch/hidden.md"]);
+        assert!(plain.ignored.is_empty());
+
+        std::fs::write(root.join(".gitignore"), "scratch/\n").unwrap();
+        let hidden = scan_report(&root, &ScanOptions::default());
+        assert_eq!(rels(&hidden.files), vec!["keep.md"]);
+        assert_eq!(hidden.ignored, vec!["scratch/hidden.md"], "the loss must be visible");
+
+        // Switching the rule off brings the file back and reports nothing.
+        let opts = ScanOptions { respect_ignore: false, ..Default::default() };
+        let loose = scan_report(&root, &opts);
+        assert_eq!(rels(&loose.files), vec!["keep.md", "scratch/hidden.md"]);
+        assert!(loose.ignored.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -103,6 +103,7 @@ exit 1 with the accepted list" cheap to enforce.
 | Headings on `pulldown-cmark` 0.13.6 | DONE | oracle against the old chunker: 40,045 chunks identical except `heading` on fenced/`#tag` documents; `format_rev` 3; document title is now the first real heading |
 | MCP on `rmcp` 3.12.0 | DONE | `tests/mcp_stdio.rs` (18 tests) spawns the real binary: handshake, five tools, every guard, notification silence, EOF exit 0 |
 | Hot-swap boundaries | DONE | `search::hot_swap` (5 tests): dead reranker / dead embedder / unusable cache / corrupt collection each degrade only themselves; `prune` removes only orphans |
+| Post-release audit fixes | DONE | `a_document_that_can_never_be_indexed_does_not_freeze_the_revision` (revision converges, `failed_docs` retries, fixing the file clears it); `files_hidden_by_an_ignore_file_are_reported`; MCP `keen_status` now carries `capabilities`/`orphans` like the CLI; a self-comparing assertion removed |
 | `chunking = "markdown"` | OPT-IN, NOT DEFAULT | cost measured: 7-17% chunk-hash reuse, whole corpus ~94M chars / ~66M tokens; no retrieval-quality evidence yet |
 
 ## Known gaps

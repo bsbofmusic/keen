@@ -10,7 +10,7 @@
 use crate::chunk::{breadcrumb, chunk_body_for, ChunkOptions};
 use crate::model::{Chunk, Doc};
 use crate::parse::{parse_document, sha256_hex};
-use crate::scan::{scan, ScanOptions};
+use crate::scan::ScanOptions;
 use crate::schema::{get_meta, open_rw, profile_hash, upsert_meta};
 use crate::tokenize::index_text;
 use anyhow::{Context, Result};
@@ -31,6 +31,16 @@ pub struct IndexReport {
     pub errors: usize,
     /// First failure message, surfaced by the CLI so a silent skip is visible.
     pub first_error: Option<String>,
+    /// Every document that could not be indexed, with the reason. A file that
+    /// is not UTF-8, unreadable, or over the size cap lands here instead of
+    /// only bumping `errors`, so a caller can see *which* notes are missing
+    /// from the index rather than just how many failures happened.
+    pub failed_paths: Vec<(String, String)>,
+    /// Markdown files an ignore file inside the collection root excluded. Only
+    /// non-empty when the root actually holds one (see `ScanReport::ignored`),
+    /// because honouring ignore rules is new in v0.2.0 and a stale rule would
+    /// otherwise remove notes with no trace.
+    pub ignored_by_ignore_files: Vec<String>,
     /// Chunks that have no stored vector after this run (fresh text waiting for
     /// an embedding, or a backlog an interrupted run left behind).
     pub pending_chunks: usize,
@@ -102,6 +112,14 @@ pub const FORMAT_REV: &str = "3";
 /// `errors` and named in `first_error`, never dropped silently.
 pub const MAX_DOC_BYTES: u64 = 64 * 1024 * 1024;
 
+/// `meta` key holding the documents that failed last run, one JSON array.
+///
+/// A failed document must be retried even though its `(mtime, size)` and
+/// `doc_hash` make it look unchanged: without this, one unreadable or non-UTF-8
+/// file both blocks the format revision (because the pass "had errors") and then
+/// hides behind the unchanged shortcut forever.
+const FAILED_DOCS_META: &str = "failed_docs";
+
 pub fn index_collection(plan: &IndexPlan<'_>) -> Result<IndexReport> {
     let mut report = IndexReport::default();
     let conn = open_rw(plan.db_path, plan.dims, plan.quant)?;
@@ -130,8 +148,22 @@ pub fn index_collection(plan: &IndexPlan<'_>) -> Result<IndexReport> {
     upsert_meta(&conn, "dims", &plan.dims.to_string())?;
     upsert_meta(&conn, "quant", plan.quant)?;
 
-    let files = scan(plan.vault_root, &plan.scan);
+    let scan_report = crate::scan::scan_report(plan.vault_root, &plan.scan);
+    for w in &scan_report.warnings {
+        eprintln!("keen: scan {}: {w}", plan.vault_root.display());
+    }
+    report.ignored_by_ignore_files = scan_report.ignored;
+    let files = scan_report.files;
     report.scanned = files.len();
+
+    // Documents that failed last run: their shortcuts are not trusted, so a
+    // transient failure (a file being rewritten while we read it) never hides a
+    // document behind "unchanged" on the next pass.
+    let retry: std::collections::HashSet<String> = get_meta(&conn, FAILED_DOCS_META)
+        .and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
 
     let mut known: HashMap<String, (String, i64, i64)> = HashMap::new();
     {
@@ -162,7 +194,9 @@ pub fn index_collection(plan: &IndexPlan<'_>) -> Result<IndexReport> {
             Ok(m) => m,
             Err(e) => {
                 report.errors += 1;
-                report.first_error.get_or_insert(format!("{}: stat: {e}", f.rel));
+                let why = format!("stat: {e}");
+                report.first_error.get_or_insert(format!("{}: {why}", f.rel));
+                report.failed_paths.push((f.rel.clone(), why));
                 continue;
             }
         };
@@ -174,35 +208,39 @@ pub fn index_collection(plan: &IndexPlan<'_>) -> Result<IndexReport> {
             .unwrap_or(0);
         let size = meta.len() as i64;
 
-        if let Some((_, kmtime, ksize)) = known.get(&f.rel) {
-            if *kmtime == mtime && *ksize == size && !format_changed {
-                report.unchanged += 1;
-                continue;
+        let must_retry = retry.contains(&f.rel);
+        if !must_retry {
+            if let Some((_, kmtime, ksize)) = known.get(&f.rel) {
+                if *kmtime == mtime && *ksize == size && !format_changed {
+                    report.unchanged += 1;
+                    continue;
+                }
             }
         }
         if meta.len() > MAX_DOC_BYTES {
             report.errors += 1;
-            report.first_error.get_or_insert(format!(
-                "{}: {} bytes exceeds the {} byte limit; not indexed",
-                f.rel,
-                meta.len(),
-                MAX_DOC_BYTES
-            ));
+            let why = format!("{} bytes exceeds the {} byte limit; not indexed", meta.len(), MAX_DOC_BYTES);
+            report.first_error.get_or_insert(format!("{}: {why}", f.rel));
+            report.failed_paths.push((f.rel.clone(), why));
             continue;
         }
 
         let raw = match std::fs::read_to_string(&f.abs) {
             Ok(r) => r,
             Err(e) => {
+                // A document that cannot be read is a *document* failure: it is
+                // named, and retried next run (its `docs` row is untouched).
                 report.errors += 1;
-                report.first_error.get_or_insert(format!("{}: read: {e}", f.rel));
+                let why = format!("read: {e}");
+                report.first_error.get_or_insert(format!("{}: {why}", f.rel));
+                report.failed_paths.push((f.rel.clone(), why));
                 continue;
             }
         };
         let doc = parse_document(&f.rel, &raw, mtime, size);
 
         if let Some((hash, _, _)) = known.get(&f.rel) {
-            if *hash == doc.doc_hash && !format_changed {
+            if *hash == doc.doc_hash && !format_changed && !must_retry {
                 // Content identical: refresh mtime only, keep all embeddings.
                 // A failed refresh is harmless (the file is re-hashed next run)
                 // but still reported, not swallowed.
@@ -212,6 +250,7 @@ pub fn index_collection(plan: &IndexPlan<'_>) -> Result<IndexReport> {
                 ) {
                     report.errors += 1;
                     report.first_error.get_or_insert(format!("{}: refresh mtime: {e}", f.rel));
+                    report.failed_paths.push((f.rel.clone(), format!("refresh mtime: {e}")));
                 }
                 report.unchanged += 1;
                 continue;
@@ -234,7 +273,9 @@ pub fn index_collection(plan: &IndexPlan<'_>) -> Result<IndexReport> {
             }
             Err(e) => {
                 report.errors += 1;
-                report.first_error.get_or_insert(format!("{}: {e:#}", f.rel));
+                let why = format!("{e:#}");
+                report.first_error.get_or_insert(format!("{}: {why}", f.rel));
+                report.failed_paths.push((f.rel.clone(), why));
             }
         }
     }
@@ -246,7 +287,11 @@ pub fn index_collection(plan: &IndexPlan<'_>) -> Result<IndexReport> {
             report.removed += 1;
         }
     }
-    let document_errors = report.errors;
+    // Remember which documents failed, so the next pass retries them instead of
+    // trusting their `(mtime, size)` / `doc_hash` shortcuts.
+    let failed_names: Vec<&String> = report.failed_paths.iter().map(|(p, _)| p).collect();
+    let failed_json = serde_json::to_string(&failed_names).unwrap_or_else(|_| "[]".into());
+    upsert_meta(&conn, FAILED_DOCS_META, &failed_json)?;
 
     if let Some(pass) = &plan.embed {
         let waiting = pending_chunks(&conn)?;
@@ -276,14 +321,14 @@ pub fn index_collection(plan: &IndexPlan<'_>) -> Result<IndexReport> {
         upsert_meta(&conn, "built_at", &now_iso())?;
     }
 
-    // Record the revision only after every document was rewritten under it. A
-    // crash midway, or a document that failed, leaves the old value, so the
-    // next run redoes the migration instead of trusting a half-rebuilt
-    // collection (a failed document keeps its old mtime and would otherwise be
-    // skipped as unchanged forever).
-    if document_errors == 0 {
-        upsert_meta(&conn, "format_rev", FORMAT_REV)?;
-    }
+    // Record the revision once the whole pass completed. A document that could
+    // never be indexed (non-UTF-8 bytes, no permission, over the size cap) must
+    // not block it: gated on "no errors at all", one such file would keep
+    // `format_changed` true forever and make every later run re-read, re-chunk
+    // and rewrite the FTS row of the entire collection. Such documents are
+    // named in `failed_paths`, retried through `failed_docs`, and their chunks
+    // are simply absent — which the report says.
+    upsert_meta(&conn, "format_rev", FORMAT_REV)?;
 
     Ok(report)
 }
@@ -1111,6 +1156,65 @@ mod mock_embedding_tests {
             rows.map(|r| r.unwrap()).collect::<Vec<_>>().join(" | ")
         };
         assert!(!pending.contains("LIST SUBQUERY"), "{pending}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// One document that can never be indexed must not freeze the format
+    /// revision: gated on "no errors at all", it would keep `format_changed`
+    /// true forever and make every later run re-read and rewrite the whole
+    /// collection. It is named in `failed_paths` and retried next run.
+    #[test]
+    fn a_document_that_can_never_be_indexed_does_not_freeze_the_revision() {
+        let root = std::env::temp_dir().join(format!("keen-w-poison-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        fs::write(vault.join("ok.md"), "# 正常\n\n这一段可以正常索引。\n").unwrap();
+        // Not valid UTF-8: `read_to_string` has no way to index it.
+        fs::write(vault.join("bad.md"), [0x23, 0x20, 0xff, 0xfe, b'\n']).unwrap();
+        let db = root.join("c.sqlite");
+        let plan = || IndexPlan {
+            vault_root: &vault,
+            db_path: &db,
+            collection: "c",
+            scan: ScanOptions::default(),
+            chunk: ChunkOptions::default(),
+            dims: 8,
+            quant: "int8",
+            provider_id: "none",
+            model_id: "",
+            embed: None,
+        };
+        let first = index_collection(&plan()).unwrap();
+        assert_eq!(first.errors, 1, "{first:?}");
+        assert_eq!(first.failed_paths.len(), 1);
+        assert_eq!(first.failed_paths[0].0, "bad.md");
+        assert!(first.failed_paths[0].1.contains("read"), "{:?}", first.failed_paths);
+        assert_eq!(first.indexed, 1);
+        {
+            let conn = crate::schema::open_ro(&db).unwrap();
+            assert_eq!(get_meta(&conn, "format_rev").as_deref(), Some(FORMAT_REV),
+                "the pass completed; one unindexable note must not block the revision");
+        }
+
+        // Second run: the healthy note is untouched (not `updated`), the broken
+        // one is retried (it is in `failed_docs`), and the revision holds.
+        let second = index_collection(&plan()).unwrap();
+        assert_eq!((second.unchanged, second.updated), (1, 0), "{second:?}");
+        assert_eq!(second.errors, 1);
+        assert_eq!(second.failed_paths[0].0, "bad.md");
+
+        // Fixing the document clears the retry entry.
+        fs::write(vault.join("bad.md"), "# 修好了\n\n现在这一份也是合法 UTF-8。\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let third = index_collection(&plan()).unwrap();
+        assert_eq!(third.errors, 0, "{third:?}");
+        assert!(third.failed_paths.is_empty());
+        assert_eq!(third.indexed, 1, "the retried document is indexed");
+        {
+            let conn = crate::schema::open_ro(&db).unwrap();
+            assert_eq!(get_meta(&conn, FAILED_DOCS_META).as_deref(), Some("[]"));
+        }
         let _ = fs::remove_dir_all(&root);
     }
 

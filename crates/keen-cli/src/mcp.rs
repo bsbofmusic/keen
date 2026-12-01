@@ -345,15 +345,21 @@ fn get(cfg: &Config, index_dir: &PathBuf, a: GetArgs) -> Result<Value> {
     helpers::get_windowed(cfg, index_dir, ids, path, a.from_line, a.max_lines, &collections)
 }
 
+/// Same payload as `keen status`: the CLI and the MCP tool are one report, so a
+/// capability that is off or degraded cannot look healthy to one caller and
+/// broken to the other.
 fn status(cfg: &Config, index_dir: &PathBuf) -> Result<Value> {
-    let stats = Engine::new(cfg, index_dir.clone()).status();
+    let engine = Engine::new(cfg, index_dir.clone());
+    let stats = engine.status();
     Ok(json!({
         "ok": true,
         "index_dir": index_dir.display().to_string(),
         "vectors_enabled": cfg.vectors_enabled(),
         "reranker_enabled": cfg.reranker.enabled,
         "mechanisms": keen_core::mechanisms::global(cfg),
+        "capabilities": keen_core::mechanisms::capabilities(cfg, index_dir),
         "collections": keen_core::mechanisms::collections(cfg, &stats),
+        "orphans": engine.orphan_indexes().unwrap_or_default(),
     }))
 }
 

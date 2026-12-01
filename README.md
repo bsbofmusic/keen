@@ -64,12 +64,12 @@ interpreter, no shared libraries), built and smoke-tested on Ubuntu, Debian,
 Rocky and Alpine by `.github/workflows/release.yml`:
 
 ```bash
-v=v0.2.0; base=https://github.com/bsbofmusic/keen/releases/download/$v
+v=v0.2.1; base=https://github.com/bsbofmusic/keen/releases/download/$v
 curl -fsSLO $base/keen-linux-x86_64 -fsSLO $base/keen-linux-x86_64.sha256
 sha256sum -c keen-linux-x86_64.sha256 && install -m 0755 keen-linux-x86_64 ~/.local/bin/keen
 ```
 
-From source (Rust >= 1.75, a C compiler for the bundled SQLite; no C++ runtime):
+From source (Rust >= 1.90, a C compiler for the bundled SQLite; no C++ runtime):
 
 ```bash
 cargo build --release
@@ -397,6 +397,18 @@ embedding pass and reports `embed_skipped` when more chunks than N are waiting,
 and `--embed-all` removes the limit. A skipped pass exits 0 and is visible in the
 JSON, never silent.
 
+Two failure modes are reported by name rather than only counted:
+
+- `failed_documents` lists every document that could not be indexed and why
+  (non-UTF-8 bytes, unreadable, over the 64 MiB cap). Those paths are retried on
+  the next run even though their `(mtime, size)` look unchanged, and a document
+  that can never be indexed does **not** freeze `format_rev` — otherwise one
+  such file would keep every later run re-reading the whole collection.
+- `ignored_by_ignore_files` lists markdown files that a `.gitignore`, `.ignore`
+  or `.keenignore` inside the collection root excluded. Honouring ignore rules
+  is new in v0.2.0, so a stale rule is visible instead of silently shrinking a
+  collection.
+
 ## Upstream dependencies
 
 Direct crates only. Versions are the ones locked in `Cargo.lock`; `Cargo.toml`
@@ -455,6 +467,28 @@ Every run after that is incremental: only changed files and changed paragraphs
 are redone.
 
 ## Changelog
+
+### v0.2.1
+
+Post-release audit fixes; no behaviour change on a healthy collection.
+
+- **The format revision converges again.** It was recorded only when a pass had
+  zero errors, so a single document that can never be indexed (non-UTF-8 bytes,
+  unreadable, over the 64 MiB cap) kept `format_rev` stale forever and made every
+  later `keen index` re-read, re-chunk and rewrite the FTS row of the whole
+  collection — exactly the v0.2.0 migration path. The revision is now recorded
+  when the pass completes; failed documents are listed in `failed_documents`,
+  remembered in `meta.failed_docs`, and retried (their `(mtime, size)` and
+  `doc_hash` shortcuts are not trusted) until they index.
+- **Notes hidden by an ignore file are reported.** Honourning `.gitignore` /
+  `.ignore` / `.keenignore` inside a collection root is new in v0.2.0, so a stale
+  rule could silently remove a subtree; `ignored_by_ignore_files` now lists what
+  it excluded (only when the root actually carries such a file).
+- `keen_status` over MCP returns the same `capabilities` and `orphans` blocks as
+  `keen status`; the CLI and the tool are one report.
+- `index` output gained `failed_documents` and `ignored_by_ignore_files`; a
+  self-comparing assertion in the chunker tests was removed; README states the
+  real MSRV (1.90, raised by the v0.2.0 components).
 
 ### v0.2.0
 

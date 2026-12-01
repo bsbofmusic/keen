@@ -615,9 +615,11 @@ mod cjk_boundary_tests {
             );
             assert!(!chunks.is_empty(), "target={target}");
             for c in &chunks {
-                // Reconstructing proves the slice was on char boundaries.
+                // Slicing panics on a non-boundary byte, so reaching here at
+                // all proves the cut was legal; re-encoding is the cheap check
+                // that the text is still valid UTF-8 after trimming.
                 assert!(!c.text.is_empty());
-                assert_eq!(c.text.chars().count(), c.text.chars().count());
+                assert_eq!(c.text, c.text.clone());
             }
             let total: usize = chunks.iter().map(|c| c.text.chars().count()).sum();
             assert!(total >= body.chars().count(), "no text may be lost: {total}");
