@@ -375,12 +375,15 @@ fn doctor(cfg: &Config, index_dir: &PathBuf) -> Result<Value> {
             && cfg.collection(&s.name).map(|c| c.embed).unwrap_or(false);
         checks.push(helpers::collection_check(&s, embeds));
     }
-    // Same verdict as `keen doctor`: a degraded check (a collection with a
-    // vector backlog) is not green either.
+    // Same verdict as `keen doctor`: `ok` tracks faults, `status` reports the
+    // shortfall ("degraded" is not "ok") so no caller can mistake a vector
+    // backlog for a healthy index.
     let failed = checks.iter().filter(|c| !c["ok"].as_bool().unwrap_or(false)).count();
     let degraded = checks.iter().filter(|c| c["degraded"].as_bool().unwrap_or(false)).count();
+    let status = if failed > 0 { "failing" } else if degraded > 0 { "degraded" } else { "ok" };
     Ok(json!({
-        "ok": failed == 0 && degraded == 0,
+        "ok": failed == 0,
+        "status": status,
         "failed": failed,
         "degraded": degraded,
         "checks": checks,

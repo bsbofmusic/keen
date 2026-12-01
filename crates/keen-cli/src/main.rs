@@ -633,19 +633,32 @@ fn cmd_doctor(args: DoctorArgs) -> Result<()> {
         }
     }
 
-    // Two kinds of not-green, reported separately: a failed check is broken,
-    // a degraded one still answers but has lost part of its recall (a
-    // collection whose vector backlog is not empty can never return those
-    // chunks from the vector arm). Both make the verdict false — that is the
-    // difference between "doctor passed" and "doctor found nothing to say".
+    // Two kinds of not-green, reported separately.
+    //
+    // `failed` is a fault: a collection that cannot be read, a provider that is
+    // misconfigured. `degraded` is a shortfall: the collection answers, but part
+    // of its recall is missing (chunks with no stored vector can never come back
+    // from the vector arm). The exit status tracks faults, because a deliberate
+    // backlog — a spend guard that declined a 5.7 M-character embedding pass — is
+    // a decision, not a breakage, and a health gate that is red forever teaches
+    // everyone to ignore it. `status` is what makes the shortfall unmissable:
+    // "degraded" is not "ok", and `degraded`/`vectors_pending` say by how much.
     let failed = checks.iter().filter(|c| !c["ok"].as_bool().unwrap_or(false)).count();
     let degraded = checks
         .iter()
         .filter(|c| c["degraded"].as_bool().unwrap_or(false))
         .count();
-    let ok = failed == 0 && degraded == 0;
+    let ok = failed == 0;
+    let status = if failed > 0 {
+        "failing"
+    } else if degraded > 0 {
+        "degraded"
+    } else {
+        "ok"
+    };
     print_json(&json!({
         "ok": ok,
+        "status": status,
         "failed": failed,
         "degraded": degraded,
         "checks": checks,

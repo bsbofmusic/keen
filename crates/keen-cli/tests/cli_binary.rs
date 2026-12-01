@@ -524,10 +524,15 @@ fn doctor_reports_a_vector_backlog_as_degraded_instead_of_green() {
 
     sb.index(&["--no-embed"]);
 
+    // Readable but short of recall: `status` says so, the exit code does not.
+    // A deliberate backlog (a spend guard declining a large embedding pass) is a
+    // decision, not a breakage — a gate that stays red forever gets ignored.
     let behind = sb.verb("doctor", &[]);
-    behind.assert_code(1);
+    behind.assert_code(0);
+    assert_eq!(behind.stderr, "", "degraded is reported in the JSON, not on stderr");
     let report = behind.json();
-    assert_eq!(report["ok"], false, "{report}");
+    assert_eq!(report["ok"], true, "the collection answers: {report}");
+    assert_eq!(report["status"], "degraded", "degraded is not ok: {report}");
     assert_eq!(report["degraded"], 1, "{report}");
     assert_eq!(report["failed"], 0, "degraded is not a failure: {report}");
     let check = report["checks"]
@@ -540,7 +545,6 @@ fn doctor_reports_a_vector_backlog_as_degraded_instead_of_green() {
     assert_eq!(check["degraded"], true, "{check}");
     let detail = check["detail"].as_str().unwrap();
     assert!(detail.contains("vectors_pending=4 (vector recall degraded)"), "{detail}");
-    assert!(behind.error().contains("0 check(s) failed, 1 degraded"), "{}", behind.error());
 
     // Embedding the backlog clears it; nothing else about the report changes.
     sb.index(&[]);
@@ -575,7 +579,9 @@ fn run_doctor_ok(sb: &Sandbox) -> Value {
     let out = sb.verb("doctor", &[]);
     out.assert_code(0);
     assert_eq!(out.stderr, "", "a healthy doctor prints nothing on stderr");
-    out.json()
+    let v = out.json();
+    assert_eq!(v["status"], "ok", "{v}");
+    v
 }
 
 #[test]
