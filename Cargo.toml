@@ -28,7 +28,7 @@ text-splitter = { version = "0.33.6", default-features = false, features = ["mar
 tokio = { version = "1", features = ["rt"] }
 ureq = { version = "3.5", features = ["json", "platform-verifier"] }
 walkdir = "2.4"
-toml = "0.8"
+toml = "1.2"
 
 [profile.release]
 lto = "thin"
