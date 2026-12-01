@@ -60,11 +60,23 @@ pub fn prune(hits: Vec<Hit>, limit: usize, opts: &PruneOptions) -> Vec<Hit> {
     kept
 }
 
+/// A path is only unique inside one collection (`index.md` exists in many), so
+/// "the same file" is the pair. Keyed on the path alone, two different notes in
+/// different collections shared one per-file quota and collapsed each other as
+/// "adjacent".
+fn same_file(a: &Hit, b: &Hit) -> bool {
+    a.path == b.path && a.collection == b.collection
+}
+
+fn file_key(h: &Hit) -> String {
+    format!("{}\u{0}{}", h.collection, h.path)
+}
+
 fn collapse_adjacent(hits: Vec<Hit>) -> Vec<Hit> {
     let mut out: Vec<Hit> = Vec::with_capacity(hits.len());
     for h in hits {
         let overlaps = out.iter().any(|p| {
-            p.path == h.path
+            same_file(p, &h)
                 && (h.line_start <= p.line_end.saturating_add(1)
                     && p.line_start <= h.line_end.saturating_add(1))
         });
@@ -80,7 +92,7 @@ fn apply_quota(hits: Vec<Hit>, cap: usize) -> Vec<Hit> {
     let mut per: HashMap<String, usize> = HashMap::new();
     let mut out = Vec::with_capacity(hits.len());
     for h in hits {
-        let n = per.entry(h.path.clone()).or_insert(0);
+        let n = per.entry(file_key(&h)).or_insert(0);
         if *n >= cap {
             continue;
         }
@@ -112,8 +124,8 @@ fn mmr(hits: Vec<Hit>, lambda: f32) -> Vec<Hit> {
         let mut chosen: Option<usize> = None;
         let mut chosen_val = f32::NEG_INFINITY;
         for (i, h) in remaining.iter().enumerate() {
-            let same_file = if out.iter().any(|p| p.path == h.path) { 1.0 } else { 0.0 };
-            let val = lambda * h.score - (1.0 - lambda) * same_file;
+            let same = if out.iter().any(|p| same_file(p, h)) { 1.0 } else { 0.0 };
+            let val = lambda * h.score - (1.0 - lambda) * same;
             if val > chosen_val {
                 chosen_val = val;
                 chosen = Some(i);
@@ -136,6 +148,7 @@ mod tests {
     fn hit(id: &str, path: &str, score: f32, ls: usize, le: usize) -> Hit {
         Hit {
             chunk_id: id.into(),
+            collection: String::new(),
             path: path.into(),
             title: None,
             heading: None,
@@ -146,6 +159,25 @@ mod tests {
             score_breakdown: None,
             neighbors: Vec::new(),
         }
+    }
+
+    /// `index.md` in two collections is two different files.
+    #[test]
+    fn the_same_path_in_two_collections_is_not_the_same_file() {
+        let mut a = hit("a", "index.md", 0.9, 1, 10);
+        a.collection = "wiki".into();
+        let mut b = hit("b", "index.md", 0.8, 1, 10);
+        b.collection = "brain".into();
+        let out = prune(
+            vec![a.clone(), b.clone()],
+            10,
+            &PruneOptions { max_per_path: 1, ..Default::default() },
+        );
+        assert_eq!(out.len(), 2, "quota, adjacency and MMR must key on (collection, path): {out:?}");
+        // Within one collection they still collapse.
+        b.collection = "wiki".into();
+        let out = prune(vec![a, b], 10, &PruneOptions { max_per_path: 1, ..Default::default() });
+        assert_eq!(out.len(), 1);
     }
 
     #[test]

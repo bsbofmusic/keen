@@ -331,6 +331,7 @@ pub fn hydrate(
         out.insert(
             cid.clone(),
             Hit {
+                collection: String::new(), // set by the caller that knows the collection
                 chunk_id: cid.clone(),
                 path,
                 title,

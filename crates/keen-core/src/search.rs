@@ -25,7 +25,7 @@ use crate::model::{Hit, Routing, SearchResponse};
 use crate::prune::{prune, PruneOptions};
 use crate::schema;
 use crate::vector;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -59,6 +59,17 @@ pub const MAX_LEX_HINTS: usize = 8;
 const FILTERED_KNN_K: usize = 400;
 /// Candidates each arm contributes per collection.
 const ARM_K: usize = 80;
+
+/// Index files left behind by a collection or capability that is no longer
+/// configured.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct OrphanIndex {
+    /// `collection` or `query_cache`.
+    pub kind: &'static str,
+    pub name: String,
+    pub bytes: u64,
+    pub files: Vec<PathBuf>,
+}
 
 pub struct Engine<'a> {
     pub cfg: &'a Config,
@@ -156,12 +167,19 @@ impl<'a> Engine<'a> {
         };
 
         let mut cache_hit = false;
+        // The cache is optional: a cache that cannot be opened costs one provider
+        // round trip per query, and is named instead of silently ignored.
         let cache = if self.cfg.search.query_cache_enabled {
-            crate::qcache::QueryCache::open(
+            match crate::qcache::QueryCache::open(
                 &self.index_dir.join("query_cache.db"),
                 self.cfg.search.query_cache_max_entries,
-            )
-            .ok()
+            ) {
+                Ok(c) => Some(c),
+                Err(err) => {
+                    notes.push(format!("query_cache_unavailable: {err:#}"));
+                    None
+                }
+            }
         } else {
             None
         };
@@ -248,10 +266,7 @@ impl<'a> Engine<'a> {
 
             // Cheap existence probe, not a count: these tables hold hundreds of
             // thousands of rows and the answer is only "any at all".
-            let stored_vectors = collection.embed
-                && conn
-                    .query_row("SELECT 1 FROM vec LIMIT 1", [], |_| Ok(()))
-                    .is_ok();
+            let stored_vectors = collection.embed && vector::any_stored(&conn);
             if collection.embed && !stored_vectors {
                 notes.push(format!("collection_not_embedded:{name}"));
             }
@@ -511,6 +526,7 @@ impl<'a> Engine<'a> {
             bd.recency_date = bdate.map(|d| d.text.clone());
             scored.push(Hit {
                 chunk_id: cand.chunk_id.clone(),
+                collection: String::new(),
                 path: String::new(),
                 title: None,
                 heading: None,
@@ -741,12 +757,71 @@ impl<'a> Engine<'a> {
             }
             let Ok(conn) = schema::open_ro(&db) else { continue };
             if let Ok(m) = lexical::hydrate(&conn, ids, query, context) {
-                for (k, v) in m {
+                for (k, mut v) in m {
+                    v.collection = name.clone();
                     out.entry(k).or_insert(v);
                 }
             }
         }
         out
+    }
+
+    /// Index files that no configured collection owns: a collection removed
+    /// from the config leaves its SQLite file (and WAL/SHM companions) behind,
+    /// and so does a query cache that was switched off. Derived data, safe to
+    /// delete; [`Engine::prune_orphans`] does it on request.
+    pub fn orphan_indexes(&self) -> Result<Vec<OrphanIndex>> {
+        let mut found: std::collections::BTreeMap<String, OrphanIndex> = std::collections::BTreeMap::new();
+        let dir = self.index_dir.join("collections");
+        if dir.is_dir() {
+            for entry in std::fs::read_dir(&dir).with_context(|| format!("read {}", dir.display()))? {
+                let entry = entry?;
+                let file = entry.file_name().to_string_lossy().into_owned();
+                let name = ["-wal", "-shm"]
+                    .iter()
+                    .find_map(|suffix| file.strip_suffix(&format!(".sqlite{suffix}")))
+                    .or_else(|| file.strip_suffix(".sqlite"));
+                let Some(name) = name else { continue };
+                if self.cfg.collection(name).is_some() {
+                    continue;
+                }
+                let o = found.entry(name.to_string()).or_insert_with(|| OrphanIndex {
+                    kind: "collection",
+                    name: name.to_string(),
+                    bytes: 0,
+                    files: Vec::new(),
+                });
+                o.bytes += entry.metadata()?.len();
+                o.files.push(entry.path());
+            }
+        }
+        let mut out: Vec<OrphanIndex> = found.into_values().collect();
+        if !self.cfg.search.query_cache_enabled {
+            let mut files = Vec::new();
+            let mut bytes = 0;
+            for suffix in ["", "-wal", "-shm"] {
+                let p = self.index_dir.join(format!("query_cache.db{suffix}"));
+                if let Ok(m) = std::fs::metadata(&p) {
+                    bytes += m.len();
+                    files.push(p);
+                }
+            }
+            if !files.is_empty() {
+                out.push(OrphanIndex { kind: "query_cache", name: "query_cache".into(), bytes, files });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Delete the orphans [`Engine::orphan_indexes`] lists, and nothing else.
+    pub fn prune_orphans(&self) -> Result<Vec<OrphanIndex>> {
+        let orphans = self.orphan_indexes()?;
+        for o in &orphans {
+            for f in &o.files {
+                std::fs::remove_file(f).with_context(|| format!("remove {}", f.display()))?;
+            }
+        }
+        Ok(orphans)
     }
 
     /// Per-collection statistics, for `keen status`.
@@ -1460,6 +1535,7 @@ mod autocut_order {
     fn hit(id: &str, path: &str, score: f32) -> Hit {
         Hit {
             chunk_id: id.into(),
+            collection: String::new(),
             path: path.into(),
             title: None,
             heading: None,
@@ -1481,5 +1557,208 @@ mod autocut_order {
         assert_eq!(dropped, 1);
         let kept: Vec<&str> = hits.iter().map(|h| h.chunk_id.as_str()).collect();
         assert_eq!(kept, vec!["a1", "a2"], "the 0.85 hit survives, the 0.5 one is the tail");
+    }
+}
+
+/// Hot-pluggable parts: removing or breaking any optional capability degrades
+/// that capability only, says so, and leaves nothing behind.
+#[cfg(test)]
+mod hot_swap {
+    use super::*;
+    use crate::chunk::ChunkOptions;
+    use crate::scan::ScanOptions;
+    use crate::testutil::start_stub;
+    use crate::writer::{index_collection, EmbedPass, IndexPlan};
+    use std::fs;
+
+    struct Fixture {
+        idx: std::path::PathBuf,
+        vault: std::path::PathBuf,
+        url: String,
+    }
+
+    /// Two collections over two vaults, both embedded through the local stub.
+    fn build(name: &str) -> Fixture {
+        let (url, _log) = start_stub();
+        let root = std::env::temp_dir().join(format!("keen-hot-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let idx = root.join("state");
+        let vault = root.join("vault");
+        for (coll, body) in [("a", "现金流是资金流入与流出的时间序列。"), ("b", "现金流折现用于估值。")] {
+            fs::create_dir_all(vault.join(coll)).unwrap();
+            fs::write(vault.join(coll).join("n.md"), format!("# 现金流\n\n{body}\n")).unwrap();
+        }
+        let cfg = cfg_for(&url, &vault, "");
+        let e = crate::provider::Embedder::from_config(&cfg).unwrap().unwrap();
+        for coll in ["a", "b"] {
+            let r = index_collection(&IndexPlan {
+                vault_root: &vault.join(coll),
+                db_path: &idx.join(format!("collections/{coll}.sqlite")),
+                collection: coll,
+                scan: ScanOptions::default(),
+                chunk: ChunkOptions::default(),
+                dims: 8,
+                quant: "int8",
+                provider_id: e.provider_id(),
+                model_id: e.model_id(),
+                embed: Some(EmbedPass { embedder: &e, dims: 8, quant: "int8", concurrency: 1, max_pending: 0 }),
+            })
+            .unwrap();
+            assert_eq!(r.errors, 0, "{:?}", r.first_error);
+        }
+        Fixture { idx, vault, url }
+    }
+
+    fn cfg_for(url: &str, vault: &std::path::Path, extra: &str) -> Config {
+        toml::from_str(&format!(
+            r#"
+[provider]
+kind = "openai-compatible"
+base_url = "{url}"
+model = "mock-embed"
+native_dims = 8
+
+{extra}
+
+[[collections]]
+name = "a"
+path = "{v}/a"
+include_by_default = true
+
+[[collections]]
+name = "b"
+path = "{v}/b"
+include_by_default = true
+"#,
+            v = vault.display()
+        ))
+        .unwrap()
+    }
+
+    fn req(q: &str) -> SearchRequest<'_> {
+        SearchRequest {
+            query: q,
+            collections: Vec::new(),
+            limit: 10,
+            min_score: 0.0,
+            filter: None,
+            context_chunks: 0,
+            rerank: None,
+            explain: true,
+            lex_hints: Vec::new(),
+        }
+    }
+
+    fn paths(r: &crate::model::SearchResponse) -> Vec<String> {
+        let mut p: Vec<String> = r.hits.iter().map(|h| h.path.clone()).collect();
+        p.sort();
+        p.dedup();
+        p
+    }
+
+    #[test]
+    fn a_broken_reranker_degrades_only_the_reranker() {
+        let f = build("rerank");
+        let cfg = cfg_for(
+            &f.url,
+            &f.vault,
+            "[reranker]\nenabled = true\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\ncandidates = 5\n",
+        );
+        let e = Engine::new(&cfg, f.idx.clone());
+        let r = e.search(&req("现金流")).unwrap();
+        assert_eq!(r.hits.len(), 2, "{:?}", r.notes);
+        assert!(r.notes.iter().any(|n| n.starts_with("rerank_unavailable")), "{:?}", r.notes);
+        assert!(r.hits.iter().all(|h| h.score_breakdown.as_ref().unwrap().vector_rank.is_some()),
+            "the vector arm is unaffected");
+    }
+
+    #[test]
+    fn an_unusable_query_cache_is_named_and_search_still_answers() {
+        let f = build("cache");
+        // A directory where the cache database should be.
+        fs::create_dir_all(f.idx.join("query_cache.db")).unwrap();
+        let cfg = cfg_for(&f.url, &f.vault, "");
+        let e = Engine::new(&cfg, f.idx.clone());
+        let r = e.search(&req("现金流")).unwrap();
+        assert_eq!(r.hits.len(), 2, "{:?}", r.notes);
+        assert!(r.notes.iter().any(|n| n.starts_with("query_cache_unavailable")), "{:?}", r.notes);
+        let caps = crate::mechanisms::capabilities(&cfg, &f.idx);
+        let cache = caps.iter().find(|c| c.name == "query_cache").unwrap();
+        assert_eq!(cache.state, "degraded", "{cache:?}");
+        assert!(caps.iter().any(|c| c.name == "vectors" && c.state == "on"));
+    }
+
+    #[test]
+    fn a_dead_embedder_leaves_bm25f_and_every_collection_answering() {
+        let f = build("embedder");
+        let cfg = cfg_for("http://127.0.0.1:9/v1", &f.vault, "");
+        let e = Engine::new(&cfg, f.idx.clone());
+        let r = e.search(&req("现金流")).unwrap();
+        assert_eq!(paths(&r), vec!["n.md"]);
+        assert_eq!(r.hits.len(), 2, "both collections still answer: {:?}", r.notes);
+        assert!(r.notes.iter().any(|n| n.starts_with("vector_unavailable")), "{:?}", r.notes);
+        assert!(r.hits.iter().all(|h| h.score_breakdown.as_ref().unwrap().vector_rank.is_none()));
+    }
+
+    #[test]
+    fn one_corrupt_collection_does_not_take_the_others_down() {
+        let f = build("corrupt");
+        fs::write(f.idx.join("collections/a.sqlite"), b"not a database at all, just bytes").unwrap();
+        let _ = fs::remove_file(f.idx.join("collections/a.sqlite-wal"));
+        let _ = fs::remove_file(f.idx.join("collections/a.sqlite-shm"));
+        let cfg = cfg_for(&f.url, &f.vault, "");
+        let e = Engine::new(&cfg, f.idx.clone());
+        let r = e.search(&req("现金流")).unwrap();
+        assert_eq!(r.hits.len(), 1, "collection b still answers: {:?}", r.notes);
+        assert!(r.notes.iter().any(|n| n.starts_with("collection_unavailable:a")), "{:?}", r.notes);
+        let stats = e.status();
+        let a = stats.iter().find(|s| s.name == "a").unwrap();
+        let b = stats.iter().find(|s| s.name == "b").unwrap();
+        assert!(a.error.is_some(), "the broken collection reports itself: {a:?}");
+        assert!(b.error.is_none() && b.chunks > 0, "{b:?}");
+    }
+
+    #[test]
+    fn removed_collections_and_a_disabled_cache_leave_nothing_unreported() {
+        let f = build("orphans");
+        // Collection `b` is dropped from the config; the cache is switched off.
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[provider]
+kind = "openai-compatible"
+base_url = "{}"
+model = "mock-embed"
+native_dims = 8
+
+[search]
+query_cache_enabled = false
+
+[[collections]]
+name = "a"
+path = "{}/a"
+include_by_default = true
+"#,
+            f.url,
+            f.vault.display()
+        ))
+        .unwrap();
+        fs::write(f.idx.join("query_cache.db"), b"x").unwrap();
+        fs::write(f.idx.join("collections/b.sqlite-wal"), b"wal").unwrap();
+        let e = Engine::new(&cfg, f.idx.clone());
+        let orphans = e.orphan_indexes().unwrap();
+        let names: Vec<(&str, &str)> = orphans.iter().map(|o| (o.kind, o.name.as_str())).collect();
+        assert_eq!(names, vec![("collection", "b"), ("query_cache", "query_cache")], "{orphans:?}");
+        assert!(orphans[0].files.len() >= 2 && orphans[0].bytes > 0);
+        // Searching and status never touch them, and `a` is not an orphan.
+        assert!(e.search(&req("现金流")).unwrap().hits.len() == 1);
+
+        let pruned = e.prune_orphans().unwrap();
+        assert_eq!(pruned.len(), 2);
+        assert!(e.orphan_indexes().unwrap().is_empty(), "pruning twice finds nothing");
+        assert!(f.idx.join("collections/a.sqlite").exists(), "a configured collection is never pruned");
+        assert!(!f.idx.join("collections/b.sqlite").exists());
+        assert!(!f.idx.join("query_cache.db").exists());
+        // The collection that stays is intact.
+        assert!(e.search(&req("现金流")).unwrap().hits.len() == 1);
     }
 }

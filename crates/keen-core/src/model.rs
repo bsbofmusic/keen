@@ -73,6 +73,10 @@ pub struct Chunk {
 #[derive(Debug, Clone, Serialize)]
 pub struct Hit {
     pub chunk_id: String,
+    /// The collection this hit was read from. A path is only unique inside one
+    /// collection (`index.md` exists in many), so anything that groups hits by
+    /// file, or fetches one back with `keen_get`, needs both.
+    pub collection: String,
     pub path: String,
     pub title: Option<String>,
     pub heading: Option<String>,

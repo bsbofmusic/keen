@@ -88,6 +88,18 @@ impl QueryCache {
         Ok(Self { conn, max_entries: max_entries.max(16) })
     }
 
+    /// Whether the cache could be used, without creating or changing anything:
+    /// a missing file is fine (it is created on the first search), an existing
+    /// file that cannot be opened or is not a cache is not.
+    pub fn check(path: &Path) -> Result<()> {
+        if !path.exists() {
+            return Ok(());
+        }
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.query_row("SELECT COUNT(*) FROM query_cache", [], |r| r.get::<_, i64>(0))?;
+        Ok(())
+    }
+
     pub fn get(&self, key: &str, dims: usize) -> Option<Vec<f32>> {
         let blob: Option<(Vec<u8>, i64)> = self
             .conn

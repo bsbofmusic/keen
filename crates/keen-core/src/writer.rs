@@ -349,11 +349,11 @@ fn write_document(
     }
     let mut old: std::collections::HashMap<String, Old> = std::collections::HashMap::new();
     {
-        let mut stmt = tx.prepare(
-            "SELECT c.chunk_id, c.id, c.line_start, c.line_end, c.heading, c.meta_json,
-                    EXISTS (SELECT 1 FROM vec e WHERE e.rowid = c.id)
+        let mut stmt = tx.prepare(&format!(
+            "SELECT c.chunk_id, c.id, c.line_start, c.line_end, c.heading, c.meta_json, {}
                FROM chunks c WHERE c.path = ?1",
-        )?;
+            crate::vector::has_vector_sql("c.id")
+        ))?;
         let rows = stmt.query_map([doc.path.as_str()], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -385,17 +385,9 @@ fn write_document(
     let removed: Vec<(&String, &Old)> = old.iter().filter(|(cid, _)| !keep.contains(cid.as_str())).collect();
     let mut own_vectors: std::collections::HashMap<String, Vec<u8>> =
         std::collections::HashMap::new();
-    if plan.embed_enabled() && !removed.is_empty() {
-        let mut stmt = tx.prepare(
-            "SELECT v.vhash, e.embedding FROM vectors v JOIN vec e ON e.rowid = v.rowid
-              WHERE v.chunk_id = ?1",
-        )?;
+    if plan.embed_enabled() {
         for (cid, _) in &removed {
-            let rows = stmt.query_map([cid.as_str()], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
-            })?;
-            for row in rows {
-                let (h, blob) = row?;
+            if let Some((h, blob)) = crate::vector::stored_for_chunk(&tx, cid)? {
                 own_vectors.insert(h, blob);
             }
         }
@@ -459,10 +451,8 @@ fn write_document(
         // every vector rowid of the collection for each chunk: 132 ms per
         // chunk on a 197k-vector collection, which is what capped indexing at
         // ~300 chunks a minute. The point lookup is 0.04 ms.
-        let existing: Option<i64> = tx
-            .query_row(REUSE_LOOKUP_SQL, [vhash.as_str()], |r| r.get(0))
-            .optional()
-            .context("look up a reusable vector")?;
+        let existing: Option<i64> =
+            crate::vector::find_reusable(&tx, &vhash).context("look up a reusable vector")?;
         match existing {
             Some(src) => {
                 tx.execute(
@@ -481,9 +471,7 @@ fn write_document(
                     // vector was provided"). That statement failed for every
                     // single copy, so any chunk whose text also existed in
                     // another document aborted that whole document.
-                    let blob: Vec<u8> = tx
-                        .query_row("SELECT embedding FROM vec WHERE rowid = ?1", [src], |r| r.get(0))
-                        .optional()
+                    let blob = crate::vector::read_blob(&tx, src)
                         .with_context(|| format!("read vector {src} for chunk {}", chunk.chunk_id))?
                         .ok_or_else(|| {
                             anyhow::anyhow!(
@@ -491,7 +479,7 @@ fn write_document(
                                 chunk.chunk_id
                             )
                         })?;
-                    store_vector(&tx, rowid, &blob, plan.quant)
+                    crate::vector::store_blob(&tx, rowid, &blob, plan.quant)
                         .with_context(|| format!("copy vector for chunk {}", chunk.chunk_id))?;
                 }
                 reused += 1;
@@ -504,7 +492,7 @@ fn write_document(
                     params![rowid, chunk.chunk_id, vhash],
                 )?;
                 if let Some(blob) = own_vectors.get(&vhash) {
-                    store_vector(&tx, rowid, blob, plan.quant)
+                    crate::vector::store_blob(&tx, rowid, blob, plan.quant)
                         .with_context(|| format!("restore own vector for chunk {}", chunk.chunk_id))?;
                 }
                 reused += 1;
@@ -532,7 +520,7 @@ impl IndexPlan<'_> {
 /// deletes propagate, so the difference of the two counts is the backlog.
 fn pending_chunks(conn: &Connection) -> Result<usize> {
     let chunks: i64 = conn.query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0))?;
-    let vectors: i64 = conn.query_row("SELECT COUNT(*) FROM vec", [], |r| r.get(0))?;
+    let vectors = crate::vector::count_vectors(conn)?;
     Ok((chunks - vectors).max(0) as usize)
 }
 
@@ -713,34 +701,12 @@ fn delete_chunk_rows(tx: &rusqlite::Transaction<'_>, path: &str) -> Result<()> {
     Ok(())
 }
 
-/// A stored vector with this `vhash`, found by point lookup (see the comment at
-/// the call site and `the_reuse_lookup_never_materialises_the_vec_table`).
-const REUSE_LOOKUP_SQL: &str = "SELECT v.rowid FROM vectors v
-      WHERE v.vhash = ?1 AND EXISTS (SELECT 1 FROM vec e WHERE e.rowid = v.rowid)
-      LIMIT 1";
-
-/// Write an already-encoded vector blob (as read back from `vec`) into the row
-/// `rowid`. The blob has to be re-typed with the column's constructor: a bare
-/// blob is read as float32 and rejected by an `int8[N]` column.
-fn store_vector(tx: &rusqlite::Transaction<'_>, rowid: i64, blob: &[u8], quant: &str) -> Result<()> {
-    let sql = format!(
-        "INSERT INTO vec(rowid, embedding) VALUES(?1, {})",
-        crate::vector::stored_expr_for(quant, "?2")
-    );
-    tx.execute(&sql, params![rowid, blob])?;
-    Ok(())
-}
-
 /// One chunk and everything derived from it: FTS row, stored vector, vector
 /// map row, then the chunk itself. Each step propagates its error.
 fn delete_chunk(tx: &rusqlite::Transaction<'_>, rowid: i64, cid: &str) -> Result<()> {
     tx.execute("DELETE FROM fts WHERE rowid = ?1", [rowid])
         .with_context(|| format!("delete fts row of {cid}"))?;
-    tx.execute(
-        "DELETE FROM vec WHERE rowid = (SELECT rowid FROM vectors WHERE chunk_id = ?1)",
-        [cid],
-    )
-    .with_context(|| format!("delete vector of {cid}"))?;
+    crate::vector::delete_for_chunk(tx, cid).with_context(|| format!("delete vector of {cid}"))?;
     tx.execute("DELETE FROM vectors WHERE chunk_id = ?1", [cid])
         .with_context(|| format!("delete vector map row of {cid}"))?;
     tx.execute("DELETE FROM chunks WHERE id = ?1", [rowid])
@@ -764,7 +730,7 @@ pub fn now_iso() -> String {
 pub fn collection_stats(conn: &Connection, name: &str) -> Result<crate::model::CollectionStats> {
     let docs: i64 = conn.query_row("SELECT COUNT(*) FROM docs WHERE active = 1", [], |r| r.get(0))?;
     let chunks: i64 = conn.query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0))?;
-    let vectors: i64 = conn.query_row("SELECT COUNT(*) FROM vec", [], |r| r.get(0))?;
+    let vectors = crate::vector::count_vectors(conn)?;
     let profile = get_meta(conn, "profile_hash").unwrap_or_default();
     let built_at = get_meta(conn, "built_at").unwrap_or_default();
     Ok(crate::model::CollectionStats {
@@ -1116,7 +1082,7 @@ mod mock_embedding_tests {
             let rows = st.query_map(rusqlite::params!["x"], |r| r.get::<_, String>(3)).unwrap();
             rows.map(|r| r.unwrap()).collect::<Vec<_>>().join(" | ")
         };
-        let reuse = plans(REUSE_LOOKUP_SQL);
+        let reuse = plans(crate::vector::REUSABLE_VECTOR_SQL);
         assert!(!reuse.contains("LIST SUBQUERY") && !reuse.contains("SCAN vec"), "{reuse}");
         let pending = {
             let mut st = conn

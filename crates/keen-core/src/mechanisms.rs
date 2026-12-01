@@ -300,6 +300,78 @@ pub fn global(cfg: &Config) -> Vec<Mechanism> {
 }
 
 /// Per-collection summary rows (counts, profile, and whether it is embedded).
+/// One optional part of the engine and whether it is serving.
+///
+/// Every optional capability can be removed (switched off in the config, or
+/// failing) without touching the rest: BM25F keeps answering and each lost part
+/// reports itself here instead of failing a search.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Capability {
+    pub name: &'static str,
+    /// `on`, `off` (configured away) or `degraded` (configured on, not working).
+    pub state: &'static str,
+    pub detail: String,
+}
+
+pub fn capabilities(cfg: &Config, index_dir: &std::path::Path) -> Vec<Capability> {
+    let mut out = vec![Capability {
+        name: "bm25f",
+        state: "on",
+        detail: "SQLite FTS5, always available".into(),
+    }];
+    out.push(if !cfg.vectors_enabled() {
+        Capability { name: "vectors", state: "off", detail: "provider.kind = none: pure BM25F".into() }
+    } else {
+        match crate::provider::Embedder::from_config(cfg) {
+            Ok(Some(e)) => Capability {
+                name: "vectors",
+                state: "on",
+                detail: format!("{} @ {}", e.model_id(), e.endpoint()),
+            },
+            Ok(None) => Capability { name: "vectors", state: "off", detail: "no embedder configured".into() },
+            Err(err) => Capability {
+                name: "vectors",
+                state: "degraded",
+                detail: format!("searches fall back to BM25F: {err:#}"),
+            },
+        }
+    });
+    out.push(if !cfg.reranker.enabled {
+        Capability { name: "reranker", state: "off", detail: "reranker.enabled = false".into() }
+    } else {
+        match crate::provider::RerankerClient::from_config(cfg) {
+            Ok(Some(_)) => Capability {
+                name: "reranker",
+                state: "on",
+                detail: format!("{} @ {}", cfg.reranker.model, cfg.reranker.base_url),
+            },
+            Ok(None) => Capability { name: "reranker", state: "off", detail: "no reranker configured".into() },
+            Err(err) => Capability {
+                name: "reranker",
+                state: "degraded",
+                detail: format!("results keep the fused order: {err:#}"),
+            },
+        }
+    });
+    out.push(if !cfg.search.query_cache_enabled {
+        Capability { name: "query_cache", state: "off", detail: "search.query_cache_enabled = false".into() }
+    } else {
+        match crate::qcache::QueryCache::check(&index_dir.join("query_cache.db")) {
+            Ok(()) => Capability {
+                name: "query_cache",
+                state: "on",
+                detail: format!("up to {} embeddings", cfg.search.query_cache_max_entries),
+            },
+            Err(err) => Capability {
+                name: "query_cache",
+                state: "degraded",
+                detail: format!("every query is embedded afresh: {err:#}"),
+            },
+        }
+    });
+    out
+}
+
 pub fn collections(cfg: &Config, stats: &[crate::model::CollectionStats]) -> Vec<serde_json::Value> {
     let mut out = Vec::new();
     for s in stats {

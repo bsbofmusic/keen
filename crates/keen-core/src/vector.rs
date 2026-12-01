@@ -133,6 +133,83 @@ pub fn count_vectors(conn: &Connection) -> Result<i64> {
     Ok(conn.query_row("SELECT COUNT(*) FROM vec", [], |r| r.get(0))?)
 }
 
+// ---------------------------------------------------------------------------
+// The storage boundary.
+//
+// Everything that touches the `vec` virtual table lives in this module, and the
+// rest of the engine only calls the functions below (plus `put`, `knn`,
+// `write_embeddings`, `chunks_missing_vectors`). Replacing sqlite-vec with
+// another ANN backend (usearch, a future sqlite-vec IVF index) changes this
+// file and the `CREATE VIRTUAL TABLE` line in `schema.rs`, nothing else: the
+// chunk, FTS and `vectors` (rowid <-> chunk_id <-> content hash) tables are
+// ordinary SQLite and stay as they are.
+// ---------------------------------------------------------------------------
+
+/// SQL predicate: a stored vector exists for the row id given by `rowid_expr`
+/// (a correlated point lookup; never write it as `IN (SELECT rowid FROM vec)`,
+/// which materialises the whole table for every row it is evaluated for).
+pub fn has_vector_sql(rowid_expr: &str) -> String {
+    format!("EXISTS (SELECT 1 FROM vec e WHERE e.rowid = {rowid_expr})")
+}
+
+/// Whether the table holds at least one vector. An existence probe, not a
+/// count: the tables hold hundreds of thousands of rows.
+pub fn any_stored(conn: &Connection) -> bool {
+    conn.query_row("SELECT 1 FROM vec LIMIT 1", [], |_| Ok(())).is_ok()
+}
+
+/// A stored vector with this content hash (`vectors.vhash`): its row id.
+pub const REUSABLE_VECTOR_SQL: &str = "SELECT v.rowid FROM vectors v
+      WHERE v.vhash = ?1 AND EXISTS (SELECT 1 FROM vec e WHERE e.rowid = v.rowid)
+      LIMIT 1";
+
+pub fn find_reusable(conn: &Connection, vhash: &str) -> Result<Option<i64>> {
+    use rusqlite::OptionalExtension;
+    Ok(conn.query_row(REUSABLE_VECTOR_SQL, [vhash], |r| r.get(0)).optional()?)
+}
+
+/// The stored (already encoded) bytes of one vector.
+pub fn read_blob(conn: &Connection, rowid: i64) -> Result<Option<Vec<u8>>> {
+    use rusqlite::OptionalExtension;
+    Ok(conn
+        .query_row("SELECT embedding FROM vec WHERE rowid = ?1", [rowid], |r| r.get(0))
+        .optional()?)
+}
+
+/// `(vhash, bytes)` of the vector stored for one chunk, if any.
+pub fn stored_for_chunk(conn: &Connection, chunk_id: &str) -> Result<Option<(String, Vec<u8>)>> {
+    use rusqlite::OptionalExtension;
+    Ok(conn
+        .query_row(
+            "SELECT v.vhash, e.embedding FROM vectors v JOIN vec e ON e.rowid = v.rowid
+              WHERE v.chunk_id = ?1",
+            [chunk_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
+}
+
+/// Write an already-encoded vector (bytes as read back by [`read_blob`]) into
+/// `rowid`. It has to be re-typed with the column's constructor: a bare blob is
+/// read as float32 and rejected by an `int8[N]` column. Never express this as
+/// `INSERT .. SELECT vec_int8(embedding) FROM vec`: SQLite materialises a SELECT
+/// that reads the table it inserts into, the int8 subtype is lost, and the
+/// insert fails every time.
+pub fn store_blob(conn: &Connection, rowid: i64, blob: &[u8], quant: &str) -> Result<()> {
+    let sql = format!("INSERT INTO vec(rowid, embedding) VALUES(?1, {})", stored_expr_for(quant, "?2"));
+    conn.execute(&sql, rusqlite::params![rowid, blob])?;
+    Ok(())
+}
+
+/// Delete the vector of a chunk (found through the `vectors` map).
+pub fn delete_for_chunk(conn: &Connection, chunk_id: &str) -> Result<()> {
+    conn.execute(
+        "DELETE FROM vec WHERE rowid = (SELECT rowid FROM vectors WHERE chunk_id = ?1)",
+        [chunk_id],
+    )?;
+    Ok(())
+}
+
 /// `1 - cosine_distance`, clamped to `[0, 1]`.
 ///
 /// The `vec` table **must** be declared `distance_metric=cosine`. Without it
