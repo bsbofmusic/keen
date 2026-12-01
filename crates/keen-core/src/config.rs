@@ -272,6 +272,14 @@ pub struct Collection {
     pub exclude_prefixes: Vec<String>,
     #[serde(default = "d_true")]
     pub latest_release_only: bool,
+    /// Honour `.gitignore`, `.ignore` and `.keenignore` files found inside the
+    /// collection root (never in a parent directory, never the global ones).
+    #[serde(default = "d_true")]
+    pub respect_ignore: bool,
+    /// Gitignore-style globs, relative to the collection root, whose matches
+    /// are never indexed. They apply even when `respect_ignore = false`.
+    #[serde(default)]
+    pub exclude_globs: Vec<String>,
     #[serde(default = "d_embed_true")]
     pub embed: bool,
 }
@@ -288,6 +296,8 @@ impl Default for Collection {
             include_prefixes: Vec::new(),
             exclude_prefixes: Vec::new(),
             latest_release_only: true,
+            respect_ignore: true,
+            exclude_globs: Vec::new(),
             embed: true,
         }
     }
@@ -345,6 +355,8 @@ impl Config {
                     c.quantization
                 );
             }
+            crate::scan::exclude_matcher(Path::new("/"), &c.exclude_globs)
+                .with_context(|| format!("collection `{}`: exclude_globs", c.name))?;
         }
         Ok(())
     }
@@ -434,5 +446,45 @@ mrl_dimensions = 512
         let cfg: Config = toml::from_str("[provider]\nkind = \"none\"\n").unwrap();
         assert!(!cfg.vectors_enabled());
         assert_eq!(cfg.provider.kind, "none");
+    }
+
+    #[test]
+    fn scan_fields_default_to_the_old_behaviour() {
+        let cfg: Config = toml::from_str("[[collections]]\nname = \"a\"\npath = \"/a\"\n").unwrap();
+        let c = &cfg.collections[0];
+        assert!(c.respect_ignore);
+        assert!(c.exclude_globs.is_empty());
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn scan_fields_are_read_from_toml() {
+        let toml = "[[collections]]\nname = \"a\"\npath = \"/a\"\nrespect_ignore = false\nexclude_globs = [\"drafts/**\", \"*.tmp.md\"]\n";
+        let cfg: Config = toml::from_str(toml).unwrap();
+        let c = &cfg.collections[0];
+        assert!(!c.respect_ignore);
+        assert_eq!(c.exclude_globs, ["drafts/**", "*.tmp.md"]);
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn an_unknown_collection_key_is_still_rejected() {
+        let toml = "[[collections]]\nname = \"a\"\npath = \"/a\"\nrespect_ignores = false\n";
+        assert!(toml::from_str::<Config>(toml).is_err());
+    }
+
+    #[test]
+    fn a_bad_exclude_glob_fails_validation_and_names_the_collection() {
+        for bad in ["[a", "", "!keep.md"] {
+            let mut cfg = Config::default();
+            cfg.collections.push(Collection {
+                name: "wiki".into(),
+                path: "/a".into(),
+                exclude_globs: vec![bad.into()],
+                ..Collection::default()
+            });
+            let err = format!("{:#}", cfg.validate().unwrap_err());
+            assert!(err.contains("collection `wiki`: exclude_globs"), "{bad}: {err}");
+        }
     }
 }
