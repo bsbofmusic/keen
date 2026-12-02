@@ -2,53 +2,152 @@
 
 # keen
 
-**纯 Rust、单文件、严格只读的 Markdown / MCP 混合检索小钢炮。**
+**把本地 Markdown 笔记库秒变「0 内存常驻、开箱即满血」的 CLI / MCP 混合搜索引擎。**
 
 [![Release](https://img.shields.io/github/v/release/bsbofmusic/keen?style=flat-square&color=f0883e)](https://github.com/bsbofmusic/keen/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-3fb950?style=flat-square)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.90%2B-58a6ff?style=flat-square&logo=rust)](Cargo.toml)
 [![MCP](https://img.shields.io/badge/MCP-Official%20rmcp%20SDK-a371f7?style=flat-square)](#mcp-接入)
 
-[English](README.md) · **简体中文** · [完整架构与参数手册](docs/ARCHITECTURE.md)
+[English](README.md) · **简体中文** · [完整技术参考手册](docs/ARCHITECTURE.md)
 
 </div>
 
-`keen` 把任意本地 Markdown 目录（Obsidian 笔记库、第二大脑、技术文档、聊天与会话归档）变成一套极轻、极稳的 **关键词（BM25F）+ 语义向量（`sqlite-vec`）+ 可选重排** 混合搜索引擎，同时提供 CLI 与官方 MCP 接口：**无后台守护进程、闲置 0 MB 内存、绝不修改你的原笔记**。
+用一句话讲透：`keen` 是一个 **14 MB 的纯 Rust 口袋搜索引擎**，专为 Obsidian 笔记库、个人第二大脑、技术文档和聊天归档而生。
+它**不启后台服务（闲置 0 MB 内存）**、**绝不改你的原笔记（100% 只读）**，写完新笔记不用手动敲更新，通过 CLI 或官方 **MCP** 就能直接接进 Claude Code、Cursor、Windsurf。
 
 ```mermaid
 flowchart LR
-    V["Markdown 笔记库 (严格只读)"] --> S["ignore + serde-saphyr + pulldown-cmark"]
+    V["Markdown 笔记库<br/>(100% 严格只读)"] --> S["100% 公版基础设施<br/>ignore + serde-saphyr + pulldown-cmark"]
     S --> DB[("分库单文件 SQLite<br/>FTS5 BM25F + sqlite-vec + 双链边表")]
-    DB --> F["34 项检索机制<br/>一键满血 / 18 项独立开关 / 重排"]
-    F --> C["CLI 与官方 rmcp MCP"]
+    DB --> B["34 项检索机制怪<br/>一键满血 或 18 项独立开关"]
+    B --> O["CLI 与官方 rmcp MCP<br/>(闲置 0 MB 内存)"]
 ```
 
-## 核心亮点
+---
 
-- **零常驻进程，极低资源占用**：14 MB 纯静态 `static-pie` 单文件二进制（无动态库依赖，通吃 Ubuntu / Debian / Rocky / Alpine）。**闲置 0 MB 内存**，在 2 核 4 GB VPS 上跑 56 次并发压测峰值 RSS 仅 **16.1 MB**。
-- **对原笔记 100% 只读**：所有派生索引按集合物理隔离为独立 SQLite 文件，享 ACID 事务保护，单库损坏不连坐其他库。
-- **开箱一键满血（`full_blood = true`）**：总开关一开即拉满全部 18 项已接线机制（共 34 项引擎行为）；关掉后可按 `0/1` 或 `true/false` 独立开关每一项机制。
-- **无守护进程的全自动追平（`auto_sync`）**：查询前在进程内按冷却期与时间预算自动增量同步新笔记与 `[[双链]]`，无需外挂定时器，零 `inotify` 句柄坑，且保证 MCP `stdio` 零污染。
-- **专为中文与无空格长句深度优化**：逐字切分 + 短语邻接 + 稀有度优先二元回退，彻底根治 SQLite FTS5 搜不到两字中文词和无空格长句的老大难问题。
-- **兼容任意模型，支持完全离线**：原生对接任意 OpenAI 兼容 Embedding / Rerank 接口（百炼、OpenAI、硅基流动、本地 Ollama / vLLM），也可 `--mode lexical` 一键切纯机械检索（0 API 消耗）。
+## 两种开法：纯机械零费用模式 vs 一键满血模式
 
-## 真实生产压测数据
+不需要显卡，也不强求 API Key。你可以随时按场景切换，甚至单次查询用 `--mode` 一键切挡：
 
-实测环境：**2 vCPU / 3.8 GiB VPS**，真实双语知识库 **21,073 篇文档 / 458,872 个块**：
-
-| 实测场景 | 成绩 | 说明 |
+| 对比维度 | 纯机械零费用模式（`--mode lexical` 或 `provider.kind = "none"`） | 一键满血模式（`full_blood = true`，默认） |
 | :--- | :--- | :--- |
-| **单次纯词法检索**（`--mode lexical`） | **17 ms** | 纯 BM25F，零外部 API 调用、零费用 |
-| **8 并发纯词法压测**（40 次跨库查询） | **355 ms 中位**（17.7 QPS） | 40/40 零报错、零 SQLite 锁表 |
-| **4 并发 18/18 满血压测**（16 次混合查询） | **556 ms 中位**（4.8 QPS） | BM25F + 向量 + 重排 + 双链 + 同义词全开 |
-| **改头不改正文增量刷新**（20.9 万块分库） | **~57,000 块/分钟** | `chunk_id` 差分 + 关联点查，零向量重算 |
-| **内存与产物体积** | **0 MB 闲置 / 16.1 MB 峰值** | 14 MB 静态 musl 单文件，无外部运行时依赖 |
+| **大白话体感** | 像带大脑的 `ripgrep`：精准字面、短语匹配、减号排除、元数据过滤、双链加权全都有。 | 忘了原词也能听懂人话，自动语义召回 + 交叉重排 + 离题防幻觉警告。 |
+| **费用与联网** | **0 元、100% 纯离线**（零外部请求） | 兼容任意 OpenAI 协议 Embedding / Rerank（百炼、OpenAI、硅基流动或本地 Ollama/vLLM） |
+| **实测速度** *(2 核 VPS / 45.8 万块)* | 单次 **17 ms** · 8 并发中位 **355 ms**（17.7 QPS） | 4 并发中位 **556 ms**（4.8 QPS），自带查询缓存与 `margin_bypass` 聪明跳过 |
+| **最适合场景** | 搜代码名（`margin_bypass`）、专有名词、离线笔记本、做 A/B 对照基线 | 搜口语长问句、模糊记忆、跨词联想、给 AI Agent 兜底防瞎编 |
+
+---
+
+## 底座公版率 100%（不造底层轮子，把维护税压到地板）
+
+`keen` 遵循**「公版造底盘，薄胶水做检索大脑」**理念：全部底层基础设施均采用 Rust 生态头部稳定公版（**基础组件公版率 100%，14 MB 二进制体量中公版占比超 95%，`Cargo.lock` 依托 270 个成熟 crate**），自研代码只聚焦市面上买不到的检索机制与护栏：
+
+| 模块位置 | 选用公版 | 大白话作用 |
+| :--- | :--- | :--- |
+| **命令行与防呆校验** | `clap` | Rust CLI 事实标准，根治手写参数解析边界 Bug。 |
+| **多线程目录扫盘** | `ignore`（`ripgrep` 同款） | 原生吃 `.gitignore` / `.ignore`，高速并发扫盘。 |
+| **YAML / OKF 文件头解析** | `serde-saphyr` | 纯 Rust YAML 1.2（`#![deny(unsafe_code)]`），安全替代已弃用的 `serde_yaml`。 |
+| **Markdown 解析与切块** | `pulldown-cmark` + `text-splitter` | 代码围栏内 `#` 绝不误判为标题，支持可选 AST 结构感知切块。 |
+| **MCP 协议层** | `rmcp`（官方 Rust MCP SDK） | 自动生成 JSON Schema，严格对齐最新 MCP 协议与纯净 `stdio`。 |
+| **存储、全文与向量引擎** | `rusqlite` + SQLite FTS5 + `sqlite-vec` | 单文件 ACID 事务保护，闲置 0 MB 内存，无需运维任何数据库服务。 |
+| **网络与加密** | `ureq` + `rustls` | 极简同步 HTTP 客户端，通吃各大模型厂商与本地服务。 |
+
+仓库已启用 **每周 Dependabot 自动巡检**（`.github/dependabot.yml`），自动分组提 PR 并跑 CI 单测跟踪上游稳定版。
+
+---
+
+## 真·全动态可控：一键满血总开关 + 18 项独立小开关
+
+- **`full_blood = true`（或 `1`，默认）**：无脑一键满血，自动拉满所有已接线能力（绝不伪造未配置的外部凭证），小白装上即享最佳效果。
+- **`full_blood = false`（或 `0`）**：控制权完全交还给 **18 个独立 `0/1`（`true/false`）小开关**，进阶玩家可逐项自由拔插。
+- **`keen status` 透明自报**：实时输出 `version`、`full_blood` 状态、全部 **18 项开关**（配置值 / 可用性 / 生效真态 / 是否被总开关覆盖）以及 **34 项机制**。
+
+<details>
+<summary><b>点此展开：18 项独立动态开关清单</b></summary>
+
+| 开关名 | 控制什么（大白话） | 满血默认态 |
+| :--- | :--- | :--- |
+| `vectors` | 语义向量检索（`sqlite-vec`） | 开（配置 Provider 后生效） |
+| `rerank` | 交叉编码器二次精排 | 开（配置 Reranker 后生效） |
+| `margin_bypass` | 第一名明显拉开第二名时直接跳过重排省时省钱 | 开 |
+| `query_cache` | 本地查询向量 LRU 缓存（`query_cache.db`） | 开 |
+| `auto_sync` | 查询前进程内节流自动追平新笔记与双链（无守护进程） | 开 |
+| `backlink_boost` | 根据 `[[双链]]` 与 `sources` 入度给核心总纲页加轻量权重 | 开 |
+| `query_operators` | `"精确短语"` 与 `-排除词` 在词法/向量双臂对称生效 | 开 |
+| `synonyms` | 个人热词同义词表（命中自动注入阻尼 `lex` 通道） | 开（配了 `[synonyms].groups` 后生效） |
+| `proximity_boost` | 查词在原文里挨得越近加分越高（`FTS5 NEAR`） | 开 |
+| `autocut` | 悬崖截断，自动切掉低相关凑数尾巴 | 开 |
+| `mmr` | 多样性重排，防止高度重复片段霸屏 | 开 |
+| `per_document_quota` | 单文档配额限制，防止一篇超长记录占满返回窗口 | 开 |
+| `adjacent_dedup` | 自动剔除同一文件里行号紧挨着的重叠块 | 开 |
+| `neighbour_readback` | 返回命中块时自动拼回上下文邻块，不截断句子 | 开 |
+| `identifier_split` | 自动拆 `snake_case` / `camelCase` / `kebab-case` 同时保留原词 | 开 |
+| `cjk_long_query_fallback` | 无空格中文长句按稀有度优先做二元切词回退 | 开 |
+| `off_topic_signal` | 绝对向量相似度分档（`high` / `medium` / `low`）提示离题 | 开 |
+| `off_topic_lexical_grounding` | 向量命中若零字面支撑，强制压低置信度防 AI 幻觉 | 开 |
+
+</details>
+
+<details>
+<summary><b>点此展开：34 项内置检索与工程护栏机制全清单</b></summary>
+
+1. **多字段加权 BM25F**（`path`/`title`/`heading`/`body`/`tags` 独立权重）
+2. **中文逐字切分与短语邻接**（彻底修复 SQLite FTS5 搜不到两字中文词的通病）
+3. **无空格中文长句稀有度回退**（把长句 BM25 耗时从 2.5 秒压到百毫秒级）
+4. **代码标识符拆分**（搜 `bypass` 能命中 `margin_bypass`，搜全称也精准命中）
+5. **精确短语与排除语法**（`"精确短语"` + `-排除词` 双臂对称生效）
+6. **个人同义词热加载**（`[synonyms]` 零模型扩展个人黑话）
+7. **显式词法提示词**（`--lex` / MCP `lex` 独立阻尼子查询）
+8. **元数据预过滤下推**（YAML/OKF 条件过滤同时作用于 BM25 与向量臂）
+9. **零模型面包屑头**（`[路径]/[标题]/[日期]/[来源]` 自动拼入块头提升上下文）
+10. **代码围栏保护切块**（绝不把代码块拦腰砍断，支持可选 Markdown AST 切块）
+11. **内容寻址向量去重**（`vhash` 确保未改段落永不重复算向量）
+12. **单轮 `vhash` 幂等与连续报错熔断**（从根源防止内部 Bug 死循环空转烧额度）
+13. **可选限额护栏**（默认 `embed_limit = 0` 不挡正常建库，支持 `--embed-limit N` / `--no-embed` 按需开启）
+14. **184 倍提速改头差分刷新**（只改 frontmatter 时按 `chunk_id` 原地更新，零向量写入）
+15. **单文件外科定向重算**（`keen index --collection X --path file.md --force`）
+16. **进程内节流自动追平 `auto_sync`**（冷却期 + 时间预算 + 非阻塞文件锁，MCP `stdout` 零污染）
+17. **双链图谱加权 `backlink_boost`**（解析 `[[双链]]` 与 `sources`，封顶 `+0.05`，零重嵌成本）
+18. **业务日期时效衰减**（优先读 frontmatter `date`/`started_at`/`created`，不被批量重洗 `mtime` 欺骗）
+19. **单文件向量检索（`sqlite-vec`）**（封装在独立 `vector.rs` 适配器后，便于未来热替换）
+20. **MRL 维度截断**（按分库独立配置向量维度）
+21. **标量量化**（支持 `int8` 省 4 倍空间与 `f32`）
+22. **查询侧指令前缀**（为 Qwen3 等指令型向量模型按需开启）
+23. **查询向量本地 LRU 缓存**（键含模型、端点、维度与指令状态，换配置绝不串缓存）
+24. **RRF 候选融合**（带头部排名加成的倒数排名融合）
+25. **意图感知凸组合打分**（按查询意图动态分配词法与向量权重）
+26. **词距邻近加分**（`FTS5 NEAR` 最高 `+0.06`，只加分不误杀）
+27. **可选交叉重排器**（融合分与重排分加权精排）
+28. **重排聪明跳过（`margin_bypass`）**（第一名断层领先时免去网络重排往返）
+29. **MMR 多样性重排**（避免同质片段扎堆）
+30. **单文档配额上限**（默认每篇最多占 2 个坑位）
+31. **邻块去重**（过滤同一文件里首尾相连的重复切片）
+32. **AutoCut 悬崖截断**（自动砍掉分数断崖下跌后的噪音结果）
+33. **离题雷达与字面锚定**（专门帮 AI Agent 识别「库里根本没这事」防幻觉）
+34. **全套自检工具箱**（`keen status`、`keen doctor` 含降级提示、`keen miss` 逐层淘汰追踪、`keen prune` 孤儿清理）
+
+</details>
+
+---
+
+## 真实生产压测成绩
+
+实测环境：**2 核 / 3.8 GiB Linux VPS**，真实双语笔记库 **21,073 篇文档 / 458,872 个块**（6 个独立 SQLite 分库）：
+
+| 实测场景 | 成绩 | 实测条件 |
+| :--- | :--- | :--- |
+| **单次纯机械查询**（`--mode lexical`） | **17 ms** | 单线程、0 次外部 API、0 费用 |
+| **8 并发纯机械压测**（40 次跨库查询） | **355 ms 中位**（17.7 QPS） | 40/40 通过，0 SQLite 锁表 |
+| **4 并发 18/18 满血压测**（16 次混合查询） | **556 ms 中位**（4.8 QPS） | 18/18 开关全开，16/16 通过 |
+| **仅改文件头增量刷新**（20.9 万块分库） | **~57,000 块/分钟** | `chunk_id` 差分 + 点查（提速 ~184 倍，0 重嵌） |
+| **资源占用** | **0 MB 闲置 · 16.1 MB 峰值** | 14 MB 静态 musl 单文件（通吃主流 Linux） |
+
+---
 
 ## 三步快速上手
 
 ### 1. 安装
-
-直接从 [Releases](https://github.com/bsbofmusic/keen/releases/latest) 下载静态 Linux x86_64 二进制：
 
 ```bash
 curl -fsSL https://github.com/bsbofmusic/keen/releases/latest/download/keen-linux-x86_64 -o ~/.local/bin/keen
@@ -56,20 +155,16 @@ chmod +x ~/.local/bin/keen
 keen --version
 ```
 
-或源码编译（Rust 1.90+）：
-
-```bash
-cargo install --path crates/keen-cli
-```
+或源码编译（Rust 1.90+）：`cargo install --path crates/keen-cli`
 
 ### 2. 配置（`~/.config/keen/config.toml`）
 
 ```toml
 [provider]
-kind = "none" # 接入语义向量改为 "openai-compatible"，配好 base_url / model / api_key_file
+kind = "none" # 零费用纯离线模式；接入语义向量改为 "openai-compatible"
 
 [search]
-full_blood = true # 1/true 一键满血；0/false 交还给 18 项独立小开关
+full_blood = true # 1/true 一键满血；0/false 独立控制全部 18 个小开关
 
 [[collections]]
 name = "notes"
@@ -77,29 +172,19 @@ path = "/path/to/your/markdown-vault"
 include_by_default = true
 ```
 
-### 3. 建库与检索
+### 3. 开跑
 
 ```bash
-# 构建派生索引（对原笔记 100% 只读）
-keen index
-
-# 满血混合检索（开启 auto_sync 后新增/修改笔记自动追平）
-keen search --query "记忆库架构" --filter "status == 'stable'"
-
-# 极速纯机械检索 + 精确短语与排除语法
-keen search --query '"记忆生命周期" -草稿' --mode lexical
-
-# 单文件外科手术式定向重算（不连坐同库其他文档）
-keen index --collection notes --path concepts/example.md --force
-
-# 全状态自报与健康自检（展示 34 项机制 + 18 项开关 + 版本号）
-keen status
-keen doctor
+keen index                                                               # 建索引（原笔记 100% 只读）
+keen search --query "记忆库架构" --filter "status == 'stable'"           # 满血混合检索（auto_sync 自动追平新笔记）
+keen search --query '"记忆生命周期" -草稿' --mode lexical                 # 极速 0 费用纯机械 + 精确短语/排除
+keen index --collection notes --path concepts/example.md --force         # 单文件定向重算（不连坐同库）
+keen status && keen doctor                                               # 查看 18 项开关真态与健康检查
 ```
 
 ## MCP 接入
 
-`keen mcp` 基于官方 Rust MCP SDK（`rmcp`）暴露 5 个只读工具（`keen_search`、`keen_get`、`keen_metadata`、`keen_status`、`keen_doctor`），自动生成 JSON Schema，可直接接入 Claude Code、Cursor、Windsurf 或 AgentGateway：
+`keen mcp` 基于官方 Rust MCP SDK（`rmcp`）暴露 5 个只读工具（`keen_search`、`keen_get`、`keen_metadata`、`keen_status`、`keen_doctor`），可直接接入 Claude Code、Cursor、Windsurf 或 AgentGateway：
 
 ```json
 {
@@ -112,14 +197,7 @@ keen doctor
 }
 ```
 
-## 内置机制速览（34 项机制 / 18 项独立开关）
-
-- **混合召回与融合**：多字段加权 BM25F、`sqlite-vec` 向量检索（MRL + `int8`/`f32`）、RRF 合并与凸组合打分、可选重排器 + `margin_bypass` 聪明跳过。
-- **防幻觉与精准过滤**：`"精确短语"` 与 `-排除词` 双臂对称生效、离题低置信度信号（`off_topic_signal`）、`autocut` 悬崖截断、MMR 多样性、单文档配额、`keen miss` 零命中链路诊断。
-- **知识图谱与个性化**：零重嵌 `backlink_boost`（解析 `[[双链]]` 与 frontmatter `sources`，对数阻尼封顶 `+0.05`）、业务日期时效衰减（不被批量重洗 `mtime` 误导）、可配 `[synonyms]` 个人同义词表、SQL 下推元数据过滤。
-- **工程韧性**：内容寻址 `vhash` 去重、同轮幂等 + 连续报错熔断防 Bug 空转、`keen prune` 孤儿索引清理、每周 Dependabot 自动跟踪上游公版更新。
-
-完整配置项、中文分词原理、公版依赖台账与架构不变量详见 **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**。
+完整配置参数、中文分词细节与架构不变量详见 **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**。
 
 ## 开源协议
 

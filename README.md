@@ -2,53 +2,152 @@
 
 # keen
 
-**A pure-Rust, single-binary, read-only hybrid search blade for Markdown vaults & MCP.**
+**Give your local Markdown notes & AI agents instant, zero-daemon hybrid search.**
 
 [![Release](https://img.shields.io/github/v/release/bsbofmusic/keen?style=flat-square&color=f0883e)](https://github.com/bsbofmusic/keen/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-3fb950?style=flat-square)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.90%2B-58a6ff?style=flat-square&logo=rust)](Cargo.toml)
 [![MCP](https://img.shields.io/badge/MCP-Official%20rmcp%20SDK-a371f7?style=flat-square)](#mcp-integration)
 
-**English** · [简体中文](README.zh-CN.md) · [Deep Architecture & Reference](docs/ARCHITECTURE.md)
+**English** · [简体中文](README.zh-CN.md) · [Deep Reference](docs/ARCHITECTURE.md)
 
 </div>
 
-`keen` turns any local Markdown folder (Obsidian vaults, personal second brains, docs, chat/session logs) into a fast, hybrid keyword + semantic search engine for both humans (CLI) and AI agents (MCP) — with **zero daemon, 0 MB idle RAM, and zero write path into your notes**.
+Think of `keen` as a **14 MB pocket search engine** for your Obsidian vault, docs, or personal second brain.
+It never runs a background server (**0 MB idle RAM**), never edits your Markdown files (**100% read-only**), and works equally well from the terminal (CLI) or inside Claude Code / Cursor / Windsurf via official **MCP**.
 
 ```mermaid
 flowchart LR
-    V["Markdown Vault (Read-Only)"] --> S["ignore + serde-saphyr + pulldown-cmark"]
-    S --> DB[("Per-Collection SQLite<br/>FTS5 BM25F + sqlite-vec + Links")]
-    DB --> F["34 Retrieval Mechanisms<br/>full_blood / 18 Switches / Rerank"]
-    F --> C["CLI & Official rmcp MCP"]
+    V["Your Markdown Vault<br/>(100% Read-Only)"] --> S["Battle-Tested Crates<br/>ignore + serde-saphyr + pulldown-cmark"]
+    S --> DB[("Single-File SQLite / Collection<br/>FTS5 BM25F + sqlite-vec + Backlinks")]
+    DB --> B["34 Retrieval Mechanisms<br/>full_blood = 1 or 18 Switches"]
+    B --> O["CLI & Official rmcp MCP<br/>(0 MB Idle RAM)"]
 ```
 
-## Why keen?
+---
 
-- **Zero Daemon, Tiny Footprint**: Single 14 MB `static-pie` Linux binary (no shared libraries, no background server). **0 MB idle RAM**, **16.1 MB peak RSS** under 56 concurrent queries on a 2-vCPU / 4 GB VPS.
-- **Strictly Read-Only on Your Vault**: Your Markdown files are never modified. Each collection lives in its own isolated SQLite file with ACID durability.
-- **Out-of-the-Box Full Blood (`full_blood = true`)**: One master switch enables all 18 wired mechanisms (34 total engine behaviors), or flip `full_blood = false` to toggle every mechanism independently (`0/1` or `true/false`).
-- **Auto-Sync Without a Daemon**: Throttled in-process `auto_sync` catches up newly added/edited notes and `[[wikilink]]` backlinks right before querying (respecting cooldown, time budget, non-blocking locks, and 100% pure MCP `stdio`).
-- **First-Class CJK / Chinese Search**: Per-character Han tokenization + phrase matching + rarest-first bigram fallback solves SQLite FTS5's classic 2-character Chinese and unspaced sentence blind spots.
-- **Provider-Agnostic & Offline-Ready**: Plug in any OpenAI-compatible embedding or rerank endpoint (Qwen/DashScope, OpenAI, SiliconFlow, local Ollama/vLLM), or run `--mode lexical` / `provider.kind = "none"` completely offline.
+## Two Ways to Drive `keen`: Zero-Cost Mechanical vs. Full-Blood
+
+You don't need an API key or GPU to start. Pick the mode that fits your moment, or switch per query with `--mode`:
+
+| | Zero-Cost Mechanical Mode (`--mode lexical` / `provider.kind = "none"`) | Full-Blood Mode (`full_blood = true`, Default) |
+| :--- | :--- | :--- |
+| **Plain-English Feel** | Like `ripgrep` with a brain: exact keywords, phrases, exclusions, metadata filters, and `[[wikilink]]` graph boost. | Understands vague questions even when you forget the exact words, reranks top hits, and warns when a query is off-topic. |
+| **API Cost & Network** | **$0, 100% offline** (zero external requests) | Uses any OpenAI-compatible Embedding & Rerank API (DashScope/Qwen, OpenAI, SiliconFlow, or local Ollama/vLLM) |
+| **Measured Speed** *(2-vCPU VPS, 458k chunks)* | **17 ms** single query · **355 ms p50** under 8 concurrent threads (17.7 QPS) | **556 ms p50** under 4 concurrent threads (4.8 QPS), with local query cache & `margin_bypass` |
+| **Best For** | Exact terms, code identifiers (`margin_bypass`), filenames, offline laptops, instant A/B baseline | Conversational questions, fuzzy memories, cross-language concepts, anti-hallucination AI agent recall |
+
+---
+
+## 100% Public-Crate Foundation (Zero Reinvented Wheels)
+
+`keen` follows a strict **"public crates for the chassis, thin Rust glue for the retrieval brain"** philosophy. Every foundational layer is delegated to a battle-tested upstream Rust crate (**100% of infrastructure slots, >95% of the 14 MB binary, 270 crates in `Cargo.lock`**), keeping long-term maintenance tax near zero:
+
+| Layer | Upstream Public Crate | Why We Use It (Plain English) |
+| :--- | :--- | :--- |
+| **CLI & Validation** | `clap` | De facto Rust CLI standard; zero hand-rolled flag bugs. |
+| **Directory Walker** | `ignore` (from `ripgrep`) | Respects `.gitignore` / `.ignore` natively with fast parallel traversal. |
+| **Frontmatter (OKF / YAML)** | `serde-saphyr` | Pure-Rust YAML 1.2 (`#![deny(unsafe_code)]`), replaces deprecated `serde_yaml`. |
+| **Markdown Parsing & Chunking** | `pulldown-cmark` + `text-splitter` | Code-fence-safe headings & optional AST structure-aware chunking. |
+| **MCP Server Protocol** | `rmcp` (Official Rust MCP SDK) | Auto-generated JSON Schemas, spec-compliant `stdio` transport. |
+| **Storage, Full-Text & Vectors** | `rusqlite` + SQLite FTS5 + `sqlite-vec` | Single-file ACID durability, 0 MB idle RAM, zero daemon to babysit. |
+| **HTTP & TLS** | `ureq` + `rustls` | Lightweight synchronous HTTP client for any OpenAI-compatible provider. |
+
+Upstream dependencies are tracked automatically via **weekly Dependabot PRs** (`.github/dependabot.yml`) verified by GitHub Actions CI.
+
+---
+
+## Dynamic Control: One Master Switch or 18 Independent Knobs
+
+- **`full_blood = true` (or `1`, Default)**: One-click full power. Automatically activates every wired mechanism (without faking missing credentials) so beginners get the best recall out of the box.
+- **`full_blood = false` (or `0`)**: Hands control back to **18 independent `0/1` (`true/false`) switches**, letting power users toggle every single mechanism individually.
+- **`keen status` Self-Reporting**: Always prints the live `version`, `full_blood` state, all **18 resolved switches** (`configured` vs. `available` vs. `effective` vs. `overridden`), and all **34 mechanisms**.
+
+<details>
+<summary><b>Click to view all 18 Independent Dynamic Switches</b></summary>
+
+| Switch | What It Controls | Default (with `full_blood = true`) |
+| :--- | :--- | :--- |
+| `vectors` | Semantic vector search (`sqlite-vec`) | On (when provider configured) |
+| `rerank` | Cross-encoder reranking over top candidates | On (when reranker configured) |
+| `margin_bypass` | Skip reranker call when #1 already leads #2 decisively | On |
+| `query_cache` | Local LRU cache for query embeddings (`query_cache.db`) | On |
+| `auto_sync` | Throttled in-process incremental catch-up before querying (no daemon) | On |
+| `backlink_boost` | Log-damped tiebreaker bonus for notes linked by `[[wikilinks]]` / `sources` | On |
+| `query_operators` | `"exact phrase"` and `-exclusion` enforced on both lexical & vector arms | On |
+| `synonyms` | Config-driven personal synonym groups injected as damped `lex` hints | On (when `[synonyms].groups` set) |
+| `proximity_boost` | Bonus when query terms appear close together (`FTS5 NEAR`) | On |
+| `autocut` | Cliff detection that trims low-relevance tail hits automatically | On |
+| `mmr` | Maximal Marginal Relevance diversity re-ordering | On |
+| `per_document_quota` | Caps chunks per file so one huge transcript can't flood results | On |
+| `adjacent_dedup` | Drops overlapping neighboring chunks from the same file | On |
+| `neighbour_readback` | Attaches surrounding context chunks cleanly | On |
+| `identifier_split` | Splits `snake_case` / `camelCase` / `kebab-case` while keeping exact tokens | On |
+| `cjk_long_query_fallback` | Rarest-first character-bigram fallback for unspaced Chinese sentences | On |
+| `off_topic_signal` | Absolute cosine similarity band (`high` / `medium` / `low`) to flag off-topic queries | On |
+| `off_topic_lexical_grounding` | Forces `low` confidence if vector hits have zero lexical support | On |
+
+</details>
+
+<details>
+<summary><b>Click to view all 34 Built-In Retrieval & Safety Mechanisms</b></summary>
+
+1. **Weighted BM25F** (`path`/`title`/`heading`/`body`/`tags`)
+2. **CJK Per-Char Tokenization** (fixes SQLite FTS5's 2-character Chinese zero-hit blind spot)
+3. **CJK Long-Query Rarest-First Fallback** (cuts unspaced sentence BM25 from ~2.5 s to ~150 ms)
+4. **Identifier Splitting** (`margin_bypass` matches both `bypass` and `margin_bypass`)
+5. **Query Operators** (`"exact phrase"` + `-exclusion` symmetrically on both arms)
+6. **Personal Synonym Groups** (`[synonyms]` zero-LLM query expansion)
+7. **Caller Lexical Hints** (`--lex` / MCP `lex` damped BM25F sub-queries)
+8. **Metadata Prefilter Pushdown** (YAML/OKF filters shared by both BM25 and vector arms)
+9. **Breadcrumb Headers** (`[path]/[heading]/[date]/[src]` zero-LLM contextual chunking)
+10. **Fence-Safe Chunking** (never splits inside code blocks; opt-in Markdown AST mode)
+11. **Content-Addressed Vector Dedup** (`vhash` skips re-embedding unchanged text)
+12. **Per-Run `vhash` Idempotency & Error Circuit Breaker** (prevents bug loops from burning API quota)
+13. **Opt-In Spend Guard** (`embed_limit = 0` off by default; `--embed-limit N` / `--no-embed` on demand)
+14. **184x Header-Only Diff Refresh** (`chunk_id` diff touches zero vectors when only frontmatter changes)
+15. **Surgical Single-File Re-Index** (`keen index --collection X --path file.md --force`)
+16. **Throttled In-Process `auto_sync`** (cooldown + time budget + non-blocking lock, 0 MB idle RAM)
+17. **Backlink Graph Boost** (`[[wikilinks]]` + `sources` in-degree, `+0.05` cap, zero re-embedding)
+18. **Business-Date Recency Decay** (prefers frontmatter `date`/`started_at`/`created` over `mtime`)
+19. **Vector Search (`sqlite-vec`)** (single-file ACID, isolated behind a swappable adapter)
+20. **Matryoshka (MRL) Dimension Truncation** (configurable per collection)
+21. **Scalar Quantization** (`int8` 4x smaller or `f32`)
+22. **Query Instruction Prefix** (opt-in for Qwen3 / instruction-tuned embedding models)
+23. **Query Embedding LRU Cache** (keyed on endpoint + model + dims + instruction)
+24. **RRF Candidate Merge** (rank-based candidate pooling with top-rank bonuses)
+25. **Intent-Weighted Convex Fusion** (blends normalized BM25 and cosine similarity honestly)
+26. **Proximity Boost** (`FTS5 NEAR` bonus up to `+0.06`, never drops hits)
+27. **Optional Cross-Encoder Rerank** (0.4 fused + 0.6 rerank over top candidates)
+28. **Reranker Margin Bypass** (skips rerank HTTP round-trip when top-1 is already decisive)
+29. **MMR Diversity Re-Ordering** (prevents near-duplicate passages from crowding the window)
+30. **Per-Document Quota** (default max 2 chunks per file)
+31. **Adjacent Chunk Dedup** (removes touching line ranges from the same document)
+32. **AutoCut Cliff Detection** (trims padded tail results automatically)
+33. **Off-Topic Signal & Lexical Grounding** (anti-hallucination safety net for AI agents)
+34. **Diagnostic Suite** (`keen status`, `keen doctor` with degraded reporting, `keen miss` stage tracer, `keen prune`)
+
+</details>
+
+---
 
 ## Measured Production Benchmarks
 
-Measured on a **2-vCPU / 3.8 GiB VPS** over a real **21,073-document / 458,872-chunk** bilingual Markdown vault:
+Tested on a **2-vCPU / 3.8 GiB Linux VPS** over a real **21,073-document / 458,872-chunk** bilingual Markdown vault (6 isolated SQLite collections):
 
-| Workload | Result | Notes |
+| Workload | Measured Result | Conditions |
 | :--- | :--- | :--- |
-| **Single Lexical Query** (`--mode lexical`) | **17 ms** | Pure BM25F, 0 API calls, 0 cost |
+| **Single Lexical Query** (`--mode lexical`) | **17 ms** | Single-threaded, 0 API calls, 0 cost |
 | **8-Thread Concurrent Lexical** (40 queries) | **355 ms p50** (17.7 QPS) | 40/40 pass, 0 SQLite lock errors |
-| **4-Thread Concurrent Full-Blood** (16 queries, 18/18 ON) | **556 ms p50** (4.8 QPS) | BM25F + `sqlite-vec` + Rerank + Backlinks + Synonyms |
-| **Incremental Header Refresh** (209k-chunk collection) | **~57,000 chunks/min** | `chunk_id` diffing + correlated point lookup (~184x faster, 0 re-embeds) |
-| **Memory & Binary** | **0 MB idle / 16.1 MB peak RSS** | 14 MB static musl binary, runs on Ubuntu/Debian/Rocky/Alpine |
+| **4-Thread Concurrent Full-Blood** (16 queries) | **556 ms p50** (4.8 QPS) | 18/18 switches ON, 16/16 pass |
+| **Header-Only Refresh** (209k chunks) | **~57,000 chunks/min** | `chunk_id` diff + point lookup (~184x faster, 0 re-embeds) |
+| **Footprint** | **0 MB idle · 16.1 MB peak RSS** | 14 MB static musl binary (Ubuntu/Debian/Rocky/Alpine) |
+
+---
 
 ## Quick Start (3 Steps)
 
 ### 1. Install
-
-Download the static Linux x86_64 binary from [Releases](https://github.com/bsbofmusic/keen/releases/latest):
 
 ```bash
 curl -fsSL https://github.com/bsbofmusic/keen/releases/latest/download/keen-linux-x86_64 -o ~/.local/bin/keen
@@ -56,20 +155,16 @@ chmod +x ~/.local/bin/keen
 keen --version
 ```
 
-Or build from source (Rust 1.90+):
-
-```bash
-cargo install --path crates/keen-cli
-```
+Or build from source (Rust 1.90+): `cargo install --path crates/keen-cli`
 
 ### 2. Configure (`~/.config/keen/config.toml`)
 
 ```toml
 [provider]
-kind = "none" # or "openai-compatible" with base_url, model, api_key_file
+kind = "none" # Zero-cost offline mode. Switch to "openai-compatible" for full-blood semantic search.
 
 [search]
-full_blood = true # 1/true = enable every wired mechanism; 0/false = per-switch control
+full_blood = true # 1/true = all wired mechanisms ON; 0/false = control each of the 18 switches
 
 [[collections]]
 name = "notes"
@@ -77,29 +172,19 @@ path = "/path/to/your/markdown-vault"
 include_by_default = true
 ```
 
-### 3. Index & Search
+### 3. Run
 
 ```bash
-# Build the derived SQLite index (your vault stays 100% read-only)
-keen index
-
-# Hybrid search (auto_sync keeps new/edited notes fresh automatically)
-keen search --query "memory architecture" --filter "status == 'stable'"
-
-# Instant pure-lexical search (zero API calls) or query operators
-keen search --query '"exact phrase" -noise' --mode lexical
-
-# Surgical single-file re-index & re-embed without touching the rest of the collection
-keen index --collection notes --path concepts/example.md --force
-
-# Diagnostics & self-reporting status (all 34 mechanisms + 18 switches)
-keen status
-keen doctor
+keen index                                                               # Build index (vault stays 100% read-only)
+keen search --query "memory architecture" --filter "status == 'stable'"  # Hybrid search (auto_sync keeps it fresh)
+keen search --query '"exact phrase" -draft' --mode lexical               # Instant $0 lexical search + operators
+keen index --collection notes --path concepts/example.md --force         # Surgical single-file re-index
+keen status && keen doctor                                               # Inspect all 18 switches & health
 ```
 
 ## MCP Integration
 
-`keen mcp` serves 5 read-only tools (`keen_search`, `keen_get`, `keen_metadata`, `keen_status`, `keen_doctor`) over the official Rust MCP SDK (`rmcp`) with auto-generated JSON Schemas and strict `stdio` purity:
+`keen mcp` serves 5 read-only tools (`keen_search`, `keen_get`, `keen_metadata`, `keen_status`, `keen_doctor`) over the official Rust MCP SDK (`rmcp`) with strict `stdio` purity:
 
 ```json
 {
@@ -112,14 +197,7 @@ keen doctor
 }
 ```
 
-## Key Mechanisms (34 Built-In, 18 Independent Switches)
-
-- **Retrieval & Fusion**: Weighted BM25F (`path`/`title`/`heading`/`body`/`tags`), `sqlite-vec` cosine search (MRL + `int8`/`f32`), RRF candidate merge + convex score fusion, optional cross-encoder reranker with `margin_bypass`.
-- **Precision & Anti-Hallucination**: `"exact phrase"` & `-exclusion` operators enforced symmetrically on both arms, `off_topic_signal` + lexical grounding guard, `autocut` cliff detection, MMR diversity, per-document quota, adjacent chunk dedup, `keen miss` elimination tracer.
-- **Knowledge Graph & Personalization**: Zero-re-embed `backlink_boost` (`[[wikilinks]]` + frontmatter `sources`, log-damped `+0.05` cap), business-date recency decay (never fooled by bulk `mtime` restamps), config-driven `[synonyms]` groups, SQL-pushdown OKF/YAML metadata filters.
-- **Production Safety**: Content-addressed `vhash` dedup, per-run idempotency + consecutive-error circuit breaker, opt-in `embed_limit`, `keen prune` orphan cleanup, weekly Dependabot + CI.
-
-For full configuration options, CJK tokenizer details, upstream crate registry, and architecture invariants, see **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
+For full config reference, CJK tokenizer math, and architecture invariants, see **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
 
 ## License
 
