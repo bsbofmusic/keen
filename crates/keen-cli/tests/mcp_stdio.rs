@@ -565,10 +565,13 @@ fn mcp_search_supports_mode_and_full_blood_and_rejects_conflicts() {
     let env = Env::new();
     let mut c = Client::start(&env);
 
-    // Status exposes full_blood + switches parity with the CLI.
+    // Status and doctor expose version + full_blood + switches parity with the CLI.
     let st = payload(&c.call("keen_status", json!({})));
+    assert_eq!(st["version"], env!("CARGO_PKG_VERSION"), "{st}");
     assert_eq!(st["full_blood"], true, "{st}");
-    assert!(st["switches"].as_array().unwrap().len() >= 15, "{st}");
+    assert!(st["switches"].as_array().unwrap().len() >= 18, "{st}");
+    let doc = payload(&c.call("keen_doctor", json!({})));
+    assert_eq!(doc["version"], env!("CARGO_PKG_VERSION"), "{doc}");
 
     // Lexical mode works and reports itself in routing.
     let lex = payload(&c.call(
@@ -593,4 +596,41 @@ fn mcp_search_supports_mode_and_full_blood_and_rejects_conflicts() {
     assert_eq!(conflict["isError"], true, "{conflict}");
     let bogus = c.call("keen_search", json!({ "query": "zebra", "mode": "turbo" }));
     assert_eq!(bogus["isError"], true, "{bogus}");
+}
+
+#[test]
+fn mcp_auto_sync_indexes_new_note_without_polluting_stdio() {
+    let env = Env::new();
+    let mut c = Client::start(&env);
+
+    // Add a brand-new note with a wikilink after the server has already started,
+    // without calling `keen index`.
+    let vault = env.root.join("vault");
+    std::fs::write(
+        vault.join("fresh_mcp.md"),
+        "# Cobalt Beacon\n\nCobalt beacon links directly to [[stable]].\n",
+    )
+    .unwrap();
+
+    // The very first `keen_search` triggers `auto_sync` in-process, keeps the
+    // JSON-RPC stdio stream completely clean, and returns the new note.
+    let first = payload(&c.call("keen_search", json!({ "query": "Cobalt Beacon", "explain": true })));
+    assert_eq!(hit_paths(&first), vec!["fresh_mcp.md"], "{first}");
+    assert!(
+        first["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n.as_str().unwrap_or("").starts_with("auto_sync:wiki:+1/")),
+        "{first}"
+    );
+
+    // Second search inside cooldown does not re-scan.
+    std::fs::write(
+        vault.join("during_cooldown_mcp.md"),
+        "# Quiet Cooldown\n\nAdded inside the 60s cooldown window.\n",
+    )
+    .unwrap();
+    let second = payload(&c.call("keen_search", json!({ "query": "Quiet Cooldown" })));
+    assert!(hit_paths(&second).is_empty(), "cooldown must skip rescan: {second}");
 }

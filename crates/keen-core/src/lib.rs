@@ -5,6 +5,7 @@
 //! lives outside the vault and can be deleted and rebuilt at any time.
 
 pub mod autocut;
+pub mod autosync;
 pub mod backlink;
 pub mod chunk;
 pub mod config;

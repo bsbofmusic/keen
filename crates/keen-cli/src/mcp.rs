@@ -362,48 +362,13 @@ fn get(cfg: &Config, index_dir: &PathBuf, a: GetArgs) -> Result<Value> {
 /// capability that is off or degraded cannot look healthy to one caller and
 /// broken to the other.
 fn status(cfg: &Config, index_dir: &PathBuf) -> Result<Value> {
-    let engine = Engine::new(cfg, index_dir.clone());
-    let stats = engine.status();
-    let sw = keen_core::switches::Switches::resolve(cfg, None, keen_core::switches::Mode::Hybrid);
-    Ok(json!({
-        "ok": true,
-        "index_dir": index_dir.display().to_string(),
-        "full_blood": sw.full_blood,
-        "vectors_enabled": cfg.vectors_enabled(),
-        "reranker_enabled": sw.rerank,
-        "switches": sw.states,
-        "mechanisms": keen_core::mechanisms::global(cfg),
-        "capabilities": keen_core::mechanisms::capabilities(cfg, index_dir),
-        "collections": keen_core::mechanisms::collections(cfg, &stats),
-        "orphans": engine.orphan_indexes().unwrap_or_default(),
-    }))
+    Ok(helpers::status_report(cfg, index_dir))
 }
 
 fn doctor(cfg: &Config, index_dir: &PathBuf) -> Result<Value> {
-    let mut checks = Vec::new();
-    for (n, o, d) in keen_core::provider::probe(cfg) {
-        checks.push(json!({ "component": n, "ok": o, "detail": d }));
-    }
-    for s in Engine::new(cfg, index_dir.clone()).status() {
-        // A collection only *can* embed when a provider is configured at all;
-        // offline deployments keep `embed = true` and have no vectors by design.
-        let embeds = cfg.vectors_enabled()
-            && cfg.collection(&s.name).map(|c| c.embed).unwrap_or(false);
-        checks.push(helpers::collection_check(&s, embeds));
-    }
-    // Same verdict as `keen doctor`: `ok` tracks faults, `status` reports the
-    // shortfall ("degraded" is not "ok") so no caller can mistake a vector
-    // backlog for a healthy index.
-    let failed = checks.iter().filter(|c| !c["ok"].as_bool().unwrap_or(false)).count();
-    let degraded = checks.iter().filter(|c| c["degraded"].as_bool().unwrap_or(false)).count();
-    let status = if failed > 0 { "failing" } else if degraded > 0 { "degraded" } else { "ok" };
-    Ok(json!({
-        "ok": failed == 0,
-        "status": status,
-        "failed": failed,
-        "degraded": degraded,
-        "checks": checks,
-    }))
+    let checks = helpers::doctor_checks(cfg, index_dir);
+    let (payload, _, _) = helpers::doctor_verdict(checks, None);
+    Ok(payload)
 }
 
 fn metadata(cfg: &Config, index_dir: &PathBuf, a: MetadataArgs) -> Result<Value> {

@@ -277,6 +277,21 @@ pub fn global(cfg: &Config) -> Vec<Mechanism> {
         note: "traces one document through every elimination stage and names the one that dropped it".into(),
     });
 
+    out.push(Mechanism {
+        name: "auto_sync".into(),
+        layer: "default-on".into(),
+        enabled: sw.auto_sync,
+        value: if sw.auto_sync {
+            format!(
+                "cooldown={}s, budget={}ms (non-blocking lock)",
+                cfg.search.auto_sync_cooldown_secs, cfg.search.auto_sync_budget_ms
+            )
+        } else {
+            "off".into()
+        },
+        note: "throttled pre-query incremental catch-up inside the search process; strictly read-only on the vault and silent on stdout".into(),
+    });
+
     // --- model / corpus dependent layer --------------------------------
 
 

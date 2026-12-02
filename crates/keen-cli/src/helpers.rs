@@ -46,17 +46,15 @@ pub fn validate_search(limit: usize, context_chunks: usize, min_score: f32, lex:
 }
 
 /// The `max_pending` of the embedding pass for `keen index`: the most chunks
-/// that may be waiting for a vector before the pass is skipped. `0` means
-/// unlimited and is only reachable with `--embed-all`; `--embed-limit 0` is an
-/// error so that "no limit" is never one typo away from "limit 5000".
-pub fn embed_budget(embed_all: bool, embed_limit: usize) -> Result<usize> {
+/// that may be waiting for a vector before the pass is skipped. `0` (default)
+/// disables the hard cap so a fresh install indexes completely out of the box;
+/// `--embed-limit N` overrides `[index].embed_limit` (including `0` to lift a
+/// configured cap), and `--embed-all` always returns `0`.
+pub fn embed_budget(embed_all: bool, cli_limit: Option<usize>, config_limit: usize) -> usize {
     if embed_all {
-        return Ok(0);
+        return 0;
     }
-    if embed_limit == 0 {
-        bail!("--embed-limit must be at least 1; use --embed-all to embed without a limit");
-    }
-    Ok(embed_limit)
+    cli_limit.unwrap_or(config_limit)
 }
 
 /// Checks shared by `keen get` and the `keen_get` tool. Returns the ids
@@ -159,6 +157,83 @@ pub fn collection_check(s: &CollectionStats, embed_configured: bool) -> Value {
         "degraded": degraded,
         "detail": detail,
     })
+}
+
+/// Shared `status` payload for both `keen status` and the `keen_status` MCP
+/// tool, so a capability that is off or degraded cannot look healthy to one
+/// caller and broken to the other.
+pub fn status_report(cfg: &Config, index_dir: &Path) -> Value {
+    let engine = Engine::new(cfg, index_dir.to_path_buf());
+    let stats = engine.status();
+    let sw = keen_core::switches::Switches::resolve(cfg, None, keen_core::switches::Mode::Hybrid);
+    json!({
+        "ok": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "index_dir": index_dir.display().to_string(),
+        "full_blood": sw.full_blood,
+        "vectors_enabled": cfg.vectors_enabled(),
+        "reranker_enabled": sw.rerank,
+        "switches": sw.states,
+        "mechanisms": keen_core::mechanisms::global(cfg),
+        "capabilities": keen_core::mechanisms::capabilities(cfg, index_dir),
+        "collections": keen_core::mechanisms::collections(cfg, &stats),
+        "orphans": engine.orphan_indexes().unwrap_or_default(),
+    })
+}
+
+/// Provider probes and per-collection health rows shared by `keen doctor`
+/// and the `keen_doctor` MCP tool.
+pub fn doctor_checks(cfg: &Config, index_dir: &Path) -> Vec<Value> {
+    let mut checks = Vec::new();
+    for (name, ok, detail) in keen_core::provider::probe(cfg) {
+        checks.push(json!({ "component": name, "ok": ok, "detail": detail }));
+    }
+    for s in Engine::new(cfg, index_dir.to_path_buf()).status() {
+        // A collection only *can* embed when a provider is configured at all;
+        // offline deployments keep `embed = true` and have no vectors by design.
+        let embeds = cfg.vectors_enabled()
+            && cfg.collection(&s.name).map(|c| c.embed).unwrap_or(false);
+        checks.push(collection_check(&s, embeds));
+    }
+    checks
+}
+
+/// Compute the top-level `doctor` verdict and JSON payload from `checks`.
+///
+/// Two kinds of not-green are reported separately: `failed` tracks faults
+/// (an unreadable collection, a misconfigured provider) while `degraded`
+/// tracks recall shortfalls (chunks waiting for vectors). `ok` tracks faults
+/// (`failed == 0`); `status` reports `"failing"`, `"degraded"`, or `"ok"`.
+/// `"smoke"` is included only when `smoke` is `Some(_)`.
+pub fn doctor_verdict(checks: Vec<Value>, smoke: Option<Value>) -> (Value, usize, usize) {
+    let failed = checks
+        .iter()
+        .filter(|c| !c["ok"].as_bool().unwrap_or(false))
+        .count();
+    let degraded = checks
+        .iter()
+        .filter(|c| c["degraded"].as_bool().unwrap_or(false))
+        .count();
+    let ok = failed == 0;
+    let status = if failed > 0 {
+        "failing"
+    } else if degraded > 0 {
+        "degraded"
+    } else {
+        "ok"
+    };
+    let mut payload = json!({
+        "ok": ok,
+        "version": env!("CARGO_PKG_VERSION"),
+        "status": status,
+        "failed": failed,
+        "degraded": degraded,
+        "checks": checks,
+    });
+    if let Some(s) = smoke {
+        payload["smoke"] = s;
+    }
+    (payload, failed, degraded)
 }
 
 /// The collections a `get` reads, in config order. Empty means every
@@ -553,13 +628,13 @@ mod tests {
     }
 
     #[test]
-    fn embed_budget_is_unlimited_only_when_asked() {
-        assert_eq!(embed_budget(false, 5000).unwrap(), 5000);
-        assert_eq!(embed_budget(false, 1).unwrap(), 1);
-        // `--embed-all` wins whatever the (default) limit says.
-        assert_eq!(embed_budget(true, 5000).unwrap(), 0);
-        let msg = format!("{:#}", embed_budget(false, 0).unwrap_err());
-        assert!(msg.contains("--embed-all"), "{msg}");
+    fn embed_budget_defaults_to_zero_and_respects_config_and_cli() {
+        assert_eq!(embed_budget(false, None, 0), 0);
+        assert_eq!(embed_budget(false, None, 5000), 5000);
+        assert_eq!(embed_budget(false, Some(1), 5000), 1);
+        assert_eq!(embed_budget(false, Some(0), 5000), 0);
+        // `--embed-all` wins whatever `[index].embed_limit` says.
+        assert_eq!(embed_budget(true, None, 5000), 0);
     }
 
     #[test]
@@ -736,5 +811,58 @@ mod tests {
         assert!(format!("{e:#}").contains("unknown collection `nosuch` (configured: wiki, empty)"), "{e:#}");
         let e = metadata(&f.cfg, &f.index_dir, &json!({ "collection": "empty" })).unwrap_err();
         assert!(format!("{e:#}").contains("not built"), "{e:#}");
+    }
+
+    #[test]
+    fn status_report_and_doctor_verdict_preserve_expected_shapes() {
+        let f = fixture("status-doctor", &[("a.md", "# A\n\nhello world\n")], false);
+        index(&f);
+        let st = status_report(&f.cfg, &f.index_dir);
+        assert_eq!(st["ok"], true);
+        assert_eq!(st["version"], env!("CARGO_PKG_VERSION"));
+        for key in [
+            "ok",
+            "version",
+            "index_dir",
+            "full_blood",
+            "vectors_enabled",
+            "reranker_enabled",
+            "switches",
+            "mechanisms",
+            "capabilities",
+            "collections",
+            "orphans",
+        ] {
+            assert!(st.get(key).is_some(), "missing status key `{key}`: {st}");
+        }
+
+        let checks = doctor_checks(&f.cfg, &f.index_dir);
+        let (mcp_doc, failed, degraded) = doctor_verdict(checks.clone(), None);
+        assert_eq!((failed, degraded), (0, 0));
+        assert_eq!(mcp_doc["ok"], true);
+        assert_eq!(mcp_doc["status"], "ok");
+        assert!(mcp_doc.get("smoke").is_none(), "MCP verdict omits smoke: {mcp_doc}");
+
+        let (cli_doc, _, _) = doctor_verdict(checks, Some(Value::Null));
+        assert_eq!(cli_doc.get("smoke"), Some(&Value::Null), "CLI verdict keeps smoke: {cli_doc}");
+
+        let (deg_doc, df, dd) = doctor_verdict(
+            vec![json!({ "component": "collection:w", "ok": true, "degraded": true, "detail": "lagging" })],
+            None,
+        );
+        assert_eq!((df, dd), (0, 1));
+        assert_eq!(deg_doc["ok"], true);
+        assert_eq!(deg_doc["status"], "degraded");
+
+        let (fail_doc, ff, fd) = doctor_verdict(
+            vec![
+                json!({ "component": "collection:w", "ok": false, "degraded": false, "detail": "missing" }),
+                json!({ "component": "collection:x", "ok": true, "degraded": true, "detail": "lagging" }),
+            ],
+            None,
+        );
+        assert_eq!((ff, fd), (1, 1));
+        assert_eq!(fail_doc["ok"], false);
+        assert_eq!(fail_doc["status"], "failing");
     }
 }

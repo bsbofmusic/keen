@@ -135,6 +135,10 @@ impl Embedder {
         self.batch
     }
 
+    pub fn timeout(&self) -> std::time::Duration {
+        self.timeout
+    }
+
     /// Native output dimension, used to validate responses.
     pub fn native_dims(&self) -> usize {
         self.dims
@@ -155,6 +159,18 @@ impl Embedder {
     /// Indexing retries transient failures: a lost batch costs a re-run.
     pub fn embed_documents(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
         self.embed_raw(texts, self.timeout, 3)
+    }
+
+    /// Embed documents with an explicit per-request timeout and attempt count
+    /// (used by time-budgeted pre-query `auto_sync` so it never overruns its
+    /// latency budget).
+    pub fn embed_documents_bounded(
+        &self,
+        texts: &[String],
+        timeout: std::time::Duration,
+        attempts: u32,
+    ) -> Result<Vec<Vec<f32>>> {
+        self.embed_raw(texts, timeout, attempts)
     }
 
     /// Embed one query with the optional instruction prefix.
@@ -183,18 +199,14 @@ impl Embedder {
             return Ok(Vec::new());
         }
         let url = format!("{}{}", self.base_url, self.path);
-        let mut body = json!({
+        // Leave dimension control to the caller's vec_slice: sending
+        // `dimensions` is not portable across providers (many local servers
+        // reject unknown fields).
+        let body = json!({
             "model": self.model,
             "input": texts,
             "encoding_format": "float",
         });
-        // Only send `dimensions` when the model is MRL-capable *and* the caller
-        // asked for truncation; many local servers reject unknown fields.
-        if self.dims > 0 {
-            // Leave dimension control to the caller's vec_slice: sending
-            // `dimensions` is not portable across providers.
-        }
-        let _ = &mut body;
 
         let mut last_err = None;
         let agent = http_agent(timeout);

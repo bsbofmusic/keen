@@ -11,7 +11,7 @@
 
 use crate::model::Hit;
 use anyhow::Result;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
 
 /// Weight vector, kept in one place so `bm25()` and any test agree.
@@ -491,7 +491,7 @@ pub fn hydrate(
                     ))
                 },
             )
-            .ok();
+            .optional()?;
         let Some((path, title, heading, ls, le, text)) = row else {
             continue;
         };

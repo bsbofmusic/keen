@@ -147,14 +147,25 @@ and re-index.
 
 `keen index --collection X` is incremental: an unchanged file is skipped by
 (mtime, size), a file whose header changed but whose paragraphs did not keeps
-every stored vector, and only new text is embedded. `--no-embed` does the
-structural pass only; `--embed-limit N` (default 5000) refuses to start an
-embedding pass for more than N waiting chunks and reports `embed_skipped`
-instead; `--embed-all` lifts the limit. A pass that skips is exit 0 and says why
-— check `pending_chunks` in the report and finish it later, because a search
-over a collection with a big backlog silently loses vector recall — `keen
-doctor` reports that same backlog as `degraded`, so a green doctor means the
-vector arm is complete as well.
+every stored vector, and only new text is embedded. Already-built collections
+also catch up automatically before searches via throttled in-process
+`auto_sync` (`[search].auto_sync = true`, `auto_sync_cooldown_secs = 60`,
+`auto_sync_budget_ms = 3000`, non-blocking lock, zero daemon, zero vault writes;
+idle `--no-embed` backlogs never trigger surprise embedding). To refresh or
+rebuild a single file immediately, run `keen index --collection X --path
+<rel/path.md>` (add `--force` to clear and re-embed strictly that file's own
+chunks/vectors/edges without touching sibling documents; requires one explicit
+`--collection` and enforces the collection's scan rules).
+
+`--no-embed` does the structural pass only. `[index].embed_limit` /
+`--embed-limit N` defaults to `0` (unlimited), protected structurally by
+same-run `vhash` idempotency (identical text is never sent twice in one run) and
+a 3-consecutive-failure circuit breaker. Setting a positive `--embed-limit N`
+still skips the pass with `embed_skipped` (exit 0) when more than N chunks are
+waiting, and `--embed-all` lifts any configured cap — check `pending_chunks` in
+the report and finish it later, because a search over a collection with a big
+backlog silently loses vector recall — `keen doctor` reports that same backlog
+as `degraded`, so a green doctor means the vector arm is complete as well.
 
 Two report fields answer "why is a note missing": `failed_documents` names each
 document that could not be indexed and why (a document that can never be indexed
@@ -199,6 +210,8 @@ Read `notes[]` before trusting a thin or empty result:
 | `query_cache_unavailable: …` | the cache database could not be opened; every query is embedded afresh | check the file under `<index_dir>/query_cache.db` |
 | `lex_hint_unavailable:<coll>` | one `lex` sub-query failed in that collection | the main query still answered |
 | `query_cache_hit` | the query embedding came from the LRU cache | informational; a stale cache entry is impossible (key includes endpoint, model, dims and instruction) |
+| `auto_sync:<coll>:+N/~N/-N/eN` / `auto_sync:partial:<coll>` / `auto_sync:locked:<coll>` | pre-query `auto_sync` caught up deltas, stopped cleanly at `auto_sync_budget_ms` (next search resumes), or skipped because another writer held the lock | informational; never blocks or fails the search |
+| `auto_sync_error:<coll>: …` / `auto_sync_embed_skipped:<coll>: …` | pre-query `auto_sync` hit a document/provider error or embed cap/breaker | inspect the named path or run `keen index --collection <coll>` |
 
 `--explain` also gives `routing.alpha`: `0.0` means pure BM25 (no provider, or an
 exact-intent query), higher values mean more vector weight; each hit's

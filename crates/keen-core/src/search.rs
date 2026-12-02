@@ -118,6 +118,16 @@ impl<'a> Engine<'a> {
     }
 
     pub fn search(&self, req: &SearchRequest<'_>) -> Result<SearchResponse> {
+        self.search_inner(req, true)
+    }
+
+    /// Diagnostic entry point for [`crate::miss`]: replays the exact same
+    /// retrieval pipeline without mutating the index via `auto_sync` mid-trace.
+    pub(crate) fn search_no_sync(&self, req: &SearchRequest<'_>) -> Result<SearchResponse> {
+        self.search_inner(req, false)
+    }
+
+    fn search_inner(&self, req: &SearchRequest<'_>, allow_auto_sync: bool) -> Result<SearchResponse> {
         let started = Instant::now();
         let mut notes: Vec<String> = Vec::new();
         let mut routing = Routing::default();
@@ -219,33 +229,9 @@ impl<'a> Engine<'a> {
             .chain(hints.iter().map(|h| h.to_string()))
             .collect::<Vec<_>>()
             .join(" ");
-        routing.alpha = 0.0;
+        let filter_sql = filter::compile(req.filter.as_deref().unwrap_or(""), "c")?;
 
-        let filter_sql = match filter::compile(req.filter.as_deref().unwrap_or(""), "c")? {
-            Some(f) => Some(f),
-            None => None,
-        };
-
-        let mut combined = RrfInput::default();
-        let mut bm25_norm: HashMap<String, f32> = HashMap::new();
-        let mut bm25_raw: HashMap<String, f32> = HashMap::new();
-        let mut vec_sim: HashMap<String, f32> = HashMap::new();
-        // Business date per chunk, resolved from frontmatter/path and only
-        // finally from mtime. A bulk re-clean (`.wxclean`) rewrites old files
-        // with a fresh mtime, so using mtime directly would make a 2022 chat
-        // and a 2026 chat tie on recency.
-        let mut chunk_date: HashMap<String, crate::dates::BusinessDate> = HashMap::new();
-        let mut proximity: HashMap<String, f32> = HashMap::new();
-        let mut chunk_half_life: HashMap<String, Option<f32>> = HashMap::new();
-        // Bounded graph bonus per (collection, path). Keyed by path because the
-        // graph is per-file, and reported per hit through `backlink_boost`.
-        let mut chunk_backlink: HashMap<(String, String), f32> = HashMap::new();
-        // Which (collection, path) each candidate chunk belongs to. A chunk id
-        // already encodes its path, but resolving it back would need a query per
-        // candidate; the arms know the path when they push the candidate, so it
-        // is recorded there. First writer wins: two collections holding the same
-        // chunk text share a chunk id, and hydrate does the same.
-        let mut chunk_key: HashMap<String, (String, String)> = HashMap::new();
+        let mut cands = CandidatePool::default();
 
         // A provider that cannot be constructed (unreadable key, bad mode) is a
         // degradation, not a failure, but it must be named: swallowing it left
@@ -264,6 +250,20 @@ impl<'a> Engine<'a> {
             }
             None
         };
+
+        // Pre-query throttled incremental catch-up: runs inside the process
+        // with a non-blocking lock, cooldown, and latency budget before any
+        // collection database is opened for searching.
+        if allow_auto_sync && sw.auto_sync {
+            let sync_notes = crate::autosync::sync_collections(
+                self.cfg,
+                &self.index_dir,
+                &names,
+                &sw,
+                embedder.as_ref(),
+            );
+            notes.extend(sync_notes);
+        }
 
         let mut cache_hit = false;
         // The cache is optional: a cache that cannot be opened costs one provider
@@ -326,23 +326,12 @@ impl<'a> Engine<'a> {
         // configured alpha for a BM25-only collection claims semantic ranking
         // that never happened; the collection's share is dropped instead.
         let now_secs = chrono::Utc::now().timestamp();
-        let t_total = Instant::now();
         let mut bm25_elapsed = std::time::Duration::ZERO;
         let mut vec_elapsed = std::time::Duration::ZERO;
         // Effective vector weight: the intent alpha, but only if at least one
         // searched collection actually answered from its vector arm.
         let alpha: f32;
         let mut any_vector_evidence = false;
-        // Whether the candidate's own collection can answer from a vector arm.
-        //
-        // A single run-level alpha applies one weight to hits from collections
-        // that embed *and* to hits from collections that do not. For the latter
-        // the vector arm contributed `vec_sim = 0`, so `(1-alpha) * bm25` quietly
-        // demotes an exact lexical match in a reference corpus purely because
-        // another collection in the same request happens to be embedded. The
-        // weight a candidate is scored with must describe the arm that produced
-        // it, so it is tracked per candidate and reported per hit.
-        let mut chunk_vec_capable: HashMap<String, bool> = HashMap::new();
         let mut vectorless: Vec<String> = Vec::new();
         let mut alpha_note: Option<String> = None;
         for name in &names {
@@ -409,7 +398,7 @@ impl<'a> Engine<'a> {
                     sw.identifier_split,
                 ) {
                     for (cid, rank) in near {
-                        proximity.insert(cid, crate::proximity::boost(rank));
+                        cands.proximity.insert(cid, crate::proximity::boost(rank));
                     }
                 }
             }
@@ -431,27 +420,7 @@ impl<'a> Engine<'a> {
                     if fallback {
                         notes.push(format!("lexical_or_fallback:{name}"));
                     }
-                    for h in hits {
-                        chunk_vec_capable.insert(h.chunk_id.clone(), has_vectors);
-                        chunk_key.entry(h.chunk_id.clone()).or_insert_with(|| {
-                            (name.clone(), h.path.clone())
-                        });
-                        combined.keyword.push((h.chunk_id.clone(), h.rank));
-                        bm25_norm.insert(h.chunk_id.clone(), h.bm25_norm);
-                        bm25_raw.insert(h.chunk_id.clone(), h.bm25_raw);
-                        chunk_half_life.insert(h.chunk_id.clone(), collection.recency_half_life_days);
-                        if let Ok((m, meta, p)) = conn.query_row(
-                            "SELECT d.mtime, c.meta_json, c.path FROM chunks c
-                             JOIN docs d ON d.path = c.path WHERE c.chunk_id = ?1",
-                            [h.chunk_id.as_str()],
-                            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
-                        ) {
-                            chunk_date.insert(
-                                h.chunk_id.clone(),
-                                crate::dates::resolve(&p, &meta, m),
-                            );
-                        }
-                    }
+                    cands.record_lexical_hits(&conn, collection, has_vectors, hits, None);
                 }
                 Err(err) => notes.push(format!("lexical_unavailable:{name}: {err:#}")),
             }
@@ -479,30 +448,13 @@ impl<'a> Engine<'a> {
                 );
                 bm25_elapsed += t_kw.elapsed();
                 match hint_result {
-                    Ok((hits, _)) => {
-                        for h in hits {
-                            let damped = h.bm25_norm * lexical::FALLBACK_DAMPING;
-                            chunk_vec_capable.insert(h.chunk_id.clone(), has_vectors);
-                            chunk_key.entry(h.chunk_id.clone()).or_insert_with(|| {
-                                (name.clone(), h.path.clone())
-                            });
-                            combined.keyword.push((h.chunk_id.clone(), h.rank));
-                            let e = bm25_norm.entry(h.chunk_id.clone()).or_insert(0.0);
-                            *e = e.max(damped);
-                            bm25_raw.entry(h.chunk_id.clone()).or_insert(h.bm25_raw);
-                            chunk_half_life.insert(h.chunk_id.clone(), collection.recency_half_life_days);
-                            if !chunk_date.contains_key(&h.chunk_id) {
-                                if let Ok((m, meta, p)) = conn.query_row(
-                                    "SELECT d.mtime, c.meta_json, c.path FROM chunks c
-                                     JOIN docs d ON d.path = c.path WHERE c.chunk_id = ?1",
-                                    [h.chunk_id.as_str()],
-                                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
-                                ) {
-                                    chunk_date.insert(h.chunk_id.clone(), crate::dates::resolve(&p, &meta, m));
-                                }
-                            }
-                        }
-                    }
+                    Ok((hits, _)) => cands.record_lexical_hits(
+                        &conn,
+                        collection,
+                        has_vectors,
+                        hits,
+                        Some(lexical::FALLBACK_DAMPING),
+                    ),
                     Err(err) => notes.push(format!("lex_hint_unavailable:{name}: {err:#}")),
                 }
             }
@@ -525,34 +477,19 @@ impl<'a> Engine<'a> {
                             any_vector_evidence = true;
                         }
                         for (rank, (cid, distance)) in rows.into_iter().enumerate() {
-                            chunk_vec_capable.insert(cid.clone(), has_vectors);
-                            if !chunk_key.contains_key(&cid) {
-                                if let Ok(p) = conn.query_row(
-                                    "SELECT path FROM chunks WHERE chunk_id = ?1",
-                                    [cid.as_str()],
-                                    |r| r.get::<_, String>(0),
-                                ) {
-                                    chunk_key.insert(cid.clone(), (name.clone(), p));
-                                }
+                            cands.chunk_vec_capable.insert(cid.clone(), has_vectors);
+                            if let Some(p) = load_chunk_date(&conn, &cid, &mut cands.chunk_date) {
+                                cands
+                                    .chunk_key
+                                    .entry(cid.clone())
+                                    .or_insert_with(|| (name.clone(), p));
                             }
-                            combined.vector.push((cid.clone(), rank + 1));
-                            vec_sim.insert(cid.clone(), vector::distance_to_sim(distance));
-                            chunk_half_life
-                                .entry(cid.clone())
+                            cands.combined.vector.push((cid.clone(), rank + 1));
+                            cands.vec_sim.insert(cid.clone(), vector::distance_to_sim(distance));
+                            cands
+                                .chunk_half_life
+                                .entry(cid)
                                 .or_insert(collection.recency_half_life_days);
-                            if !chunk_date.contains_key(&cid) {
-                                if let Ok((m, meta, p)) = conn.query_row(
-                                    "SELECT d.mtime, c.meta_json, c.path FROM chunks c
-                                     JOIN docs d ON d.path = c.path WHERE c.chunk_id = ?1",
-                                    [cid.as_str()],
-                                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
-                                ) {
-                                    chunk_date.insert(
-                                        cid,
-                                        crate::dates::resolve(&p, &meta, m),
-                                    );
-                                }
-                            }
                         }
                     }
                     Err(err) => notes.push(format!("vector_unavailable:{name}: {err:#}")),
@@ -563,23 +500,21 @@ impl<'a> Engine<'a> {
             // only for files that actually entered this collection's candidate
             // arms (avoids scanning the entire `links` table on every search).
             if sw.backlink_boost {
-                let cand_paths: Vec<&str> = chunk_key
+                let cand_paths: Vec<&str> = cands
+                    .chunk_key
                     .values()
                     .filter_map(|(coll, p)| if coll == name { Some(p.as_str()) } else { None })
                     .collect();
                 if !cand_paths.is_empty() {
                     for (p, d) in crate::backlink::indegrees_for(&conn, cand_paths) {
-                        chunk_backlink.insert((name.clone(), p), crate::backlink::boost(d));
+                        cands.chunk_backlink.insert((name.clone(), p), crate::backlink::boost(d));
                     }
                 }
             }
         }
         routing.bm25_ms = bm25_elapsed.as_millis();
-        routing.vector_ms = vec_elapsed.as_millis();
-        if query_vec.is_none() {
-            routing.vector_ms = 0;
-        }
-        let _ = t_total;
+        routing.vector_ms = if query_vec.is_some() { vec_elapsed.as_millis() } else { 0 };
+        routing.cache_hit = cache_hit;
 
         // A collection whose index holds zero vectors cannot answer from the
         // vector arm, and `alpha * 0.0` is indistinguishable from "semantic
@@ -613,10 +548,11 @@ impl<'a> Engine<'a> {
         // only remove evidence, never add it. A vector arm that returned
         // neighbours is not evidence of coverage — every query gets k of them —
         // so a set with no lexical support at all is labelled `low`.
-        let top_vec_sim = combined
+        let top_vec_sim = cands
+            .combined
             .vector
             .iter()
-            .filter_map(|(cid, _)| vec_sim.get(cid).copied())
+            .filter_map(|(cid, _)| cands.vec_sim.get(cid).copied())
             .fold(None::<f32>, |acc, v| match acc {
                 Some(prev) if prev >= v => Some(prev),
                 _ => Some(v),
@@ -625,81 +561,73 @@ impl<'a> Engine<'a> {
         let off_topic = if sw.off_topic_signal {
             crate::autocut::off_topic_verdict_with(
                 top_vec_sim,
-                !combined.keyword.is_empty(),
+                !cands.combined.keyword.is_empty(),
                 sw.off_topic_lexical_grounding,
                 &self.cfg.provider.off_topic,
             )
         } else {
             None
         };
+        routing.off_topic = off_topic.map(|b| b.as_str().to_string());
 
         // No lexical support at all: the vector arm is returning the k nearest
         // chunks whether or not the corpus covers the topic. Combined with a
         // `low` band that is "we have nothing", and padding the answer with
         // near-neighbours is worse than saying so. An exact lexical hit on the
         // same query is untouched, because that set does have support.
-        if combined.keyword.is_empty()
-            && !combined.vector.is_empty()
+        if cands.combined.keyword.is_empty()
+            && !cands.combined.vector.is_empty()
             && off_topic == Some(crate::autocut::Band::Low)
         {
             notes.push("vector_only_no_lexical_support".into());
             notes.push("suppressed:low_confidence_vector_only".into());
-            routing.alpha = alpha;
-            routing.off_topic = off_topic.map(|b| b.as_str().to_string());
-            routing.candidates = 0;
-            routing.bm25_ms = bm25_elapsed.as_millis();
-            routing.vector_ms = vec_elapsed.as_millis();
-            routing.cache_hit = cache_hit;
             return Ok(self.empty_routed(req, names, notes, started, routing));
         }
-        if combined.keyword.is_empty() && !combined.vector.is_empty() {
+        if cands.combined.keyword.is_empty() && !cands.combined.vector.is_empty() {
             notes.push("vector_only_no_lexical_support".into());
         }
 
-        if !combined.vector.is_empty() && combined.vector.len() < 3 {
+        if !cands.combined.vector.is_empty() && cands.combined.vector.len() < 3 {
             // A vector arm that returns almost nothing usually means the index
             // was built without embeddings, not that nothing is relevant.
-            notes.push(format!("vector_sparse:{} hits", combined.vector.len()));
+            notes.push(format!("vector_sparse:{} hits", cands.combined.vector.len()));
         }
-        let fused = fuse::rrf(&combined);
+        let fused = fuse::rrf(&cands.combined);
         routing.candidates = fused.len();
         if fused.is_empty() {
             notes.push("no_candidates".into());
-            routing.alpha = alpha;
-            routing.off_topic = off_topic.map(|b| b.as_str().to_string());
-            routing.bm25_ms = bm25_elapsed.as_millis();
-            routing.vector_ms = vec_elapsed.as_millis();
-            routing.cache_hit = cache_hit;
             return Ok(self.empty_routed(req, names, notes, started, routing));
         }
 
         // Score every candidate, then decide about reranking.
         let mut scored: Vec<Hit> = Vec::with_capacity(fused.len());
         for cand in &fused {
-            let bm = *bm25_norm.get(&cand.chunk_id).unwrap_or(&0.0);
-            let vs = *vec_sim.get(&cand.chunk_id).unwrap_or(&0.0);
-            let raw = *bm25_raw.get(&cand.chunk_id).unwrap_or(&0.0);
-            let bdate = chunk_date.get(&cand.chunk_id);
+            let bm = *cands.bm25_norm.get(&cand.chunk_id).unwrap_or(&0.0);
+            let vs = *cands.vec_sim.get(&cand.chunk_id).unwrap_or(&0.0);
+            let raw = *cands.bm25_raw.get(&cand.chunk_id).unwrap_or(&0.0);
+            let bdate = cands.chunk_date.get(&cand.chunk_id);
             let recency = fuse::recency_bonus(
                 bdate.map(|d| d.secs).unwrap_or(0),
                 now_secs,
-                *chunk_half_life.get(&cand.chunk_id).unwrap_or(&None),
+                *cands.chunk_half_life.get(&cand.chunk_id).unwrap_or(&None),
             );
-            let prox = *proximity.get(&cand.chunk_id).unwrap_or(&0.0);
+            let prox = *cands.proximity.get(&cand.chunk_id).unwrap_or(&0.0);
             // Total bonus ceiling (`MAX_BONUS = 0.25`) accommodates recency
             // (0.05) + proximity (0.06) + backlink (0.05) = 0.16, so folding
             // all three into `clamp_bonus` keeps `fuse::finalize` as the single
             // source of truth for `final_score`.
-            let backlink = chunk_key
+            let backlink = cands
+                .chunk_key
                 .get(&cand.chunk_id)
-                .and_then(|k| chunk_backlink.get(k).copied())
+                .and_then(|k| cands.chunk_backlink.get(k).copied())
                 .unwrap_or(0.0);
             let bonus = fuse::clamp_bonus(recency + prox + backlink);
-            let cand_alpha = if alpha > 0.0 && *chunk_vec_capable.get(&cand.chunk_id).unwrap_or(&false) {
-                alpha
-            } else {
-                0.0
-            };
+            let cand_alpha =
+                if alpha > 0.0 && *cands.chunk_vec_capable.get(&cand.chunk_id).unwrap_or(&false) {
+                    alpha
+                } else {
+                    0.0
+                };
             let (score, mut bd) = fuse::finalize(cand_alpha, raw, bm, vs, bonus, cand.rrf);
             bd.backlink_boost = backlink;
             bd.recency_boost = recency;
@@ -753,44 +681,38 @@ impl<'a> Engine<'a> {
                 Ok(Some(client)) => {
                     let t = Instant::now();
                     let pool = self.cfg.reranker.candidates.min(scored.len());
-                    let candidates: Vec<&Hit> = scored.iter().take(pool).collect();
                     // Hydrate text for the reranker only.
-                    let mut docs = Vec::with_capacity(candidates.len());
-                    let mut ids = Vec::with_capacity(candidates.len());
-                    for c in &candidates {
-                        ids.push(c.chunk_id.clone());
-                    }
-                    if let Ok(m) = self.hydrate_text(&names, &ids) {
-                        for id in &ids {
-                            docs.push(m.get(id).cloned().unwrap_or_default());
-                        }
-                        match client.rerank(&clean_query, &docs) {
-                            Ok(scores) => {
-                                for (h, rs) in scored.iter_mut().zip(scores.iter()) {
-                                    let blended = 0.4 * h.score + 0.6 * rs;
-                                    h.score = blended.clamp(0.0, 1.0);
-                                    if let Some(bd) = h.score_breakdown.as_mut() {
-                                        bd.rerank = *rs;
-                                        bd.rerank_applied = true;
-                                        bd.final_score = h.score;
-                                    }
+                    let ids: Vec<String> =
+                        scored.iter().take(pool).map(|h| h.chunk_id.clone()).collect();
+                    let hydrated_text = self.hydrate_text(&names, &ids);
+                    let docs: Vec<String> = ids
+                        .iter()
+                        .map(|id| hydrated_text.get(id).cloned().unwrap_or_default())
+                        .collect();
+                    match client.rerank(&clean_query, &docs) {
+                        Ok(scores) => {
+                            for (h, rs) in scored.iter_mut().zip(scores.iter()) {
+                                let blended = 0.4 * h.score + 0.6 * rs;
+                                h.score = blended.clamp(0.0, 1.0);
+                                if let Some(bd) = h.score_breakdown.as_mut() {
+                                    bd.rerank = *rs;
+                                    bd.rerank_applied = true;
+                                    bd.final_score = h.score;
                                 }
-                                scored.sort_by(|a, b| {
-                                    b.score
-                                        .partial_cmp(&a.score)
-                                        .unwrap_or(std::cmp::Ordering::Equal)
-                                });
                             }
-                            Err(err) => notes.push(format!("rerank_unavailable: {err:#}")),
+                            scored.sort_by(|a, b| {
+                                b.score
+                                    .partial_cmp(&a.score)
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                            });
                         }
+                        Err(err) => notes.push(format!("rerank_unavailable: {err:#}")),
                     }
                     routing.rerank_ms = t.elapsed().as_millis();
                 }
                 Ok(None) => {}
                 Err(err) => notes.push(format!("rerank_unavailable: {err:#}")),
             }
-        } else if want_rerank && bypass.is_some() {
-            // already recorded
         } else if sw.rerank && !want_rerank {
             notes.push("rerank_disabled_by_request".into());
         }
@@ -841,13 +763,8 @@ impl<'a> Engine<'a> {
             notes.push(format!("autocut:{dropped}"));
         }
 
-        // Attach neighbour windows only for the survivors, then restore the
-        // scores that pruning decided on (hydration does not know about them).
-        let scores: std::collections::HashMap<String, (f32, Option<crate::model::ScoreBreakdown>)> =
-            pruned
-                .iter()
-                .map(|h| (h.chunk_id.clone(), (h.score, h.score_breakdown.clone())))
-                .collect();
+        // Attach neighbour windows only for the survivors (`pruned` is mutated
+        // in place so the scores and breakdowns decided above stay untouched).
         let survivor_ids: Vec<String> = pruned.iter().map(|h| h.chunk_id.clone()).collect();
         let context = if sw.neighbour_readback { req.context_chunks } else { 0 };
         let with_ctx = self.hydrate_by_ids(&names, &survivor_ids, &snippet_query, context);
@@ -858,17 +775,9 @@ impl<'a> Engine<'a> {
                     h.snippet = ctx.snippet.clone();
                 }
             }
-            if let Some((score, bd)) = scores.get(&h.chunk_id) {
-                h.score = *score;
-                if req.explain {
-                    h.score_breakdown = bd.clone();
-                }
-            }
         }
         let hits = pruned;
 
-        routing.off_topic = off_topic.map(|b| b.as_str().to_string());
-        routing.cache_hit = cache_hit;
         routing.total_ms = started.elapsed().as_millis();
         Ok(SearchResponse {
             ok: true,
@@ -877,7 +786,7 @@ impl<'a> Engine<'a> {
             hits,
             notes,
             took_ms: started.elapsed().as_millis(),
-            off_topic: off_topic.map(|b| b.as_str().to_string()),
+            off_topic: routing.off_topic.clone(),
             routing: if req.explain { Some(routing) } else { None },
         })
     }
@@ -918,7 +827,7 @@ impl<'a> Engine<'a> {
     }
 
     /// Fetch plain text for a set of chunk ids across all searched collections.
-    fn hydrate_text(&self, names: &[String], ids: &[String]) -> Result<HashMap<String, String>> {
+    fn hydrate_text(&self, names: &[String], ids: &[String]) -> HashMap<String, String> {
         let mut out = HashMap::new();
         for name in names {
             let db = self.db_path(name);
@@ -939,7 +848,7 @@ impl<'a> Engine<'a> {
                 }
             }
         }
-        Ok(out)
+        out
     }
 
     fn hydrate_by_ids(
@@ -977,7 +886,7 @@ impl<'a> Engine<'a> {
             for entry in std::fs::read_dir(&dir).with_context(|| format!("read {}", dir.display()))? {
                 let entry = entry?;
                 let file = entry.file_name().to_string_lossy().into_owned();
-                let name = ["-wal", "-shm"]
+                let name = ["-wal", "-shm", ".sync"]
                     .iter()
                     .find_map(|suffix| file.strip_suffix(&format!(".sqlite{suffix}")))
                     .or_else(|| file.strip_suffix(".sqlite"));
@@ -1064,6 +973,103 @@ impl<'a> Engine<'a> {
         }
         out
     }
+}
+
+/// Per-search candidate accumulators shared across the lexical, hint, and
+/// vector arms of [`Engine::search_inner`].
+#[derive(Default)]
+struct CandidatePool {
+    combined: RrfInput,
+    bm25_norm: HashMap<String, f32>,
+    bm25_raw: HashMap<String, f32>,
+    vec_sim: HashMap<String, f32>,
+    // Business date per chunk, resolved from frontmatter/path and only
+    // finally from mtime. A bulk re-clean (`.wxclean`) rewrites old files
+    // with a fresh mtime, so using mtime directly would make a 2022 chat
+    // and a 2026 chat tie on recency.
+    chunk_date: HashMap<String, crate::dates::BusinessDate>,
+    proximity: HashMap<String, f32>,
+    chunk_half_life: HashMap<String, Option<f32>>,
+    // Bounded graph bonus per (collection, path). Keyed by path because the
+    // graph is per-file, and reported per hit through `backlink_boost`.
+    chunk_backlink: HashMap<(String, String), f32>,
+    // Which (collection, path) each candidate chunk belongs to. A chunk id
+    // already encodes its path, but resolving it back would need a query per
+    // candidate; the arms know the path when they push the candidate, so it
+    // is recorded there. First writer wins: two collections holding the same
+    // chunk text share a chunk id, and hydrate does the same.
+    chunk_key: HashMap<String, (String, String)>,
+    // Whether the candidate's own collection can answer from a vector arm.
+    //
+    // A single run-level alpha applies one weight to hits from collections
+    // that embed *and* to hits from collections that do not. For the latter
+    // the vector arm contributed `vec_sim = 0`, so `(1-alpha) * bm25` quietly
+    // demotes an exact lexical match in a reference corpus purely because
+    // another collection in the same request happens to be embedded. The
+    // weight a candidate is scored with must describe the arm that produced
+    // it, so it is tracked per candidate and reported per hit.
+    chunk_vec_capable: HashMap<String, bool>,
+}
+
+impl CandidatePool {
+    /// Record hits from a lexical pass (primary query when `damping` is `None`,
+    /// or a `lex_hints` / synonym expansion when `damping` is `Some(factor)`).
+    ///
+    /// Primary hits write `bm25_norm` and `bm25_raw` directly; damped expansion
+    /// hits only raise `bm25_norm` via `.max()` and fill `bm25_raw` only when
+    /// absent so weaker expansion evidence never overwrites direct matches.
+    fn record_lexical_hits(
+        &mut self,
+        conn: &rusqlite::Connection,
+        collection: &crate::config::Collection,
+        has_vectors: bool,
+        hits: Vec<lexical::LexicalCandidate>,
+        damping: Option<f32>,
+    ) {
+        for h in hits {
+            self.chunk_vec_capable.insert(h.chunk_id.clone(), has_vectors);
+            self.chunk_key
+                .entry(h.chunk_id.clone())
+                .or_insert_with(|| (collection.name.clone(), h.path));
+            self.combined.keyword.push((h.chunk_id.clone(), h.rank));
+            if let Some(factor) = damping {
+                let damped = h.bm25_norm * factor;
+                let e = self.bm25_norm.entry(h.chunk_id.clone()).or_insert(0.0);
+                *e = e.max(damped);
+                self.bm25_raw.entry(h.chunk_id.clone()).or_insert(h.bm25_raw);
+            } else {
+                self.bm25_norm.insert(h.chunk_id.clone(), h.bm25_norm);
+                self.bm25_raw.insert(h.chunk_id.clone(), h.bm25_raw);
+            }
+            load_chunk_date(conn, &h.chunk_id, &mut self.chunk_date);
+            self.chunk_half_life
+                .insert(h.chunk_id, collection.recency_half_life_days);
+        }
+    }
+}
+
+/// Resolve and cache a chunk's business date from SQLite if not already present.
+///
+/// Returns `Some(path)` when freshly fetched so callers without it (the vector
+/// arm) can populate `chunk_key` in the same round trip.
+fn load_chunk_date(
+    conn: &rusqlite::Connection,
+    cid: &str,
+    chunk_date: &mut HashMap<String, crate::dates::BusinessDate>,
+) -> Option<String> {
+    if chunk_date.contains_key(cid) {
+        return None;
+    }
+    let (m, meta, p) = conn
+        .query_row(
+            "SELECT d.mtime, c.meta_json, c.path FROM chunks c \
+             JOIN docs d ON d.path = c.path WHERE c.chunk_id = ?1",
+            [cid],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+        )
+        .ok()?;
+    chunk_date.insert(cid.to_string(), crate::dates::resolve(&p, &meta, m));
+    Some(p)
 }
 
 /// Drop the tail below the sharpest score cliff; returns how many were dropped.

@@ -231,7 +231,7 @@ fn help_exits_zero_with_clap_help_on_stdout() {
 fn verb_help_documents_every_flag() {
     let sb = Sandbox::offline("help-flags", &notes());
     let expect: [(&str, &[&str]); 6] = [
-        ("index", &["--collections", "--collection", "--no-embed", "--embed-limit", "--embed-all", "--config", "--index-dir"]),
+        ("index", &["--collections", "--collection", "--path", "--force", "--no-embed", "--embed-limit", "--embed-all", "--config", "--index-dir"]),
         (
             "search",
             &[
@@ -355,7 +355,6 @@ fn well_formed_requests_that_fail_are_exit_1_with_json_on_stderr() {
         ("get", &["--path", "zym.md", "--collection", "nosuch"], "nosuch"),
         ("miss", &["--query", " ", "--path", "zym.md"], "--query"),
         ("index", &["--collection", "nosuch"], "nosuch"),
-        ("index", &["--embed-limit", "0"], "--embed-all"),
     ];
     for (verb, rest, needle) in cases {
         let out = sb.verb(verb, rest);
@@ -807,13 +806,27 @@ fn embed_all_lifts_the_limit() {
 }
 
 #[test]
-fn the_default_embed_limit_lets_a_small_backlog_through() {
+fn the_default_embed_limit_is_zero_and_config_cap_can_be_overridden() {
     let stub = Stub::start();
     let sb = stub_sandbox("default-limit", &stub);
     let report = sb.index(&[]);
     assert_eq!(report["embedded"], 4, "{report}");
     assert!(report.get("embed_skipped").is_none(), "{report}");
-    assert!(sb.verb("index", &["--help"]).stdout.contains("[default: 5000]"));
+    assert!(sb.verb("index", &["--help"]).stdout.contains("[index].embed_limit (0)"));
+
+    // Setting `[index].embed_limit = 2` turns the optional cap back on, and
+    // `--embed-limit 0` lifts it cleanly for one run.
+    let stub2 = Stub::start();
+    let sb2 = stub_sandbox("config-limit", &stub2);
+    let mut cfg = std::fs::read_to_string(&sb2.config).unwrap();
+    cfg.push_str("\n[index]\nembed_limit = 2\n");
+    std::fs::write(&sb2.config, cfg).unwrap();
+    let skipped = sb2.index(&[]);
+    assert_eq!(skipped["embedded"], 0, "{skipped}");
+    assert!(skipped.get("embed_skipped").is_some(), "{skipped}");
+    let lifted = sb2.index(&["--embed-limit", "0"]);
+    assert_eq!(lifted["embedded"], 4, "{lifted}");
+    assert!(lifted.get("embed_skipped").is_none(), "{lifted}");
 }
 
 // ---------------------------------------------------------------------------
@@ -883,7 +896,14 @@ fn status_reports_capabilities() {
     );
     assert!(v["orphans"].as_array().unwrap().is_empty(), "{v}");
     assert_eq!(v["full_blood"], true, "{v}");
-    assert!(v["switches"].as_array().unwrap().len() >= 15, "{v}");
+    assert_eq!(v["version"], env!("CARGO_PKG_VERSION"), "{v}");
+    assert!(v["switches"].as_array().unwrap().len() >= 18, "{v}");
+    assert!(
+        v["switches"].as_array().unwrap().iter().any(|s| s["name"] == "auto_sync" && s["effective"] == true),
+        "{v}"
+    );
+    let doc = s.verb("doctor", &[]);
+    assert_eq!(doc.json()["version"], env!("CARGO_PKG_VERSION"));
 }
 
 #[test]
@@ -932,4 +952,85 @@ fn full_blood_flag_overrides_config_for_one_call() {
         notes_arr.iter().any(|n| n.as_str().unwrap_or("").contains("full_blood_override:autocut")),
         "{v}"
     );
+}
+
+#[test]
+fn index_path_targets_one_file_and_force_rebuilds_only_that_file() {
+    let stub = Stub::start();
+    let sb = stub_sandbox("index-path", &stub);
+
+    // Build all 4 notes initially.
+    let initial = sb.index(&[]);
+    assert_eq!(initial["indexed"], 4, "{initial}");
+    assert_eq!(initial["embedded"], 4, "{initial}");
+    assert_eq!(initial["pending_chunks"], 0, "{initial}");
+    assert_eq!(stub.embedded(), 4);
+
+    // Invalid invocations are runtime errors (exit 1).
+    let no_col = sb.verb("index", &["--path", "alpha.md"]);
+    no_col.assert_code(1);
+    assert_eq!(no_col.stdout, "");
+    assert!(no_col.error().contains("--collection"), "{}", no_col.stderr);
+
+    let all_col = sb.verb("index", &["--collection", "all", "--path", "alpha.md"]);
+    all_col.assert_code(1);
+    assert_eq!(all_col.stdout, "");
+    assert!(all_col.error().contains("--collection all"), "{}", all_col.stderr);
+
+    for bad_path in ["../escape.md", "missing.md"] {
+        let out = sb.verb("index", &["--collection", "wiki", "--path", bad_path]);
+        out.assert_code(1);
+        assert_eq!(out.stdout, "", "{bad_path}");
+        assert!(!out.error().is_empty(), "{bad_path}");
+    }
+
+    // `--force` without `--path` is a clap usage error (exit 2).
+    let force_only = sb.verb("index", &["--collection", "wiki", "--force"]);
+    force_only.assert_code(2);
+    assert_eq!(force_only.stdout, "");
+    assert!(force_only.error().contains("--path"), "{}", force_only.stderr);
+
+    // Targeting an unchanged file without `--force` skips re-chunking and re-embedding.
+    let before_noop = stub.embedded();
+    let noop = sb.index(&["--collection", "wiki", "--path", "alpha.md"]);
+    assert_eq!(noop["unchanged"], 1, "{noop}");
+    assert_eq!(noop["embedded"], 0, "{noop}");
+    assert_eq!(noop["pending_chunks"], 0, "{noop}");
+    assert_eq!(stub.embedded(), before_noop, "unchanged --path must not call the embedder");
+
+    // Targeting one file with `--force` rebuilds and re-embeds ONLY that file.
+    let before_force = stub.embedded();
+    let forced = sb.index(&["--collection", "wiki", "--path", "alpha.md", "--force"]);
+    assert_eq!(forced["updated"], 1, "{forced}");
+    assert_eq!(forced["chunks_reused"], 0, "{forced}");
+    assert_eq!(forced["embedded"], 1, "{forced}");
+    assert_eq!(forced["pending_chunks"], 0, "{forced}");
+    assert_eq!(
+        stub.embedded(),
+        before_force + 1,
+        "only alpha.md's single chunk may be re-embedded"
+    );
+
+    // Every note (including the other 3 untouched notes) remains intact and searchable,
+    // with no vector backlog.
+    let doctor = run_doctor_ok(&sb);
+    let check = doctor["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["component"] == "collection:wiki")
+        .unwrap();
+    assert!(
+        check["detail"].as_str().unwrap().contains("docs=4 chunks=4 vectors=4"),
+        "{check}"
+    );
+    for word in ["alpha", "bravo", "charlie", "delta"] {
+        let out = sb.verb("search", &["--query", word, "--rerank", "off"]);
+        out.assert_code(0);
+        assert!(
+            hit_paths(&out.json()).iter().any(|p| p == &format!("{word}.md")),
+            "{word}.md must remain intact and searchable: {}",
+            out.stdout
+        );
+    }
 }

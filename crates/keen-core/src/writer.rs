@@ -15,8 +15,8 @@ use crate::schema::{get_meta, open_rw, profile_hash, upsert_meta};
 use crate::tokenize::index_text;
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, Default)]
 pub struct IndexReport {
@@ -47,9 +47,13 @@ pub struct IndexReport {
     /// Edges resolved from `[[wikilinks]]` and frontmatter `sources` into the
     /// `links` table, which feeds the bounded in-degree boost.
     pub links_resolved: usize,
-    /// Why the embedding pass did not run, when it was skipped on purpose: it
-    /// would have exceeded [`EmbedPass::max_pending`].
+    /// Why the embedding pass did not run (or halted early): either waiting
+    /// chunks exceeded [`EmbedPass::max_pending`] or the consecutive-failure
+    /// circuit breaker tripped.
     pub embed_skipped: Option<String>,
+    /// `true` when a time-budgeted run ([`index_collection_budgeted`]) stopped
+    /// early because its deadline expired; the next run picks up the remainder.
+    pub partial: bool,
     /// Documents whose frontmatter could not be read as YAML. Their body is
     /// still indexed with empty frontmatter, so the note is findable; the count
     /// and the first message say the metadata is missing.
@@ -121,14 +125,45 @@ pub const MAX_DOC_BYTES: u64 = 64 * 1024 * 1024;
 /// `doc_hash` make it look unchanged: without this, one unreadable or non-UTF-8
 /// file both blocks the format revision (because the pass "had errors") and then
 /// hides behind the unchanged shortcut forever.
-const FAILED_DOCS_META: &str = "failed_docs";
+/// `meta` key holding the documents that failed last run, one JSON array.
+///
+/// A failed document must be retried even though its `(mtime, size)` and
+/// `doc_hash` make it look unchanged: without this, one unreadable or non-UTF-8
+/// file both blocks the format revision (because the pass "had errors") and then
+/// hides behind the unchanged shortcut forever.
+pub(crate) const FAILED_DOCS_META: &str = "failed_docs";
 
-pub fn index_collection(plan: &IndexPlan<'_>) -> Result<IndexReport> {
-    let mut report = IndexReport::default();
+/// Stop the embedding pass after this many consecutive provider batch failures.
+///
+/// With `[index].embed_limit` defaulting to `0` (no hard cap), per-run `vhash`
+/// idempotency plus this consecutive-failure breaker are what prevent a bug or
+/// outage from burning requests in a loop.
+pub const MAX_CONSECUTIVE_EMBED_FAILURES: usize = 3;
+
+/// Extract `(mtime_secs, size_bytes)` from filesystem metadata.
+pub(crate) fn file_mtime_size(meta: &std::fs::Metadata) -> (i64, i64) {
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    (mtime, meta.len() as i64)
+}
+
+/// Read the `failed_docs` retry list from `meta`.
+pub(crate) fn load_failed_docs(conn: &Connection) -> HashSet<String> {
+    get_meta(conn, FAILED_DOCS_META)
+        .and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .collect()
+}
+
+/// Open a collection DB read-write, enforce its `profile_hash`, and refresh
+/// the profile metadata keys. Returns `(conn, format_changed)`.
+fn prepare_db(plan: &IndexPlan<'_>) -> Result<(Connection, bool)> {
     let conn = open_rw(plan.db_path, plan.dims, plan.quant)?;
-
-    // A format revision invalidates the *content* shortcuts, not the profile:
-    // the same provider/model can still answer, it just has to be re-chunked.
     let format_changed = get_meta(&conn, "format_rev").as_deref() != Some(FORMAT_REV);
 
     let want_profile = profile_hash(plan.provider_id, plan.model_id, plan.dims, plan.quant);
@@ -150,10 +185,290 @@ pub fn index_collection(plan: &IndexPlan<'_>) -> Result<IndexReport> {
     upsert_meta(&conn, "model", plan.model_id)?;
     upsert_meta(&conn, "dims", &plan.dims.to_string())?;
     upsert_meta(&conn, "quant", plan.quant)?;
+    Ok((conn, format_changed))
+}
+
+/// Resolve and validate one vault-relative target path for `keen index --path`.
+///
+/// Rejects blank paths, absolute paths, `..` traversal components, symlinks
+/// escaping the collection root, missing files, and directories. Returns the
+/// canonical `/` vault-relative key (matching `docs.path`) and the canonical
+/// absolute path.
+pub fn resolve_target_path(
+    vault_root: &Path,
+    raw: &str,
+    collection: &str,
+) -> Result<(String, PathBuf)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("--path must not be blank");
+    }
+    let rel_input = Path::new(trimmed);
+    if rel_input.is_absolute() {
+        anyhow::bail!(
+            "path `{trimmed}` must be relative to collection `{collection}`, not absolute"
+        );
+    }
+    for comp in rel_input.components() {
+        if matches!(comp, Component::ParentDir | Component::RootDir | Component::Prefix(_)) {
+            anyhow::bail!(
+                "path traversal is not allowed in `{trimmed}` (collection `{collection}`)"
+            );
+        }
+    }
+    let root_canon = vault_root
+        .canonicalize()
+        .with_context(|| format!("collection `{collection}` root {}", vault_root.display()))?;
+    let candidate = root_canon.join(rel_input);
+    let file_canon = candidate.canonicalize().with_context(|| {
+        format!("path `{trimmed}` does not exist inside collection `{collection}`")
+    })?;
+    if !file_canon.starts_with(&root_canon) {
+        anyhow::bail!(
+            "path `{trimmed}` escapes collection `{collection}` root {}",
+            vault_root.display()
+        );
+    }
+    if !file_canon.is_file() {
+        anyhow::bail!("path `{trimmed}` is not a regular file in collection `{collection}`");
+    }
+    let rel = file_canon
+        .strip_prefix(&root_canon)
+        .context("strip vault root")?
+        .to_string_lossy()
+        .replace('\\', "/");
+    Ok((rel, file_canon))
+}
+
+/// Acquire the per-collection advisory sync lock (`<db>.sync`) blocking until
+/// any sibling writer or pre-query `auto_sync` releases it.
+///
+/// Holding this lock during manual `keen index` / `keen index --path` makes
+/// concurrent `auto_sync` searches skip immediately (`TryLockError::WouldBlock`)
+/// rather than duplicating embedding calls or stalling on SQLite `busy_timeout`.
+fn acquire_index_lock(db_path: &Path) -> Result<std::fs::File> {
+    let lpath = crate::autosync::sync_lock_path(db_path);
+    if let Some(parent) = lpath.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .open(&lpath)
+        .with_context(|| format!("open index lock {}", lpath.display()))?;
+    file.lock()
+        .with_context(|| format!("acquire index lock {}", lpath.display()))?;
+    Ok(file)
+}
+
+/// Index (or with `force = true`, clear and rebuild) only the explicitly named
+/// vault-relative path(s) in one collection, leaving every other document,
+/// chunk, vector, and edge in the collection untouched.
+///
+/// Vault files remain strictly read-only.
+pub fn index_paths(
+    plan: &IndexPlan<'_>,
+    raw_paths: &[String],
+    force: bool,
+) -> Result<IndexReport> {
+    if raw_paths.is_empty() {
+        anyhow::bail!("at least one --path is required");
+    }
+    let root_canon = plan
+        .vault_root
+        .canonicalize()
+        .with_context(|| format!("collection `{}` root {}", plan.collection, plan.vault_root.display()))?;
+    // Validate path safety, scan-rule membership, and deduplicate before touching SQLite.
+    let mut targets: Vec<(String, PathBuf)> = Vec::new();
+    let mut seen_rel: HashSet<String> = HashSet::new();
+    for raw in raw_paths {
+        let (rel, abs) = resolve_target_path(plan.vault_root, raw, plan.collection)?;
+        crate::scan::validate_target_file(&root_canon, &abs, &rel, &plan.scan, plan.collection)?;
+        if seen_rel.insert(rel.clone()) {
+            targets.push((rel, abs));
+        }
+    }
+
+    let _sync_lock = acquire_index_lock(plan.db_path)?;
+    let mut report = IndexReport::default();
+    let (conn, format_changed) = prepare_db(plan)?;
+    let fresh_db = get_meta(&conn, "format_rev").is_none()
+        && conn
+            .query_row("SELECT COUNT(*) FROM docs", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0)
+            == 0;
+    let mut failed_set = load_failed_docs(&conn);
+    let mut target_rels: Vec<String> = Vec::with_capacity(targets.len());
+
+    for (rel, abs) in &targets {
+        report.scanned += 1;
+        target_rels.push(rel.clone());
+
+        let meta = match std::fs::metadata(abs) {
+            Ok(m) => m,
+            Err(e) => {
+                report.errors += 1;
+                let why = format!("stat: {e}");
+                report.first_error.get_or_insert(format!("{rel}: {why}"));
+                report.failed_paths.push((rel.clone(), why));
+                failed_set.insert(rel.clone());
+                continue;
+            }
+        };
+        let (mtime, size) = file_mtime_size(&meta);
+
+        let known: Option<(String, i64, i64)> = conn
+            .query_row(
+                "SELECT doc_hash, mtime, size FROM docs WHERE path = ?1 AND active = 1",
+                [rel.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let must_retry = failed_set.contains(rel);
+
+        if !force && !must_retry {
+            if let Some((_, kmtime, ksize)) = &known {
+                if *kmtime == mtime && *ksize == size && !format_changed {
+                    report.unchanged += 1;
+                    continue;
+                }
+            }
+        }
+        if meta.len() > MAX_DOC_BYTES {
+            report.errors += 1;
+            let why = format!("{} bytes exceeds the {} byte limit; not indexed", meta.len(), MAX_DOC_BYTES);
+            report.first_error.get_or_insert(format!("{rel}: {why}"));
+            report.failed_paths.push((rel.clone(), why));
+            failed_set.insert(rel.clone());
+            continue;
+        }
+        let raw = match std::fs::read_to_string(abs) {
+            Ok(r) => r,
+            Err(e) => {
+                report.errors += 1;
+                let why = format!("read: {e}");
+                report.first_error.get_or_insert(format!("{rel}: {why}"));
+                report.failed_paths.push((rel.clone(), why));
+                failed_set.insert(rel.clone());
+                continue;
+            }
+        };
+        let doc = parse_document(rel, &raw, mtime, size);
+
+        if let Some((hash, _, _)) = &known {
+            if !force && *hash == doc.doc_hash && !format_changed && !must_retry {
+                if let Err(e) = conn.execute(
+                    "UPDATE docs SET mtime=?2, size=?3 WHERE path=?1",
+                    params![rel, mtime, size],
+                ) {
+                    report.errors += 1;
+                    report.first_error.get_or_insert(format!("{rel}: refresh mtime: {e}"));
+                    report.failed_paths.push((rel.clone(), format!("refresh mtime: {e}")));
+                    failed_set.insert(rel.clone());
+                } else {
+                    failed_set.remove(rel);
+                }
+                report.unchanged += 1;
+                continue;
+            }
+            report.updated += 1;
+        } else {
+            report.indexed += 1;
+        }
+        if let Some(w) = &doc.frontmatter_warning {
+            report.frontmatter_warnings += 1;
+            report.first_frontmatter_warning.get_or_insert(format!("{rel}: {w}"));
+        }
+
+        match write_document(&conn, &doc, &plan.chunk, plan, format_changed || force, force) {
+            Ok((written, reused)) => {
+                report.chunks_written += written;
+                report.chunks_reused += reused;
+                failed_set.remove(rel);
+            }
+            Err(e) => {
+                report.errors += 1;
+                let why = format!("{e:#}");
+                report.first_error.get_or_insert(format!("{rel}: {why}"));
+                report.failed_paths.push((rel.clone(), why));
+                failed_set.insert(rel.clone());
+            }
+        }
+    }
+
+    let failed_vec: Vec<&String> = failed_set.iter().collect();
+    let failed_json = serde_json::to_string(&failed_vec).unwrap_or_else(|_| "[]".into());
+    upsert_meta(&conn, FAILED_DOCS_META, &failed_json)?;
+
+    // Embed ONLY chunks belonging to the targeted path(s), so a targeted
+    // refresh never touches unrelated pending backlogs in the collection.
+    if let Some(pass) = &plan.embed {
+        let waiting = crate::vector::count_missing_for_paths(&conn, &target_rels)?;
+        if pass.max_pending > 0 && waiting > pass.max_pending {
+            report.embed_skipped = Some(format!(
+                "{waiting} chunk(s) in the targeted path(s) are waiting for a vector, above the limit of {}; \
+                 nothing was sent to the provider.",
+                pass.max_pending
+            ));
+        } else if waiting > 0 {
+            report.embedded = embed_missing(
+                &conn,
+                pass,
+                plan.dims,
+                plan.quant,
+                None,
+                Some(&target_rels),
+                !force,
+                &mut report,
+            )?;
+        }
+    }
+    report.pending_chunks = if plan.embed_enabled() { pending_chunks(&conn)? } else { 0 };
+
+    if report.indexed + report.updated + report.embedded > 0 || get_meta(&conn, "built_at").is_none()
+    {
+        upsert_meta(&conn, "built_at", &now_iso())?;
+    }
+
+    finalize_links(&conn, &mut report, None)?;
+    if fresh_db {
+        upsert_meta(&conn, "format_rev", FORMAT_REV)?;
+    }
+    Ok(report)
+}
+
+pub fn index_collection(plan: &IndexPlan<'_>) -> Result<IndexReport> {
+    index_collection_budgeted(plan, None)
+}
+
+/// Like [`index_collection`], with an optional wall-clock `deadline` (used by
+/// pre-query `auto_sync`). When `deadline` expires, the run stops before the
+/// next changed file / deletion / embedding batch, commits everything already
+/// processed, leaves `format_rev` untouched until a full pass completes, and
+/// sets `IndexReport::partial = true`.
+pub fn index_collection_budgeted(
+    plan: &IndexPlan<'_>,
+    deadline: Option<std::time::Instant>,
+) -> Result<IndexReport> {
+    // Manual runs (`deadline.is_none()`) take the shared sync lock so concurrent
+    // pre-query `auto_sync` skips cleanly instead of racing on `embed_missing`.
+    // Budgeted `auto_sync` callers already hold the lock.
+    let _sync_lock = if deadline.is_none() {
+        Some(acquire_index_lock(plan.db_path)?)
+    } else {
+        None
+    };
+    let mut report = IndexReport::default();
+    let (conn, format_changed) = prepare_db(plan)?;
 
     let scan_report = crate::scan::scan_report(plan.vault_root, &plan.scan);
-    for w in &scan_report.warnings {
-        eprintln!("keen: scan {}: {w}", plan.vault_root.display());
+    if deadline.is_none() {
+        for w in &scan_report.warnings {
+            eprintln!("keen: scan {}: {w}", plan.vault_root.display());
+        }
     }
     report.ignored_by_ignore_files = scan_report.ignored;
     let files = scan_report.files;
@@ -162,11 +477,7 @@ pub fn index_collection(plan: &IndexPlan<'_>) -> Result<IndexReport> {
     // Documents that failed last run: their shortcuts are not trusted, so a
     // transient failure (a file being rewritten while we read it) never hides a
     // document behind "unchanged" on the next pass.
-    let retry: std::collections::HashSet<String> = get_meta(&conn, FAILED_DOCS_META)
-        .and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok())
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
+    let mut remaining_retry = load_failed_docs(&conn);
 
     let mut known: HashMap<String, (String, i64, i64)> = HashMap::new();
     {
@@ -190,7 +501,7 @@ pub fn index_collection(plan: &IndexPlan<'_>) -> Result<IndexReport> {
         }
     }
 
-    let seen: std::collections::HashSet<String> = files.iter().map(|f| f.rel.clone()).collect();
+    let seen: HashSet<String> = files.iter().map(|f| f.rel.clone()).collect();
 
     for f in &files {
         let meta = match std::fs::metadata(&f.abs) {
@@ -203,15 +514,9 @@ pub fn index_collection(plan: &IndexPlan<'_>) -> Result<IndexReport> {
                 continue;
             }
         };
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        let size = meta.len() as i64;
+        let (mtime, size) = file_mtime_size(&meta);
 
-        let must_retry = retry.contains(&f.rel);
+        let must_retry = remaining_retry.contains(&f.rel);
         if !must_retry {
             if let Some((_, kmtime, ksize)) = known.get(&f.rel) {
                 if *kmtime == mtime && *ksize == size && !format_changed {
@@ -220,6 +525,13 @@ pub fn index_collection(plan: &IndexPlan<'_>) -> Result<IndexReport> {
                 }
             }
         }
+        // Only check the deadline when actual file I/O / indexing work is due,
+        // so an unchanged collection finishes cleanly even under a tight budget.
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            report.partial = true;
+            break;
+        }
+        remaining_retry.remove(&f.rel);
         if meta.len() > MAX_DOC_BYTES {
             report.errors += 1;
             let why = format!("{} bytes exceeds the {} byte limit; not indexed", meta.len(), MAX_DOC_BYTES);
@@ -269,7 +581,7 @@ pub fn index_collection(plan: &IndexPlan<'_>) -> Result<IndexReport> {
                 .get_or_insert(format!("{}: {w}", f.rel));
         }
 
-        match write_document(&conn, &doc, &plan.chunk, plan, format_changed) {
+        match write_document(&conn, &doc, &plan.chunk, plan, format_changed, false) {
             Ok((written, reused)) => {
                 report.chunks_written += written;
                 report.chunks_reused += reused;
@@ -283,16 +595,31 @@ pub fn index_collection(plan: &IndexPlan<'_>) -> Result<IndexReport> {
         }
     }
 
-    // Soft-delete documents that vanished from the scan.
-    for path in known.keys() {
-        if !seen.contains(path) {
-            delete_document(&conn, path)?;
-            report.removed += 1;
+    // Soft-delete documents that vanished from the scan (skipped if we already
+    // hit the budget so total latency stays bounded).
+    if !report.partial {
+        for path in known.keys() {
+            if !seen.contains(path) {
+                if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                    report.partial = true;
+                    break;
+                }
+                delete_document(&conn, path)?;
+                report.removed += 1;
+            }
         }
     }
     // Remember which documents failed, so the next pass retries them instead of
-    // trusting their `(mtime, size)` / `doc_hash` shortcuts.
-    let failed_names: Vec<&String> = report.failed_paths.iter().map(|(p, _)| p).collect();
+    // trusting their `(mtime, size)` / `doc_hash` shortcuts. On a partial run,
+    // keep any unvisited retry entries so they are not dropped.
+    let mut failed_names: Vec<String> = report.failed_paths.iter().map(|(p, _)| p.clone()).collect();
+    if report.partial {
+        for p in remaining_retry {
+            if seen.contains(&p) && !failed_names.iter().any(|x| x == &p) {
+                failed_names.push(p);
+            }
+        }
+    }
     let failed_json = serde_json::to_string(&failed_names).unwrap_or_else(|_| "[]".into());
     upsert_meta(&conn, FAILED_DOCS_META, &failed_json)?;
 
@@ -308,8 +635,21 @@ pub fn index_collection(plan: &IndexPlan<'_>) -> Result<IndexReport> {
                 (waiting as f64 * avg) as u64,
                 pass.max_pending
             ));
-        } else {
-            report.embedded = embed_missing(&conn, pass, plan.dims, plan.quant, &mut report)?;
+        } else if waiting > 0 {
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                report.partial = true;
+            } else {
+                report.embedded = embed_missing(
+                    &conn,
+                    pass,
+                    plan.dims,
+                    plan.quant,
+                    deadline,
+                    None,
+                    true,
+                    &mut report,
+                )?;
+            }
         }
     }
     // Offline (no provider) a chunk never waits for a vector, so the backlog is
@@ -324,41 +664,52 @@ pub fn index_collection(plan: &IndexPlan<'_>) -> Result<IndexReport> {
         upsert_meta(&conn, "built_at", &now_iso())?;
     }
 
-    // Backfill `link_targets` from already-stored chunks on an index predating
-    // `links_rev`, then resolve the edge table once per run when anything
-    // changed or backfilled. Idle runs keep their existing edges in O(1).
+    finalize_links(&conn, &mut report, deadline)?;
+
+    // Record the revision once the whole pass completed (never on a budgeted
+    // partial run, so remaining unvisited documents still get migrated next).
+    if !report.partial {
+        upsert_meta(&conn, "format_rev", FORMAT_REV)?;
+    }
+
+    Ok(report)
+}
+
+/// Resolve the backlink edge table once per run when anything changed or the
+/// index predates `links_rev`. Idle runs keep their existing edges in O(1).
+fn finalize_links(
+    conn: &Connection,
+    report: &mut IndexReport,
+    deadline: Option<std::time::Instant>,
+) -> Result<()> {
+    let links_meta = get_meta(conn, crate::backlink::LINKS_META);
+    let needs_backfill = !matches!(
+        links_meta.as_deref(),
+        Some(crate::backlink::LINKS_REV) | Some(crate::backlink::LINKS_DIRTY)
+    );
     let needs_links = report.indexed + report.updated + report.removed > 0
-        || get_meta(&conn, crate::backlink::LINKS_META).as_deref()
-            != Some(crate::backlink::LINKS_REV);
+        || links_meta.as_deref() != Some(crate::backlink::LINKS_REV);
     if needs_links {
-        // Once `link_targets` is up to date, mark `links_rev = "dirty"` before
-        // running `rebuild_links` so a transient failure (or crash) leaves a
-        // marker that the next idle run retries without re-scanning all chunks.
-        let res = crate::backlink::backfill_targets_if_needed(&conn).and_then(|_| {
-            upsert_meta(&conn, crate::backlink::LINKS_META, crate::backlink::LINKS_DIRTY)?;
-            crate::backlink::rebuild_links(&conn)
-        });
-        match res {
-            Ok(n) => report.links_resolved = n,
-            Err(e) => {
-                report.errors += 1;
-                report.first_error.get_or_insert(format!("links: {e:#}"));
+        if needs_backfill && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            report.partial = true;
+            report.links_resolved = crate::backlink::count_links(conn);
+        } else {
+            let res = crate::backlink::backfill_targets_if_needed(conn).and_then(|_| {
+                upsert_meta(conn, crate::backlink::LINKS_META, crate::backlink::LINKS_DIRTY)?;
+                crate::backlink::rebuild_links(conn)
+            });
+            match res {
+                Ok(n) => report.links_resolved = n,
+                Err(e) => {
+                    report.errors += 1;
+                    report.first_error.get_or_insert(format!("links: {e:#}"));
+                }
             }
         }
     } else {
-        report.links_resolved = crate::backlink::count_links(&conn);
+        report.links_resolved = crate::backlink::count_links(conn);
     }
-
-    // Record the revision once the whole pass completed. A document that could
-    // never be indexed (non-UTF-8 bytes, no permission, over the size cap) must
-    // not block it: gated on "no errors at all", one such file would keep
-    // `format_changed` true forever and make every later run re-read, re-chunk
-    // and rewrite the FTS row of the entire collection. Such documents are
-    // named in `failed_paths`, retried through `failed_docs`, and their chunks
-    // are simply absent — which the report says.
-    upsert_meta(&conn, "format_rev", FORMAT_REV)?;
-
-    Ok(report)
+    Ok(())
 }
 
 /// Write one document: replace its chunks, reuse vectors whose `vhash` already
@@ -381,6 +732,7 @@ fn write_document(
     chunk_opts: &ChunkOptions,
     plan: &IndexPlan<'_>,
     rebuild_fts: bool,
+    force: bool,
 ) -> Result<(usize, usize)> {
     let mut chunks = chunk_body_for(&doc.path, &doc.body, *chunk_opts);
     // Chunk offsets are body-relative; shift them into file coordinates so a
@@ -438,55 +790,54 @@ fn write_document(
         meta_json: String,
         has_vector: bool,
     }
-    let mut old: std::collections::HashMap<String, Old> = std::collections::HashMap::new();
-    {
-        let mut stmt = tx.prepare(&format!(
-            "SELECT c.chunk_id, c.id, c.line_start, c.line_end, c.heading, c.meta_json, {}
-               FROM chunks c WHERE c.path = ?1",
-            crate::vector::has_vector_sql("c.id")
-        ))?;
-        let rows = stmt.query_map([doc.path.as_str()], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                Old {
-                    id: r.get(1)?,
-                    line_start: r.get(2)?,
-                    line_end: r.get(3)?,
-                    heading: r.get(4)?,
-                    meta_json: r.get(5)?,
-                    has_vector: r.get(6)?,
-                },
-            ))
-        })?;
-        for row in rows {
-            let (cid, o) = row?;
-            old.insert(cid, o);
-        }
-    }
-    let keep: std::collections::HashSet<&str> = chunks.iter().map(|c| c.chunk_id.as_str()).collect();
-
-    // Stash the vectors of the chunks about to be deleted.
-    //
-    // Reuse below is keyed on `vhash` (a hash of the chunk text), and the rows
-    // holding those hashes belong to *this* path. A chunk that merely moved
-    // (its `seq` shifted, so its id changed) is deleted and re-inserted, and
-    // without this step could only reuse a vector from *another* document with
-    // identical text, so inserting one paragraph would re-embed everything
-    // after it. Collect first, then delete.
-    let removed: Vec<(&String, &Old)> = old.iter().filter(|(cid, _)| !keep.contains(cid.as_str())).collect();
-    let mut own_vectors: std::collections::HashMap<String, Vec<u8>> =
-        std::collections::HashMap::new();
-    if plan.embed_enabled() {
-        for (cid, _) in &removed {
-            if let Some((h, blob)) = crate::vector::stored_for_chunk(&tx, cid)? {
-                own_vectors.insert(h, blob);
+    let mut old: HashMap<String, Old> = HashMap::new();
+    let mut own_vectors: HashMap<String, Vec<u8>> = HashMap::new();
+    if force {
+        // Forced single-document rebuild: clear ONLY this document's own chunks,
+        // FTS rows, vector map rows, and stored vector rows; never touch vectors
+        // belonging to other documents.
+        delete_chunk_rows(&tx, &doc.path)?;
+    } else {
+        {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT c.chunk_id, c.id, c.line_start, c.line_end, c.heading, c.meta_json, {}
+                   FROM chunks c WHERE c.path = ?1",
+                crate::vector::has_vector_sql("c.id")
+            ))?;
+            let rows = stmt.query_map([doc.path.as_str()], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    Old {
+                        id: r.get(1)?,
+                        line_start: r.get(2)?,
+                        line_end: r.get(3)?,
+                        heading: r.get(4)?,
+                        meta_json: r.get(5)?,
+                        has_vector: r.get(6)?,
+                    },
+                ))
+            })?;
+            for row in rows {
+                let (cid, o) = row?;
+                old.insert(cid, o);
             }
         }
-    }
-    // FTS is contentless, so it must be deleted explicitly and *before* the
-    // chunk row.
-    for (cid, o) in &removed {
-        delete_chunk(&tx, o.id, cid)?;
+        let keep: HashSet<&str> = chunks.iter().map(|c| c.chunk_id.as_str()).collect();
+
+        // Stash the vectors of the chunks about to be deleted so moved chunks
+        // keep their embeddings without re-calling the provider.
+        let removed: Vec<(&String, &Old)> =
+            old.iter().filter(|(cid, _)| !keep.contains(cid.as_str())).collect();
+        if plan.embed_enabled() {
+            for (cid, _) in &removed {
+                if let Some((h, blob)) = crate::vector::stored_for_chunk(&tx, cid)? {
+                    own_vectors.insert(h, blob);
+                }
+            }
+        }
+        for (cid, o) in &removed {
+            delete_chunk(&tx, o.id, cid)?;
+        }
     }
 
     let tags = doc.frontmatter.tags.join(" ");
@@ -542,8 +893,11 @@ fn write_document(
         // every vector rowid of the collection for each chunk: 132 ms per
         // chunk on a 197k-vector collection, which is what capped indexing at
         // ~300 chunks a minute. The point lookup is 0.04 ms.
-        let existing: Option<i64> =
-            crate::vector::find_reusable(&tx, &vhash).context("look up a reusable vector")?;
+        let existing: Option<i64> = if force {
+            None
+        } else {
+            crate::vector::find_reusable(&tx, &vhash).context("look up a reusable vector")?
+        };
         match existing {
             Some(src) => {
                 tx.execute(
@@ -620,7 +974,7 @@ impl IndexPlan<'_> {
 
 /// Chunks without a stored vector. Every chunk owns exactly one `vec` row and
 /// deletes propagate, so the difference of the two counts is the backlog.
-fn pending_chunks(conn: &Connection) -> Result<usize> {
+pub(crate) fn pending_chunks(conn: &Connection) -> Result<usize> {
     let chunks: i64 = conn.query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0))?;
     let vectors = crate::vector::count_vectors(conn)?;
     Ok((chunks - vectors).max(0) as usize)
@@ -631,73 +985,192 @@ fn pending_chunks(conn: &Connection) -> Result<usize> {
 /// Reads happen first, the HTTP batch happens outside any transaction, and only
 /// the finished vectors are written — so a network failure leaves the index in a
 /// valid state with fewer vectors, never with half-written rows.
+///
+/// Two built-in anti-runaway guards protect paid endpoints even when
+/// `max_pending == 0`:
+/// 1. **Per-run `vhash` idempotency**: a content hash is never sent to the
+///    provider twice in the same run; duplicate chunks in the same batch or
+///    later rounds copy the vector locally instead.
+/// 2. **Consecutive-failure circuit breaker**: after
+///    [`MAX_CONSECUTIVE_EMBED_FAILURES`] consecutive batch failures, the pass
+///    aborts immediately and records the reason in `report.embed_skipped`.
 fn embed_missing(
     conn: &Connection,
     pass: &EmbedPass<'_>,
     dims: usize,
     quant: &str,
+    deadline: Option<std::time::Instant>,
+    only_paths: Option<&[String]>,
+    allow_cross_doc_reuse: bool,
     report: &mut IndexReport,
 ) -> Result<usize> {
-    let concurrency = pass.concurrency.clamp(1, 16);
+    let concurrency = if deadline.is_some() { 1 } else { pass.concurrency.clamp(1, 16) };
     let batch = pass.embedder.batch_size();
     let mut total = 0usize;
     // Keyset cursor: chunks that could not be embedded this run are skipped, not
     // retried in a loop, and picked up by the next run.
     let mut after = 0i64;
+    // Maps each `vhash` dispatched in this run to `Some(written_rowid)` once
+    // persisted, or `None` while in-flight / if its batch failed.
+    let mut seen_vhashes: HashMap<String, Option<i64>> = HashMap::new();
+    let mut consecutive_failures = 0usize;
+
+    struct UniqueItem {
+        vhash: String,
+        text: String,
+        rowids: Vec<i64>,
+    }
 
     loop {
         // Pull a round's worth of work, then embed it in parallel. Reading and
         // writing stay on this thread; only the HTTP calls are concurrent, so
         // there is no database threading to reason about.
         let want = batch * concurrency;
-        let pending = crate::vector::chunks_missing_vectors(conn, after, want)?;
+        let pending = match only_paths {
+            Some(paths) => crate::vector::chunks_missing_vectors_for_paths(conn, paths, after, want)?,
+            None => crate::vector::chunks_missing_vectors(conn, after, want)?,
+        };
         let Some(last) = pending.last() else { break };
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            report.partial = true;
+            break;
+        }
         after = last.0;
 
-        let chunks: Vec<Vec<(i64, String, String)>> = pending
-            .chunks(batch)
-            .map(|c| c.to_vec())
-            .collect();
-
-        let results: Vec<Result<Vec<Vec<f32>>>> = std::thread::scope(|sc| {
-            let mut handles = Vec::with_capacity(chunks.len());
-            for group in &chunks {
-                let embedder = pass.embedder;
-                let texts: Vec<String> = group.iter().map(|(_, _, t)| t.clone()).collect();
-                handles.push(sc.spawn(move || embedder.embed_documents(&texts)));
+        let mut unique: Vec<UniqueItem> = Vec::new();
+        let mut round_idx: HashMap<String, usize> = HashMap::new();
+        for (rowid, cid, text, vhash) in pending {
+            if let Some(&idx) = round_idx.get(&vhash) {
+                unique[idx].rowids.push(rowid);
+                continue;
             }
-            handles
-                .into_iter()
-                .map(|h| h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("embedding worker panicked"))))
-                .collect()
-        });
-
-        let mut failed = false;
-        for (group, result) in chunks.iter().zip(results.into_iter()) {
-            match result {
-                Ok(vectors) => {
-                    let items: Vec<(i64, Vec<f32>)> = group
-                        .iter()
-                        .zip(vectors.into_iter())
-                        .map(|((rowid, _, _), mut v)| {
-                            if dims < v.len() {
-                                v = crate::vector::truncate_normalized(&v, dims);
-                            } else {
-                                crate::vector::normalize(&mut v);
-                            }
-                            (*rowid, v)
-                        })
-                        .collect();
-                    total += crate::vector::write_embeddings(conn, dims, quant, &items)?;
+            if let Some(in_run_src) = seen_vhashes.get(&vhash) {
+                // Already dispatched earlier in this run: never call the
+                // provider a second time. Copy ONLY from the row written in
+                // this run (so `--force` never copies another doc's old vector,
+                // and a failed earlier batch stays pending).
+                if let Some(src) = *in_run_src {
+                    if let Some(blob) = crate::vector::read_blob(conn, src)? {
+                        crate::vector::store_blob(conn, rowid, &blob, quant)
+                            .with_context(|| format!("reuse in-run vector for chunk {cid}"))?;
+                        report.chunks_reused += 1;
+                    }
                 }
+                continue;
+            }
+            if allow_cross_doc_reuse {
+                if let Some(src) = crate::vector::find_reusable(conn, &vhash)? {
+                    if let Some(blob) = crate::vector::read_blob(conn, src)? {
+                        crate::vector::store_blob(conn, rowid, &blob, quant)
+                            .with_context(|| format!("reuse stored vector for chunk {cid}"))?;
+                        seen_vhashes.insert(vhash, Some(rowid));
+                        report.chunks_reused += 1;
+                        continue;
+                    }
+                }
+            }
+            seen_vhashes.insert(vhash.clone(), None);
+            round_idx.insert(vhash.clone(), unique.len());
+            unique.push(UniqueItem { vhash, text, rowids: vec![rowid] });
+        }
+        if unique.is_empty() {
+            continue;
+        }
+
+        let groups: Vec<&[UniqueItem]> = unique.chunks(batch).collect();
+        let results: Vec<Result<Option<Vec<Vec<f32>>>>> = if groups.len() == 1 || concurrency == 1 {
+            let mut out = Vec::with_capacity(groups.len());
+            for group in &groups {
+                if let Some(d) = deadline {
+                    let rem = d.saturating_duration_since(std::time::Instant::now());
+                    if rem.is_zero() {
+                        report.partial = true;
+                        out.push(Ok(None));
+                        continue;
+                    }
+                    let texts: Vec<String> = group.iter().map(|u| u.text.clone()).collect();
+                    out.push(
+                        pass.embedder
+                            .embed_documents_bounded(&texts, rem.min(pass.embedder.timeout()), 1)
+                            .map(Some),
+                    );
+                } else {
+                    let texts: Vec<String> = group.iter().map(|u| u.text.clone()).collect();
+                    out.push(pass.embedder.embed_documents(&texts).map(Some));
+                }
+            }
+            out
+        } else {
+            std::thread::scope(|sc| {
+                let mut handles = Vec::with_capacity(groups.len());
+                for group in &groups {
+                    let embedder = pass.embedder;
+                    let texts: Vec<String> = group.iter().map(|u| u.text.clone()).collect();
+                    handles.push(sc.spawn(move || embedder.embed_documents(&texts).map(Some)));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("embedding worker panicked"))))
+                    .collect()
+            })
+        };
+
+        let mut tripped = false;
+        let mut budget_hit = report.partial;
+        for (group, result) in groups.iter().zip(results.into_iter()) {
+            match result {
+                Ok(Some(vectors)) => {
+                    // Always persist already-paid vectors returned by sibling
+                    // workers in this round, even if another worker tripped the
+                    // breaker or the deadline just passed.
+                    consecutive_failures = 0;
+                    let mut items: Vec<(i64, Vec<f32>)> = Vec::new();
+                    let mut extra_copies = 0usize;
+                    for (item, mut v) in group.iter().zip(vectors.into_iter()) {
+                        if dims < v.len() {
+                            v = crate::vector::truncate_normalized(&v, dims);
+                        } else {
+                            crate::vector::normalize(&mut v);
+                        }
+                        for (i, &rowid) in item.rowids.iter().enumerate() {
+                            items.push((rowid, v.clone()));
+                            if i > 0 {
+                                extra_copies += 1;
+                            }
+                        }
+                    }
+                    let written = crate::vector::write_embeddings(conn, dims, quant, &items)?;
+                    for item in *group {
+                        if let Some(&first_rowid) = item.rowids.first() {
+                            seen_vhashes.insert(item.vhash.clone(), Some(first_rowid));
+                        }
+                    }
+                    total += written.saturating_sub(extra_copies);
+                    report.chunks_reused += extra_copies;
+                }
+                Ok(None) => {}
                 Err(err) => {
-                    failed = true;
+                    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                        report.partial = true;
+                        budget_hit = true;
+                        continue;
+                    }
+                    if tripped {
+                        continue;
+                    }
+                    consecutive_failures += 1;
                     report.first_error.get_or_insert(format!("embedding: {err:#}"));
                     report.errors += 1;
+                    if consecutive_failures >= MAX_CONSECUTIVE_EMBED_FAILURES {
+                        report.embed_skipped = Some(format!(
+                            "embedding aborted after {consecutive_failures} consecutive provider failures: {err:#}"
+                        ));
+                        tripped = true;
+                    }
                 }
             }
         }
-        if failed {
+        if tripped || budget_hit {
             break;
         }
     }
@@ -1439,6 +1912,416 @@ mod mock_embedding_tests {
             crate::lexical::search(&conn, "okf0two", None, 10).unwrap().0.len()
         };
         assert!(hits > 0, "the refreshed FTS rows must carry the new tag");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Same-run `vhash` idempotency: when two newly-added documents share an
+    /// identical paragraph (both within one batch and across separate rounds),
+    /// the provider is only called once for that `vhash` and every duplicate
+    /// chunk receives the vector locally.
+    #[test]
+    fn same_run_vhash_idempotency_never_sends_duplicate_text_twice() {
+        let (url, log) = start_stub();
+        let cfg: crate::config::Config = toml::from_str(&format!(
+            "[provider]\nkind = \"openai-compatible\"\nbase_url = \"{url}\"\nmodel = \"mock-embed\"\nnative_dims = 8\nbatch_size = 2\n"
+        ))
+        .unwrap();
+        let embedder = crate::provider::Embedder::from_config(&cfg).unwrap().unwrap();
+        let root = std::env::temp_dir().join(format!("keen-w-idem-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        let dup = "# 共享\n\n同一段正文在多篇新笔记里重复出现，单轮内绝不能向嵌入接口发两次。\n";
+        let mid = "# 独立\n\n中间放一篇完全不同的笔记，保证重复内容跨过不同 batch 轮次。\n";
+        // Round 1 (batch_size=2): a.md + b.md -> intra-round vhash dedup.
+        // Round 2 (batch_size=2): c.md + d.md -> cross-round vhash dedup against a.md.
+        fs::write(vault.join("a.md"), dup).unwrap();
+        fs::write(vault.join("b.md"), dup).unwrap();
+        fs::write(vault.join("c.md"), mid).unwrap();
+        fs::write(vault.join("d.md"), dup).unwrap();
+        let db = root.join("c.sqlite");
+        let plan = IndexPlan {
+            vault_root: &vault,
+            db_path: &db,
+            collection: "c",
+            scan: ScanOptions::default(),
+            chunk: ChunkOptions { target_chars: 200, overlap_chars: 0, min_chars: 10, breadcrumbs: true, ..ChunkOptions::default() },
+            dims: 8,
+            quant: "int8",
+            provider_id: embedder.provider_id(),
+            model_id: embedder.model_id(),
+            embed: Some(EmbedPass { embedder: &embedder, dims: 8, quant: "int8", concurrency: 1, max_pending: 0 }),
+        };
+        let r = index_collection(&plan).unwrap();
+        assert_eq!(r.errors, 0, "{:?}", r.first_error);
+        assert_eq!(r.pending_chunks, 0, "every chunk must end up with a stored vector: {r:?}");
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM vec"), 4);
+        let sent = log.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2, "duplicate vhash must never be sent twice in one run: {sent:?}");
+        assert_eq!(r.embedded, 2, "{r:?}");
+        assert_eq!(r.chunks_reused, 2, "{r:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Consecutive-failure circuit breaker: when the embedding provider fails
+    /// `MAX_CONSECUTIVE_EMBED_FAILURES` batches in a row, the pass stops
+    /// immediately instead of hammering through the remaining backlog, and
+    /// records the reason in `embed_skipped`. A succeeding batch resets the
+    /// failure streak so a single transient error does not trip the breaker.
+    #[test]
+    fn consecutive_provider_failures_trip_circuit_breaker() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        fn start_flaky_stub(fail_predicate: impl Fn(usize) -> bool + Send + Sync + 'static) -> (String, Arc<AtomicUsize>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_bg = Arc::clone(&hits);
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let mut stream = stream;
+                    let mut buf = vec![0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let n = hits_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                    if fail_predicate(n) {
+                        let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail";
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else {
+                        let body = r#"{"data":[{"index":0,"embedding":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                }
+            });
+            (format!("http://{addr}/v1"), hits)
+        }
+
+        // Case 1: always 500 on 6 distinct files (batch_size=1, concurrency=1).
+        // Each batch tries 3 times inside `embed_documents`, and after 3
+        // consecutive failed batches the breaker stops — batches 4..6 are never sent.
+        let (url, calls) = start_flaky_stub(|_| true);
+        let cfg: crate::config::Config = toml::from_str(&format!(
+            "[provider]\nkind = \"openai-compatible\"\nbase_url = \"{url}\"\nmodel = \"mock-embed\"\nnative_dims = 8\nbatch_size = 1\ntimeout_secs = 2\n"
+        ))
+        .unwrap();
+        let embedder = crate::provider::Embedder::from_config(&cfg).unwrap().unwrap();
+        let root = std::env::temp_dir().join(format!("keen-w-breaker-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        for i in 0..6 {
+            fs::write(vault.join(format!("n{i}.md")), format!("# Note {i}\n\nDistinct body number {i} for breaker test.\n")).unwrap();
+        }
+        let db = root.join("c.sqlite");
+        let plan = IndexPlan {
+            vault_root: &vault,
+            db_path: &db,
+            collection: "c",
+            scan: ScanOptions::default(),
+            chunk: ChunkOptions::default(),
+            dims: 8,
+            quant: "int8",
+            provider_id: embedder.provider_id(),
+            model_id: embedder.model_id(),
+            embed: Some(EmbedPass { embedder: &embedder, dims: 8, quant: "int8", concurrency: 1, max_pending: 0 }),
+        };
+        let r = index_collection(&plan).unwrap();
+        assert_eq!(r.errors, MAX_CONSECUTIVE_EMBED_FAILURES, "{r:?}");
+        assert_eq!(r.embedded, 0);
+        assert_eq!(r.pending_chunks, 6);
+        let why = r.embed_skipped.as_deref().expect("circuit breaker must explain abort");
+        assert!(why.contains("consecutive provider failures"), "{why}");
+        // 3 batches * 3 internal retries = 9 HTTP calls (not 6 * 3 = 18).
+        assert_eq!(calls.load(Ordering::SeqCst), MAX_CONSECUTIVE_EMBED_FAILURES * 3);
+
+        // Case 2: fail only the first batch (HTTP calls 1..=3), then succeed on
+        // the rest -> streak resets on batch 2 and the remaining 5 chunks embed.
+        let (url2, _) = start_flaky_stub(|n| n <= 3);
+        let cfg2: crate::config::Config = toml::from_str(&format!(
+            "[provider]\nkind = \"openai-compatible\"\nbase_url = \"{url2}\"\nmodel = \"mock-embed\"\nnative_dims = 8\nbatch_size = 1\ntimeout_secs = 2\n"
+        ))
+        .unwrap();
+        let embedder2 = crate::provider::Embedder::from_config(&cfg2).unwrap().unwrap();
+        let plan2 = IndexPlan {
+            vault_root: &vault,
+            db_path: &db,
+            collection: "c",
+            scan: ScanOptions::default(),
+            chunk: ChunkOptions::default(),
+            dims: 8,
+            quant: "int8",
+            provider_id: embedder2.provider_id(),
+            model_id: embedder2.model_id(),
+            embed: Some(EmbedPass { embedder: &embedder2, dims: 8, quant: "int8", concurrency: 1, max_pending: 0 }),
+        };
+        let r2 = index_collection(&plan2).unwrap();
+        assert_eq!(r2.errors, 1, "{r2:?}");
+        assert_eq!(r2.embedded, 5, "transient 1-batch error must not abort remaining batches: {r2:?}");
+        assert!(r2.embed_skipped.is_none(), "{r2:?}");
+        assert_eq!(r2.pending_chunks, 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Targeted `index_paths` with `force = true` must clear and rebuild ONLY
+    /// the named path's own chunks/vectors/links, preserve every other
+    /// document's rows (including another document holding identical text/vhash),
+    /// reject traversal/missing paths, and never embed unrelated pending docs.
+    #[test]
+    fn index_paths_rebuilds_only_target_and_preserves_shared_vectors_of_other_docs() {
+        let (url, log) = start_stub();
+        let cfg: crate::config::Config = toml::from_str(&format!(
+            "[provider]\nkind = \"openai-compatible\"\nbase_url = \"{url}\"\nmodel = \"mock-embed\"\nnative_dims = 8\n"
+        ))
+        .unwrap();
+        let embedder = crate::provider::Embedder::from_config(&cfg).unwrap().unwrap();
+        let root = std::env::temp_dir().join(format!("keen-w-paths-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        let shared = "跨文档共享的同一段正文，用来验证局部强制重算绝不误伤其他文档的向量行。";
+        fs::write(vault.join("a.md"), format!("# 共享\n\n{shared}\n\n参见 [[b]]。\n")).unwrap();
+        fs::write(vault.join("b.md"), format!("# 共享\n\n{shared}\n\n参见 [[b]]。\n")).unwrap();
+        fs::write(vault.join("c.md"), "# 丙\n\n完全独立的第三篇笔记。\n").unwrap();
+        let db = root.join("c.sqlite");
+        let mk = |with_embed: bool| IndexPlan {
+            vault_root: &vault,
+            db_path: &db,
+            collection: "c",
+            scan: ScanOptions::default(),
+            chunk: ChunkOptions { target_chars: 300, overlap_chars: 0, min_chars: 10, breadcrumbs: true, ..ChunkOptions::default() },
+            dims: 8,
+            quant: "int8",
+            provider_id: embedder.provider_id(),
+            model_id: embedder.model_id(),
+            embed: with_embed.then_some(EmbedPass {
+                embedder: &embedder,
+                dims: 8,
+                quant: "int8",
+                concurrency: 1,
+                max_pending: 0,
+            }),
+        };
+
+        let init = index_collection(&mk(true)).unwrap();
+        assert_eq!(init.errors, 0, "{:?}", init.first_error);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM vec"), 3);
+
+        let doc_row = |path: &str| -> (i64, Vec<u8>) {
+            let conn = crate::schema::open_ro(&db).unwrap();
+            let id: i64 = conn
+                .query_row("SELECT id FROM chunks WHERE path = ?1", [path], |r| r.get(0))
+                .unwrap();
+            let blob = crate::vector::read_blob(&conn, id).unwrap().expect("vector present");
+            (id, blob)
+        };
+        let b_before = doc_row("b.md");
+        let c_before = doc_row("c.md");
+
+        // Invalid / traversal / missing paths fail explicitly before touching DB.
+        for bad in ["", "../outside.md", "/etc/passwd", "no-such-file.md"] {
+            assert!(
+                index_paths(&mk(true), &[bad.to_string()], true).is_err(),
+                "expected error for `{bad}`"
+            );
+        }
+
+        // Incremental `--path a.md` without `--force` skips unchanged file.
+        log.lock().unwrap().clear();
+        let inc = index_paths(&mk(true), &["a.md".into()], false).unwrap();
+        assert_eq!((inc.scanned, inc.unchanged, inc.updated, inc.embedded), (1, 1, 0, 0), "{inc:?}");
+        assert!(log.lock().unwrap().is_empty());
+
+        // Forced `--path a.md --force` clears ONLY a.md's own rows and re-embeds
+        // a.md through the provider, while b.md (same text/vhash!) and c.md keep
+        // their exact rowids and vector bytes untouched.
+        log.lock().unwrap().clear();
+        let forced = index_paths(&mk(true), &["./a.md".into()], true).unwrap();
+        assert_eq!(forced.errors, 0, "{:?}", forced.first_error);
+        assert_eq!((forced.scanned, forced.updated, forced.chunks_reused, forced.embedded), (1, 1, 0, 1), "{forced:?}");
+        assert_eq!(log.lock().unwrap().len(), 1, "provider must embed only a.md");
+        assert_eq!(doc_row("b.md"), b_before, "shared-text sibling b.md must be untouched");
+        assert_eq!(doc_row("c.md"), c_before, "unrelated sibling c.md must be untouched");
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM vec"), 3);
+        let ro = crate::schema::open_ro(&db).unwrap();
+        assert_eq!(crate::backlink::count_links(&ro), 1, "a.md -> b.md link preserved");
+
+        // Adding a fourth unembedded note (d.md via --no-embed) must NOT be
+        // embedded when targeting only a.md.
+        fs::write(vault.join("d.md"), "# 丁\n\n尚未嵌入的第四篇笔记。\n").unwrap();
+        let d_only = index_paths(&mk(false), &["d.md".into()], false).unwrap();
+        assert_eq!((d_only.indexed, d_only.embedded), (1, 0));
+        log.lock().unwrap().clear();
+        let re_a = index_paths(&mk(true), &["a.md".into()], true).unwrap();
+        assert_eq!(re_a.embedded, 1, "only a.md embedded, never unrelated pending d.md: {re_a:?}");
+        assert_eq!(re_a.pending_chunks, 1, "d.md stays pending");
+        assert_eq!(log.lock().unwrap().len(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// `index_paths` enforces the collection's `ScanOptions` (`.md`, `SKIP_DIRS`,
+    /// `include_prefixes`, `exclude_prefixes`, `exclude_globs`, `.keenignore`)
+    /// and stamps `format_rev` on a freshly-created DB so repeated `--path` calls
+    /// hit the incremental `(mtime, size)` shortcut.
+    #[test]
+    fn index_paths_enforces_scan_rules_and_sets_format_rev_on_fresh_db() {
+        let root = std::env::temp_dir().join(format!("keen-w-path-rules-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        fs::create_dir_all(vault.join("notes/drafts")).unwrap();
+        fs::create_dir_all(vault.join("notes/ignored")).unwrap();
+        fs::create_dir_all(vault.join("notes/.git")).unwrap();
+        fs::create_dir_all(vault.join("other")).unwrap();
+        fs::write(vault.join(".keenignore"), "notes/ignored/\n").unwrap();
+        fs::write(vault.join("notes/ok.md"), "# 合法笔记\n\n符合扫描规则。\n").unwrap();
+        fs::write(vault.join("notes/secret.env"), "TOKEN=nope\n").unwrap();
+        fs::write(vault.join("notes/.git/config.md"), "# 跳过目录\n").unwrap();
+        fs::write(vault.join("notes/drafts/wip.md"), "# 草稿\n").unwrap();
+        fs::write(vault.join("notes/ignored/hide.md"), "# 被忽略\n").unwrap();
+        fs::write(vault.join("notes/skip.tmp.md"), "# 排除通配\n").unwrap();
+        fs::write(vault.join("other/out.md"), "# 不在前缀内\n").unwrap();
+
+        let db = root.join("fresh.sqlite");
+        let plan = IndexPlan {
+            vault_root: &vault,
+            db_path: &db,
+            collection: "wiki",
+            scan: ScanOptions {
+                include_prefixes: vec!["notes/".into()],
+                exclude_prefixes: vec!["notes/drafts/".into()],
+                exclude_globs: vec!["**/*.tmp.md".into()],
+                respect_ignore: true,
+                latest_release_only: true,
+            },
+            chunk: ChunkOptions::default(),
+            dims: 8,
+            quant: "int8",
+            provider_id: "none",
+            model_id: "",
+            embed: None,
+        };
+
+        for (bad, why) in [
+            ("notes/secret.env", "Markdown"),
+            ("notes/.git/config.md", "skipped directory"),
+            ("notes/drafts/wip.md", "exclude_prefixes"),
+            ("notes/ignored/hide.md", "ignore rules"),
+            ("notes/skip.tmp.md", "exclude_globs"),
+            ("other/out.md", "include_prefixes"),
+        ] {
+            let err = index_paths(&plan, &[bad.to_string()], false)
+                .expect_err(&format!("expected rejection for `{bad}`"));
+            assert!(
+                err.to_string().contains(why),
+                "rejection for `{bad}` should mention `{why}`, got: {err:#}"
+            );
+        }
+        assert!(!db.exists(), "rejected --path calls must fail before creating DB");
+
+        // Fresh DB created via `--path` records FORMAT_REV so the second
+        // incremental call hits `(mtime, size)` and reports `unchanged = 1`.
+        let r1 = index_paths(&plan, &["notes/ok.md".into()], false).unwrap();
+        assert_eq!((r1.scanned, r1.indexed, r1.unchanged), (1, 1, 0), "{r1:?}");
+        let r2 = index_paths(&plan, &["notes/ok.md".into()], false).unwrap();
+        assert_eq!((r2.scanned, r2.indexed, r2.updated, r2.unchanged), (1, 0, 0, 1), "{r2:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Under `--force` (`allow_cross_doc_reuse = false`), if a document has two
+    /// chunks with the same `vhash` across separate `embed_missing` rounds while
+    /// a sibling document already holds an older vector for that `vhash`, Round 2
+    /// must copy this run's newly embedded vector — never the sibling's stale one.
+    #[test]
+    fn force_cross_round_duplicate_vhash_never_copies_sibling_old_vector() {
+        let (url, log) = start_stub();
+        let cfg: crate::config::Config = toml::from_str(&format!(
+            "[provider]\nkind = \"openai-compatible\"\nbase_url = \"{url}\"\nmodel = \"mock-embed\"\nnative_dims = 8\nbatch_size = 1\n"
+        ))
+        .unwrap();
+        let embedder = crate::provider::Embedder::from_config(&cfg).unwrap().unwrap();
+        let root = std::env::temp_dir().join(format!("keen-w-force-xround-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+
+        let para = "重复段落内容用于测试跨轮次强制重算时绝不回退复制兄弟文档的旧向量。";
+        let mid = "中间隔离段落，保证前后两个相同内容的分块落入不同的嵌入批次轮次。";
+        fs::write(vault.join("b.md"), format!("{para}\n")).unwrap();
+        fs::write(vault.join("a.md"), format!("{para}\n\n{mid}\n\n{para}\n")).unwrap();
+
+        let db = root.join("c.sqlite");
+        let plan = IndexPlan {
+            vault_root: &vault,
+            db_path: &db,
+            collection: "c",
+            scan: ScanOptions::default(),
+            chunk: ChunkOptions {
+                target_chars: 45,
+                overlap_chars: 0,
+                min_chars: 10,
+                breadcrumbs: true,
+                ..ChunkOptions::default()
+            },
+            dims: 8,
+            quant: "int8",
+            provider_id: embedder.provider_id(),
+            model_id: embedder.model_id(),
+            embed: Some(EmbedPass {
+                embedder: &embedder,
+                dims: 8,
+                quant: "int8",
+                concurrency: 1,
+                max_pending: 0,
+            }),
+        };
+        index_collection(&plan).unwrap();
+
+        // Replace b.md's stored vector with a distinct sentinel vector so any
+        // accidental copy from b.md is immediately detectable.
+        let sentinel = vec![1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let b_sentinel_blob = {
+            let conn = open_rw(&db, 8, "int8").unwrap();
+            let b_id: i64 = conn
+                .query_row("SELECT id FROM chunks WHERE path = 'b.md'", [], |r| r.get(0))
+                .unwrap();
+            conn.execute("DELETE FROM vec WHERE rowid = ?1", [b_id]).unwrap();
+            crate::vector::put(&conn, b_id, &crate::vector::f32_blob(&sentinel), 8, "int8").unwrap();
+            crate::vector::read_blob(&conn, b_id).unwrap().unwrap()
+        };
+
+        log.lock().unwrap().clear();
+        let forced = index_paths(&plan, &["a.md".into()], true).unwrap();
+        assert_eq!(forced.errors, 0, "{:?}", forced.first_error);
+        assert_eq!(forced.pending_chunks, 0, "{forced:?}");
+        // a.md has 3 chunks (para, mid, para): para embedded once, mid once, 2nd para reused in-run.
+        assert_eq!(forced.embedded, 2, "{forced:?}");
+        assert_eq!(forced.chunks_reused, 1, "{forced:?}");
+        assert_eq!(log.lock().unwrap().len(), 2);
+
+        let conn = crate::schema::open_ro(&db).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT id FROM chunks WHERE path = 'a.md' ORDER BY seq ASC")
+            .unwrap();
+        let a_ids: Vec<i64> = stmt.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+        assert_eq!(a_ids.len(), 3, "a.md must split into 3 chunks");
+        let b0 = crate::vector::read_blob(&conn, a_ids[0]).unwrap().unwrap();
+        let b2 = crate::vector::read_blob(&conn, a_ids[2]).unwrap().unwrap();
+        assert_eq!(b0, b2, "a.md's duplicate chunks must share this run's fresh vector");
+        assert_ne!(b2, b_sentinel_blob, "Round 2 must never copy b.md's stale vector under --force");
+        let b_id: i64 = conn
+            .query_row("SELECT id FROM chunks WHERE path = 'b.md'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            crate::vector::read_blob(&conn, b_id).unwrap().unwrap(),
+            b_sentinel_blob,
+            "b.md's own vector must stay untouched"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

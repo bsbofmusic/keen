@@ -1,9 +1,9 @@
 # TODO
 
 Live progress ledger. "DONE" means the behaviour is exercised by a test or a
-recorded real run, not that the file exists. Snapshot: v0.3.0, 33 mechanisms
-reported by `keen status`, plus `full_blood`, `switches`, `capabilities`, and
-`orphans` blocks.
+recorded real run, not that the file exists. Snapshot: v0.3.1, 34 mechanisms
+reported by `keen status`, plus `version`, `full_blood`, `switches`,
+`capabilities`, and `orphans` blocks.
 
 ## Shipped
 
@@ -118,6 +118,15 @@ exit 1 with the accepted list" cheap to enforce.
 | Query operators (`"exact phrase"`, `-exclusion`, `-"phrase"`) | DONE | `query::tests` (18 tests incl. Unicode whitespace, `-""` rejection, `MAX_EXCLUSIONS = 16`, FTS5 token-boundary `accepts_fields`); `search::vector_arm` quoted `Intent::Exact` (`alpha=0.0`) + tag/word-boundary vector post-filtering; `miss::malformed_query_operators_fail_even_when_target_is_absent` |
 | Bidirectional synonym groups (`[synonyms]`) | DONE | `search::v030_mechanisms` expansion + off toggle; single damped `lex`-hint channel |
 | Weekly Dependabot + PR CI | DONE | `.github/dependabot.yml` (grouped cargo minor/patch + github-actions, limit 5) + `.github/workflows/ci.yml` |
+
+## v0.3.1 (auto_sync, targeted `--path [--force]`, structural embed guards, elegance convergence)
+
+| area | status | evidence |
+|---|---|---|
+| Throttled pre-query `auto_sync` (`cooldown` + `try_lock` + `budget_ms`, zero daemon) | DONE | `autosync::tests` (6 tests incl. discovery+backlinks, cooldown skip, 0ms partial+resume, non-blocking lock, off switch, `auto_sync_error` note surfacing); coordinated with manual `keen index` lock |
+| Targeted `keen index --path <REL/PATH> [--force]` | DONE | `writer::mock_embedding_tests::index_paths_rebuilds_only_target_and_preserves_shared_vectors_of_other_docs`, `index_paths_enforces_scan_rules_and_sets_format_rev_on_fresh_db`, `force_cross_round_duplicate_vhash_never_copies_sibling_old_vector`, `cli_binary::index_path_targets_one_file_and_force_rebuilds_only_that_file` |
+| Default `embed_limit = 0` + per-run `vhash` idempotency + 3-failure circuit breaker | DONE | `writer::mock_embedding_tests::same_run_vhash_idempotency_never_sends_duplicate_text_twice`, `consecutive_provider_failures_trip_circuit_breaker` |
+| Single-source `status`/`doctor` + top-level `version` + `search.rs` convergence | DONE | `helpers::tests::status_report_and_doctor_verdict_preserve_expected_shapes`; CLI + MCP parity verified; 450+ workspace tests green with 0 warnings |
 
 ## Known gaps
 

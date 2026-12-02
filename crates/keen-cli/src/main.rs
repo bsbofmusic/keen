@@ -18,18 +18,13 @@ use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand};
 use keen_core::config::{default_config_path, default_index_dir, Config};
 use keen_core::search::{Engine, SearchRequest};
-use keen_core::writer::{index_collection, EmbedPass, IndexPlan};
+use keen_core::writer::{index_collection, index_paths, EmbedPass, IndexPlan};
 use keen_core::{chunk::ChunkOptions, scan::ScanOptions};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
 mod helpers;
 mod mcp;
-
-/// Chunks that may wait for a vector before `keen index` refuses to start the
-/// embedding pass. A normal edit leaves a handful pending; a first build or a
-/// re-chunk leaves thousands and has to be confirmed with `--embed-all`.
-const DEFAULT_EMBED_LIMIT: usize = 5000;
 
 // The command line. Two rules, both learned from a real failure:
 //
@@ -138,13 +133,19 @@ struct IndexArgs {
         value_delimiter = ','
     )]
     collections: Vec<String>,
+    /// Index only these vault-relative path(s) (repeatable, never comma-split; requires a single --collection)
+    #[arg(long = "path", value_name = "REL/PATH", allow_hyphen_values = true, value_parser = text_value)]
+    paths: Vec<String>,
+    /// With --path, force re-chunking, re-linking and re-embedding of only the specified path(s)
+    #[arg(long, requires = "paths")]
+    force: bool,
     /// Build the keyword index only; send nothing to the embedding provider
     #[arg(long, conflicts_with_all = ["embed_limit", "embed_all"])]
     no_embed: bool,
-    /// Skip the embedding pass, and say so, when more than N chunks wait for a vector
-    #[arg(long, value_name = "N", default_value_t = DEFAULT_EMBED_LIMIT, conflicts_with = "embed_all")]
-    embed_limit: usize,
-    /// Embed every waiting chunk, however many (lifts the spend guard)
+    /// Skip the embedding pass, and say so, when more than N chunks wait for a vector (0 = unlimited) [default: [index].embed_limit (0)]
+    #[arg(long, value_name = "N", conflicts_with = "embed_all")]
+    embed_limit: Option<usize>,
+    /// Embed every waiting chunk, however many (overrides [index].embed_limit)
     #[arg(long)]
     embed_all: bool,
     #[command(flatten)]
@@ -384,14 +385,30 @@ fn print_json(v: &Value) {
 // ------------------------------------------------------------------- commands
 
 fn cmd_index(args: IndexArgs) -> Result<()> {
-    // The spend guard is settled before any work: `--embed-limit 0` is
-    // rejected here rather than silently meaning "unlimited".
-    let max_pending = helpers::embed_budget(args.embed_all, args.embed_limit)?;
     let (cfg, index_dir) = load_config(&args.common)?;
+    let max_pending = helpers::embed_budget(args.embed_all, args.embed_limit, cfg.index.embed_limit);
 
     // `all` is a keyword, not a collection name; keep it spelled the same way
     // on every verb even though `search` has no use for it.
     let requested = distinct(args.collections);
+    if !args.paths.is_empty() {
+        if requested.is_empty() {
+            bail!("--path requires an explicit single --collection <name>");
+        }
+        if requested.len() > 1 {
+            bail!(
+                "--path requires a single --collection, got {} ({})",
+                requested.len(),
+                requested.join(", ")
+            );
+        }
+        if requested[0] == "all" {
+            bail!("--path cannot be combined with --collection all; name one collection");
+        }
+        if args.paths.iter().any(|p| p.trim().is_empty()) {
+            bail!("--path must not be blank");
+        }
+    }
     let names: Vec<String> = if requested.is_empty() {
         cfg.default_collections()
     } else if requested.iter().any(|n| n == "all") {
@@ -451,7 +468,11 @@ fn cmd_index(args: IndexArgs) -> Result<()> {
             embed: embed_pass,
         };
 
-        let report = index_collection(&plan)?;
+        let report = if args.paths.is_empty() {
+            index_collection(&plan)?
+        } else {
+            index_paths(&plan, &args.paths, args.force)?
+        };
         let mut entry = json!({
             "collection": name,
             "db": db.display().to_string(),
@@ -585,43 +606,17 @@ fn cmd_prune(args: PruneArgs) -> Result<()> {
 
 fn cmd_status(common: &Common) -> Result<()> {
     let (cfg, index_dir) = load_config(common)?;
-    let engine = Engine::new(&cfg, index_dir.clone());
-    let stats = engine.status();
-    let sw = keen_core::switches::Switches::resolve(&cfg, None, keen_core::switches::Mode::Hybrid);
-    print_json(&json!({
-        "ok": true,
-        "index_dir": index_dir.display().to_string(),
-        "full_blood": sw.full_blood,
-        "vectors_enabled": cfg.vectors_enabled(),
-        "reranker_enabled": sw.rerank,
-        "switches": sw.states,
-        "mechanisms": keen_core::mechanisms::global(&cfg),
-        "capabilities": keen_core::mechanisms::capabilities(&cfg, &index_dir),
-        "collections": keen_core::mechanisms::collections(&cfg, &stats),
-        "orphans": engine.orphan_indexes().unwrap_or_default(),
-    }));
+    print_json(&helpers::status_report(&cfg, &index_dir));
     Ok(())
 }
 
 fn cmd_doctor(args: DoctorArgs) -> Result<()> {
     let (cfg, index_dir) = load_config(&args.common)?;
-    let mut checks = Vec::new();
-
-    for (name, ok, detail) in keen_core::provider::probe(&cfg) {
-        checks.push(json!({ "component": name, "ok": ok, "detail": detail }));
-    }
-
-    let engine = Engine::new(&cfg, index_dir.clone());
-    for s in engine.status() {
-        // A collection only *can* embed when a provider is configured at all;
-        // offline deployments keep `embed = true` and have no vectors by design.
-        let embeds = cfg.vectors_enabled()
-            && cfg.collection(&s.name).map(|c| c.embed).unwrap_or(false);
-        checks.push(helpers::collection_check(&s, embeds));
-    }
+    let mut checks = helpers::doctor_checks(&cfg, &index_dir);
 
     let mut smoke = Value::Null;
     if let Some(q) = args.smoke_query.as_deref() {
+        let engine = Engine::new(&cfg, index_dir.clone());
         match engine.search(&SearchRequest {
             query: q,
             collections: Vec::new(),
@@ -657,40 +652,11 @@ fn cmd_doctor(args: DoctorArgs) -> Result<()> {
         }
     }
 
-    // Two kinds of not-green, reported separately.
-    //
-    // `failed` is a fault: a collection that cannot be read, a provider that is
-    // misconfigured. `degraded` is a shortfall: the collection answers, but part
-    // of its recall is missing (chunks with no stored vector can never come back
-    // from the vector arm). The exit status tracks faults, because a deliberate
-    // backlog — a spend guard that declined a 5.7 M-character embedding pass — is
-    // a decision, not a breakage, and a health gate that is red forever teaches
-    // everyone to ignore it. `status` is what makes the shortfall unmissable:
-    // "degraded" is not "ok", and `degraded`/`vectors_pending` say by how much.
-    let failed = checks.iter().filter(|c| !c["ok"].as_bool().unwrap_or(false)).count();
-    let degraded = checks
-        .iter()
-        .filter(|c| c["degraded"].as_bool().unwrap_or(false))
-        .count();
-    let ok = failed == 0;
-    let status = if failed > 0 {
-        "failing"
-    } else if degraded > 0 {
-        "degraded"
-    } else {
-        "ok"
-    };
-    print_json(&json!({
-        "ok": ok,
-        "status": status,
-        "failed": failed,
-        "degraded": degraded,
-        "checks": checks,
-        "smoke": smoke,
-    }));
+    let (payload, failed, degraded) = helpers::doctor_verdict(checks, Some(smoke));
+    print_json(&payload);
     // The report stays on stdout; the exit status carries the verdict so
     // `keen doctor && …` means what it says.
-    if !ok {
+    if failed > 0 {
         bail!("doctor: {failed} check(s) failed, {degraded} degraded");
     }
     Ok(())
@@ -963,9 +929,10 @@ mod arg_tests {
     #[test]
     fn embed_flags_map_onto_the_spend_guard() {
         let a = index(&[]).unwrap();
-        assert_eq!((a.no_embed, a.embed_all, a.embed_limit), (false, false, DEFAULT_EMBED_LIMIT));
-        assert_eq!(DEFAULT_EMBED_LIMIT, 5000);
-        assert_eq!(index(&["--embed-limit", "12"]).unwrap().embed_limit, 12);
+        assert_eq!((a.no_embed, a.embed_all, a.embed_limit), (false, false, None));
+        assert_eq!(helpers::embed_budget(a.embed_all, a.embed_limit, Config::default().index.embed_limit), 0);
+        assert_eq!(index(&["--embed-limit", "12"]).unwrap().embed_limit, Some(12));
+        assert_eq!(index(&["--embed-limit", "0"]).unwrap().embed_limit, Some(0));
         assert!(index(&["--no-embed"]).unwrap().no_embed);
         assert!(index(&["--embed-all"]).unwrap().embed_all);
         for bad in [
@@ -1002,6 +969,21 @@ mod arg_tests {
             }
         }
         walk(&Cli::command(), "keen");
+    }
+
+    #[test]
+    fn index_path_is_repeatable_and_force_requires_path() {
+        let a = index(&["--collection", "wiki", "--path", "a.md", "--path", "b.md", "--force"]).unwrap();
+        assert_eq!(a.paths, vec!["a.md".to_string(), "b.md".to_string()]);
+        assert!(a.force);
+
+        let comma = index(&["--collection", "wiki", "--path", "dir/a,b.md"]).unwrap();
+        assert_eq!(comma.paths, vec!["dir/a,b.md".to_string()]);
+        assert!(!comma.force);
+
+        let (kind, msg) = usage_error(&["index", "--collection", "wiki", "--force"]);
+        assert_eq!(kind, ErrorKind::MissingRequiredArgument, "{msg}");
+        assert!(msg.contains("--path"), "{msg}");
     }
 }
 
@@ -1085,11 +1067,9 @@ mod offline_tests {
         // Offline there is no embedder, so the flags change nothing; the guard
         // itself is covered end to end in tests/cli_binary.rs.
         let f = fixture("offline-embed", &[("a.md", "# Alpha\n\nkeen offline indexing works\n")], false);
-        for flags in [&["--no-embed"][..], &["--embed-all"], &["--embed-limit", "1"]] {
+        for flags in [&["--no-embed"][..], &["--embed-all"], &["--embed-limit", "1"], &["--embed-limit", "0"]] {
             run_ok(&f, "index", flags);
         }
-        let e = run(command(&f, "index", &["--embed-limit", "0"])).unwrap_err();
-        assert!(format!("{e:#}").contains("--embed-all"), "{e:#}");
     }
 
     #[test]

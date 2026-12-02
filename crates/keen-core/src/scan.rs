@@ -251,6 +251,111 @@ fn ignored_markdown(root: &Path, opts: &ScanOptions, kept: &[ScannedFile]) -> Ve
     out
 }
 
+/// Validate that a single canonical file inside `root` obeys the collection's
+/// [`ScanOptions`] (`.md` extension, `SKIP_DIRS`, `include_prefixes`,
+/// `exclude_prefixes`, `exclude_globs`, `.gitignore`/`.ignore`/`.keenignore`,
+/// and `latest_release_only`).
+///
+/// Called by `writer::index_paths` before touching SQLite so `--path` can never
+/// index a non-Markdown or excluded file that the next full scan would soft-delete.
+pub fn validate_target_file(
+    root: &Path,
+    abs: &Path,
+    rel: &str,
+    opts: &ScanOptions,
+    collection: &str,
+) -> Result<()> {
+    if abs.extension().and_then(|e| e.to_str()) != Some("md") {
+        bail!("path `{rel}` is not a Markdown (.md) file in collection `{collection}`");
+    }
+    if root.file_name().is_some_and(is_skip_dir_name) {
+        bail!("collection `{collection}` root is a skipped directory");
+    }
+    if let Some(parent) = Path::new(rel).parent() {
+        for comp in parent.components() {
+            if let std::path::Component::Normal(name) = comp {
+                if is_skip_dir_name(name) {
+                    bail!(
+                        "path `{rel}` is inside skipped directory `{}` in collection `{collection}`",
+                        name.to_string_lossy()
+                    );
+                }
+            }
+        }
+    }
+    if !opts.include_prefixes.is_empty() && !opts.include_prefixes.iter().any(|p| rel.starts_with(p))
+    {
+        bail!("path `{rel}` does not match include_prefixes of collection `{collection}`");
+    }
+    if opts.exclude_prefixes.iter().any(|p| rel.starts_with(p)) {
+        bail!("path `{rel}` is excluded by exclude_prefixes of collection `{collection}`");
+    }
+    if !opts.exclude_globs.is_empty() {
+        let globs = exclude_matcher(root, &opts.exclude_globs)?;
+        if globs.matched(abs, false).is_ignore() {
+            bail!("path `{rel}` is excluded by exclude_globs of collection `{collection}`");
+        }
+    }
+    if opts.respect_ignore {
+        let target_abs = abs.to_path_buf();
+        let root_buf = root.to_path_buf();
+        let mut builder = WalkBuilder::new(root);
+        builder
+            .follow_links(false)
+            .hidden(false)
+            .parents(false)
+            .git_global(false)
+            .git_exclude(false)
+            .require_git(false)
+            .ignore(true)
+            .git_ignore(true)
+            .add_custom_ignore_filename(KEENIGNORE)
+            .filter_entry(move |e| {
+                let p = e.path();
+                p == root_buf
+                    || p == target_abs
+                    || (e.file_type().is_some_and(|t| t.is_dir())
+                        && target_abs.starts_with(p)
+                        && !is_skip_dir_name(e.file_name()))
+            });
+        let found = builder
+            .build()
+            .flatten()
+            .any(|e| e.path() == abs && e.file_type().is_some_and(|t| t.is_file()));
+        if !found {
+            bail!(
+                "path `{rel}` is excluded by ignore rules (.gitignore/.ignore/.keenignore) in collection `{collection}`"
+            );
+        }
+    }
+    if opts.latest_release_only {
+        if let Some(idx) = rel.find("/releases/") {
+            let base = &rel[..idx];
+            let tail = &rel[idx + "/releases/".len()..];
+            let version = tail.split('/').next().unwrap_or("");
+            let releases_dir = root.join(base).join("releases");
+            let mut sub_opts = opts.clone();
+            sub_opts.include_prefixes.clear();
+            sub_opts.exclude_prefixes.clear();
+            sub_opts.exclude_globs.clear();
+            sub_opts.latest_release_only = false;
+            let best = scan_report(&releases_dir, &sub_opts)
+                .files
+                .into_iter()
+                .filter_map(|f| f.rel.split('/').next().map(|s| s.to_string()))
+                .max_by(|a, b| version_key(a).cmp(&version_key(b)));
+            if let Some(best) = best {
+                if version != best {
+                    bail!(
+                        "path `{rel}` is in older release `{version}` (latest_release_only keeps `{best}`)"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The per-file rules: a regular `.md` file whose root-relative path passes the
 /// include and exclude prefixes.
 fn accept(root: &Path, opts: &ScanOptions, entry: &ignore::DirEntry) -> Option<ScannedFile> {

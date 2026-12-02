@@ -68,7 +68,9 @@ impl QueryCache {
     /// caller treats a missing cache as "always miss".
     pub fn open(path: &Path, max_entries: usize) -> Result<Self> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).ok();
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
         }
         let conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_millis(500))?;

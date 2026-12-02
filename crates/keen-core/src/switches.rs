@@ -107,6 +107,7 @@ pub struct Switches {
     pub backlink_boost: bool,
     pub query_operators: bool,
     pub synonyms: bool,
+    pub auto_sync: bool,
 }
 
 impl Switches {
@@ -170,19 +171,25 @@ impl Switches {
             vec_available,
             lexical,
         );
+        // Lexical grounding depends on `off_topic_signal` being active (outside
+        // `--mode lexical`, where both are cleanly muted by mode rather than
+        // reported as unavailable).
+        let off_topic_grounding_available =
+            vec_available && (full || (s.off_topic_signal && cfg.provider.off_topic.enabled));
         let off_topic_lexical_grounding = push(
             "off_topic_lexical_grounding",
             vec_configured
                 && s.off_topic_signal
                 && s.off_topic_lexical_grounding
                 && cfg.provider.off_topic.enabled,
-            vec_available && off_topic_signal,
+            off_topic_grounding_available,
             lexical,
         );
         let neighbour_readback = push("neighbour_readback", s.neighbour_readback, true, false);
         let backlink_boost = push("backlink_boost", s.backlink_boost, true, false);
         let query_operators = push("query_operators", s.query_operators, true, false);
         let synonyms = push("synonyms", cfg.synonyms.enabled && syn_available, syn_available, false);
+        let auto_sync = push("auto_sync", s.auto_sync, true, false);
 
         Switches {
             full_blood: full,
@@ -205,6 +212,7 @@ impl Switches {
             backlink_boost,
             query_operators,
             synonyms,
+            auto_sync,
         }
     }
 
@@ -380,5 +388,29 @@ groups = [["K8s", "Kubernetes"]]
             "lexical grounding cannot be effective when off_topic_signal is off"
         );
         assert!(!sw.unavailable_names().contains(&"off_topic_lexical_grounding"));
+    }
+
+    #[test]
+    fn mode_lexical_does_not_mark_off_topic_lexical_grounding_unavailable() {
+        let c = cfg(WIRED);
+        let sw = Switches::resolve(&c, None, Mode::Lexical);
+        assert!(!sw.off_topic_signal && !sw.off_topic_lexical_grounding);
+        assert!(
+            !sw.unavailable_names().contains(&"off_topic_lexical_grounding"),
+            "mode=lexical mutes vector features cleanly without marking them unavailable: {:?}",
+            sw.unavailable_names()
+        );
+    }
+
+    #[test]
+    fn auto_sync_follows_full_blood_and_sub_switch() {
+        let c = cfg("[provider]\nkind = \"none\"\n[search]\nfull_blood = false\nauto_sync = 0\n");
+        let sw_off = Switches::resolve(&c, None, Mode::Hybrid);
+        assert!(!sw_off.auto_sync);
+        assert!(sw_off.states.iter().any(|s| s.name == "auto_sync" && !s.effective));
+
+        let sw_fb = Switches::resolve(&c, Some(true), Mode::Hybrid);
+        assert!(sw_fb.auto_sync, "full_blood=true overrides auto_sync=0");
+        assert!(sw_fb.overridden_names().contains(&"auto_sync"));
     }
 }

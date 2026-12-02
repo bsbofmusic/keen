@@ -78,11 +78,25 @@ pub struct Config {
     #[serde(default)]
     pub reranker: Reranker,
     #[serde(default)]
+    pub index: IndexDefaults,
+    #[serde(default)]
     pub search: SearchDefaults,
     #[serde(default)]
     pub synonyms: Synonyms,
     #[serde(default)]
     pub collections: Vec<Collection>,
+}
+
+/// Indexing defaults.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct IndexDefaults {
+    /// Optional spend guard: skip the embedding pass when more than this many
+    /// chunks wait for a vector. `0` (default) disables the hard cap so a fresh
+    /// install indexes completely out of the box; per-run `vhash` idempotency
+    /// and the consecutive-failure circuit breaker still prevent runaway loops.
+    #[serde(default)]
+    pub embed_limit: usize,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -318,11 +332,25 @@ pub struct SearchDefaults {
     /// Honour `"exact phrase"` and `-excluded` query operators.
     #[serde(default = "d_true", deserialize_with = "bool01")]
     pub query_operators: bool,
+    /// Throttled pre-query incremental catch-up inside the search process.
+    #[serde(default = "d_true", deserialize_with = "bool01")]
+    pub auto_sync: bool,
+    /// Minimum interval in seconds between completed `auto_sync` passes per
+    /// collection (0 = check on every search).
+    #[serde(default = "d_auto_sync_cooldown")]
+    pub auto_sync_cooldown_secs: u64,
+    /// Total wall-clock budget in milliseconds for pre-query `auto_sync` work
+    /// per search request; excess deltas stop cleanly with `auto_sync:partial`
+    /// and resume on the next query.
+    #[serde(default = "d_auto_sync_budget")]
+    pub auto_sync_budget_ms: u64,
 }
 
 fn d_autocut_ratio() -> f32 { 0.25 }
 fn d_autocut_min() -> usize { 1 }
 fn d_query_cache_entries() -> usize { 512 }
+fn d_auto_sync_cooldown() -> u64 { 60 }
+fn d_auto_sync_budget() -> u64 { 3000 }
 
 impl Default for SearchDefaults {
     fn default() -> Self {
@@ -349,6 +377,9 @@ impl Default for SearchDefaults {
             neighbour_readback: true,
             backlink_boost: true,
             query_operators: true,
+            auto_sync: true,
+            auto_sync_cooldown_secs: d_auto_sync_cooldown(),
+            auto_sync_budget_ms: d_auto_sync_budget(),
         }
     }
 }
@@ -711,5 +742,23 @@ mrl_dimensions = 512
         assert!(on.collections[0].include_by_default);
         let off: Config = toml::from_str("[[collections]]\nname = \"a\"\npath = \"/a\"\ninclude_by_default = 0\n").unwrap();
         assert!(!off.collections[0].include_by_default);
+    }
+
+    #[test]
+    fn index_embed_limit_defaults_to_zero_and_auto_sync_defaults_on() {
+        let def: Config = toml::from_str("").unwrap();
+        assert_eq!(def.index.embed_limit, 0, "default embed_limit must be 0 (unlimited)");
+        assert!(def.search.auto_sync, "auto_sync defaults to true");
+        assert_eq!(def.search.auto_sync_cooldown_secs, 60);
+        assert_eq!(def.search.auto_sync_budget_ms, 3000);
+
+        let custom: Config = toml::from_str(
+            "[index]\nembed_limit = 250\n[search]\nauto_sync = 0\nauto_sync_cooldown_secs = 15\nauto_sync_budget_ms = 500\n",
+        )
+        .unwrap();
+        assert_eq!(custom.index.embed_limit, 250);
+        assert!(!custom.search.auto_sync);
+        assert_eq!(custom.search.auto_sync_cooldown_secs, 15);
+        assert_eq!(custom.search.auto_sync_budget_ms, 500);
     }
 }

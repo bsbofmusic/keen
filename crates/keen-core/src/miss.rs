@@ -187,14 +187,14 @@ pub fn analyze(cfg: &Config, index_dir: &PathBuf, req: &MissRequest<'_>) -> Resu
     pool_cfg.search.mmr = false;
     pool_cfg.search.mmr_lambda = 1.0;
     let pool_engine = Engine::new(&pool_cfg, index_dir.clone());
-    let mut pool = pool_engine.search(&search_request(req, &names, POOL_LIMIT, 0.0))?;
+    let mut pool = pool_engine.search_no_sync(&search_request(req, &names, POOL_LIMIT, 0.0))?;
     let fused = pool.routing.as_ref().map_or(0, |r| r.candidates);
     if fused > POOL_LIMIT && fused > pool.hits.len() {
-        pool = pool_engine.search(&search_request(req, &names, fused, 0.0))?;
+        pool = pool_engine.search_no_sync(&search_request(req, &names, fused, 0.0))?;
     }
 
     // Real run: the answer a caller gets.
-    let real = engine.search(&search_request(req, &names, cfg.search.limit, cfg.search.min_score))?;
+    let real = engine.search_no_sync(&search_request(req, &names, cfg.search.limit, cfg.search.min_score))?;
     // Search names unreadable collections with the same notes as the presence
     // check above; keep one copy.
     for note in &real.notes {
@@ -376,7 +376,7 @@ pub fn analyze(cfg: &Config, index_dir: &PathBuf, req: &MissRequest<'_>) -> Resu
         let mut uncut_cfg = materialize_switches(cfg, &real_sw);
         uncut_cfg.search.autocut_enabled = false;
         uncut_run = Engine::new(&uncut_cfg, index_dir.clone())
-            .search(&search_request(req, &names, cfg.search.limit, floor))?;
+            .search_no_sync(&search_request(req, &names, cfg.search.limit, floor))?;
         &uncut_run
     } else {
         &real
@@ -514,6 +514,7 @@ fn materialize_switches(cfg: &Config, sw: &crate::switches::Switches) -> Config 
     out.search.neighbour_readback = sw.neighbour_readback;
     out.search.backlink_boost = sw.backlink_boost;
     out.search.query_operators = sw.query_operators;
+    out.search.auto_sync = false;
     out.synonyms.enabled = sw.synonyms;
     out
 }

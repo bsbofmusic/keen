@@ -64,7 +64,7 @@ interpreter, no shared libraries), built and smoke-tested on Ubuntu, Debian,
 Rocky and Alpine by `.github/workflows/release.yml`:
 
 ```bash
-v=v0.3.0; base=https://github.com/bsbofmusic/keen/releases/download/$v
+v=v0.3.1; base=https://github.com/bsbofmusic/keen/releases/download/$v
 curl -fsSLO $base/keen-linux-x86_64 -fsSLO $base/keen-linux-x86_64.sha256
 sha256sum -c keen-linux-x86_64.sha256 && install -m 0755 keen-linux-x86_64 ~/.local/bin/keen
 ```
@@ -119,6 +119,11 @@ max_per_path = 2                      # per-document quota; 0 disables
 dedup_adjacent = true                 # collapse touching chunks from one file
 backlink_boost = true                 # bounded in-degree tiebreaker (+0.05 max) from [[wikilinks]] and sources:
 query_operators = true                # "exact phrase" and -exclusion across both arms
+auto_sync = true                      # throttled pre-query incremental catch-up (zero daemon)
+auto_sync_cooldown_secs = 60          # per-collection cooldown between completed syncs
+auto_sync_budget_ms = 3000            # shared wall-clock budget per search before auto_sync:partial
+[index]
+embed_limit = 0                       # 0 = unlimited (protected by vhash idempotency + 3-failure breaker); set >0 to cap
 [synonyms]
 enabled = true
 groups = [["K8s", "Kubernetes"]]      # optional bidirectional synonym groups -> lex hints
@@ -173,7 +178,8 @@ not the whole read budget; a query never waits longer than
 Seven verbs, all JSON on stdout, all flags `--kebab-case`.
 
 ```bash
-keen index  --collection wiki            # the only writer
+keen index  --collection wiki            # full incremental pass
+keen index  --collection wiki --path concepts/现金流.md [--force]  # targeted single-file refresh / forced rebuild
 keen search --query "现金流 时间序列" --limit 5 --explain
 keen search --query '"现金流入与流出" -draft' --mode lexical  # exact phrase + exclusion, pure BM25F (0 provider calls)
 keen search --query "rust borrow" --filter "status == 'stable' && tag contains 'lang'"
@@ -225,10 +231,10 @@ reports. The compiled fragment is bound after each statement's own parameters
 and applied to both arms: the vector arm over-fetches 400 neighbours and keeps
 the first 80 that pass.
 
-`keen status` lists every mechanism it can see — **29** — as `name` /
+`keen status` lists every mechanism it can see — **34** — as `name` /
 `layer` (`default-on` for pure mechanics, `configured` when a model or corpus
-setting decides it) / `enabled` / `value`, so a switch that is off is visible
-rather than implied, plus one row per collection. `business_date_recency` and
+setting decides it) / `enabled` / `value`, plus `version`, `full_blood`,
+`switches`, `capabilities`, `orphans`, and one row per collection. `business_date_recency` and
 `off_topic_lexical_grounding` are the two newest; `cjk_long_query_fallback` and
 `query_embedding_cache` describe the CJK widening and the instruction-aware
 cache key documented here. Each collection row also carries `vectors_pending`:
@@ -404,11 +410,18 @@ at batch 10), and `wiki` + `brain` alone ~1.3 M characters (~575 calls). The
 is sent, so the spend is always visible first. There is no evidence yet that
 `markdown` retrieves better; treat it as an experiment to A/B test, not an upgrade.
 
-`index` also protects itself: `--no-embed` does the structural pass only
-(unchanged profile, no provider calls), `--embed-limit N` (default 5000) skips the
-embedding pass and reports `embed_skipped` when more chunks than N are waiting,
-and `--embed-all` removes the limit. A skipped pass exits 0 and is visible in the
-JSON, never silent.
+`index` protects itself structurally: `--no-embed` does the structural pass only
+(unchanged profile, no provider calls), same-run `vhash` idempotency ensures no
+duplicate content hash is ever sent to the embedding provider twice in one run,
+and a 3-consecutive-failure circuit breaker aborts a broken provider early
+instead of hammering through a backlog. `[index].embed_limit` (and
+`--embed-limit N`) defaults to **0** (unlimited, so legitimate backlogs finish
+without manual `--embed-all`), while setting a positive cap still stops the pass
+and reports `embed_skipped` (exit 0, never silent); `--embed-all` overrides any
+configured cap. Targeted `--path <REL/PATH>` (repeatable, single explicit
+`--collection <name>`) validates path safety and the collection's scan rules and
+embeds only the targeted file(s); adding `--force` clears and rebuilds strictly
+that file's own chunks, vectors, and edges without touching sibling documents.
 
 Two failure modes are reported by name rather than only counted:
 
@@ -483,6 +496,47 @@ Every run after that is incremental: only changed files and changed paragraphs
 are redone.
 
 ## Changelog
+
+### v0.3.1
+
+Zero-daemon pre-query incremental catch-up (`auto_sync`), targeted single-file
+indexing (`--path [--force]`), structural anti-runaway embedding guards, and
+single-source CLI/MCP diagnostics (34 mechanisms reported by `keen status`).
+
+- **Throttled pre-query `auto_sync` (zero daemon, zero child process).**
+  `[search].auto_sync` defaults to `true` (`auto_sync_cooldown_secs = 60`,
+  `auto_sync_budget_ms = 3000`). On each search over already-built collections,
+  keen checks a per-collection `<collection>.sqlite.sync` cooldown stamp, takes
+  a non-blocking advisory lock (`File::try_lock`, coordinated with manual
+  `keen index`), runs a read-only `(mtime, size)` + revision pre-check (never
+  triggering surprise embeddings on idle `--no-embed` backlogs), and catches up
+  vault deltas in-process within the shared wall-clock budget. Budget overflow
+  commits finished work, leaves cooldown unstamped, and emits
+  `auto_sync:partial:<c>`; errors and embed skips surface explicitly as
+  `auto_sync_error:<c>` / `auto_sync_embed_skipped:<c>`; vault files stay
+  strictly read-only and MCP `stdio` stays completely clean.
+- **Targeted `keen index --path <REL/PATH> [--force]`.** Repeatable `--path`
+  requires a single explicit `--collection <name>` (rejects missing, multiple,
+  or `all`), validates relative/no-traversal/symlink-confined paths and the
+  collection's full `ScanOptions` (`.md`, `SKIP_DIRS`, prefixes, `exclude_globs`,
+  `.gitignore`/`.ignore`/`.keenignore`, `latest_release_only`) before opening
+  SQLite, and scopes embedding strictly to the targeted file(s). `--force`
+  (requires `--path`) clears and re-embeds strictly the named file's own rows
+  without harming sibling documents (even those sharing identical `vhash` text)
+  and never falls back to another document's stale vector across batches.
+- **Default `embed_limit = 0` + structural anti-runaway guards.**
+  `[index].embed_limit` now defaults to `0` (unlimited) while `--embed-limit N`
+  and `--embed-all` remain available. Two structural guards protect paid
+  providers at all times: per-run `vhash` idempotency (identical text is never
+  sent to the provider twice in one run, with in-run rowid tracking) and a
+  3-consecutive-failure circuit breaker that persists already-paid sibling
+  batches before aborting with `embed_skipped`.
+- **Single-source `status`/`doctor` + top-level `version` + code convergence.**
+  `keen status`, `keen doctor`, `keen_status`, and `keen_doctor` now share one
+  implementation in `keen-cli/src/helpers.rs` and include top-level `"version"`.
+  `keen-core/src/search.rs` was converged with zero behavior change
+  (deduplicated chunk-date lookup, unified lexical/hint hit recording, eliminated
+  redundant vector-arm path query and dead snapshots).
 
 ### v0.3.0
 

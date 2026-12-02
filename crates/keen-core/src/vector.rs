@@ -110,23 +110,104 @@ pub fn write_embeddings(
 /// page; and a correlated point lookup into `vec` instead of
 /// `NOT IN (SELECT rowid FROM vec)`, which materialised every vector rowid of the
 /// collection on each call.
-pub const MISSING_VECTORS_SQL: &str = "SELECT c.id, c.chunk_id, c.text
+pub const MISSING_VECTORS_SQL: &str = "SELECT c.id, c.chunk_id, c.text, COALESCE(v.vhash, c.text_hash)
          FROM chunks c
          LEFT JOIN vectors v ON v.chunk_id = c.chunk_id
          WHERE c.id > ?1
            AND (v.rowid IS NULL OR NOT EXISTS (SELECT 1 FROM vec e WHERE e.rowid = v.rowid))
          ORDER BY c.id ASC LIMIT ?2";
 
-pub fn chunks_missing_vectors(conn: &Connection, after_id: i64, limit: usize) -> Result<Vec<(i64, String, String)>> {
+pub fn chunks_missing_vectors(
+    conn: &Connection,
+    after_id: i64,
+    limit: usize,
+) -> Result<Vec<(i64, String, String, String)>> {
     let mut stmt = conn.prepare(MISSING_VECTORS_SQL)?;
     let rows = stmt.query_map(rusqlite::params![after_id, limit as i64], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
     })?;
     let mut out = Vec::new();
     for r in rows {
         out.push(r?);
     }
     Ok(out)
+}
+
+/// Like [`chunks_missing_vectors`], restricted to chunks belonging to `paths`.
+///
+/// Used by targeted `keen index --path <rel>` so re-indexing one document never
+/// pulls unrelated pending chunks from the rest of the collection.
+pub fn chunks_missing_vectors_for_paths(
+    conn: &Connection,
+    paths: &[String],
+    after_id: i64,
+    limit: usize,
+) -> Result<Vec<(i64, String, String, String)>> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = (0..paths.len())
+        .map(|i| format!("?{}", i + 3))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT c.id, c.chunk_id, c.text, COALESCE(v.vhash, c.text_hash)
+           FROM chunks c
+           LEFT JOIN vectors v ON v.chunk_id = c.chunk_id
+          WHERE c.id > ?1
+            AND c.path IN ({placeholders})
+            AND (v.rowid IS NULL OR NOT EXISTS (SELECT 1 FROM vec e WHERE e.rowid = v.rowid))
+          ORDER BY c.id ASC LIMIT ?2"
+    );
+    let mut args: Vec<rusqlite::types::Value> = Vec::with_capacity(paths.len() + 2);
+    args.push(rusqlite::types::Value::Integer(after_id));
+    args.push(rusqlite::types::Value::Integer(limit as i64));
+    for p in paths {
+        args.push(rusqlite::types::Value::Text(p.clone()));
+    }
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(args.iter()), |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+/// Count chunks without a stored vector among `paths` only.
+pub fn count_missing_for_paths(conn: &Connection, paths: &[String]) -> Result<usize> {
+    if paths.is_empty() {
+        return Ok(0);
+    }
+    let placeholders = (0..paths.len())
+        .map(|i| format!("?{}", i + 1))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT COUNT(*)
+           FROM chunks c
+           LEFT JOIN vectors v ON v.chunk_id = c.chunk_id
+          WHERE c.path IN ({placeholders})
+            AND (v.rowid IS NULL OR NOT EXISTS (SELECT 1 FROM vec e WHERE e.rowid = v.rowid))"
+    );
+    let args: Vec<rusqlite::types::Value> = paths
+        .iter()
+        .map(|p| rusqlite::types::Value::Text(p.clone()))
+        .collect();
+    let n: i64 = conn.query_row(&sql, rusqlite::params_from_iter(args.iter()), |r| r.get(0))?;
+    Ok(n.max(0) as usize)
 }
 
 pub fn count_vectors(conn: &Connection) -> Result<i64> {
