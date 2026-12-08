@@ -211,6 +211,7 @@ Read `notes[]` before trusting a thin or empty result:
 | `lex_hint_unavailable:<coll>` | one `lex` sub-query failed in that collection | the main query still answered |
 | `query_cache_hit` | the query embedding came from the LRU cache | informational; a stale cache entry is impossible (key includes endpoint, model, dims and instruction) |
 | `auto_sync:<coll>:+N/~N/-N/eN` / `auto_sync:partial:<coll>` / `auto_sync:locked:<coll>` | pre-query `auto_sync` caught up deltas, stopped cleanly at `auto_sync_budget_ms` (next search resumes), or skipped because another writer held the lock | informational; never blocks or fails the search |
+| `auto_sync_reminder: …` | pre-query `auto_sync` deferred work (budget cutoff, oversized doc, lock, or error); results were returned immediately from the current index and the event was logged to `<index_dir>/keen.log` | follow the suggested `keen index --collection(s) …` command (or inspect `keen doctor` `diagnostics`) to clear the lag |
 | `auto_sync_error:<coll>: …` / `auto_sync_embed_skipped:<coll>: …` | pre-query `auto_sync` hit a document/provider error or embed cap/breaker | inspect the named path or run `keen index --collection <coll>` |
 
 `--explain` also gives `routing.alpha`: `0.0` means pure BM25 (no provider, or an

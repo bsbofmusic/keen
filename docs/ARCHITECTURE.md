@@ -61,7 +61,7 @@ interpreter, no shared libraries), built and smoke-tested on Ubuntu, Debian,
 Rocky and Alpine by `.github/workflows/release.yml`:
 
 ```bash
-v=v0.3.1; base=https://github.com/bsbofmusic/keen/releases/download/$v
+v=v0.3.2; base=https://github.com/bsbofmusic/keen/releases/download/$v
 curl -fsSLO $base/keen-linux-x86_64 -fsSLO $base/keen-linux-x86_64.sha256
 sha256sum -c keen-linux-x86_64.sha256 && install -m 0755 keen-linux-x86_64 ~/.local/bin/keen
 ```
@@ -493,6 +493,36 @@ Every run after that is incremental: only changed files and changed paragraphs
 are redone.
 
 ## Changelog
+
+### v0.3.2
+
+Hard end-to-end budget guards for pre-query `auto_sync` under bulk `mtime`
+storms, soft lag reminders in CLI/MCP search responses, and a zero-dependency
+bounded diagnostic log surfaced in `keen doctor`.
+
+- **Full-stage `auto_sync` wall-clock deadline & `mtime`-storm tolerance.**
+  `auto_sync_budget_ms` now guards every phase — parallel directory walk
+  (`scan_report_budgeted`), SQLite metadata scan, `stat`/diff, prioritized
+  writes (new/size-changed small docs before same-size `mtime`-only refreshes
+  in batched `UPDATE`s), per-document cost guards (byte/chunk/vector-delete
+  caps deferring oversized files to manual `keen index`), deletion, scoped
+  embedding, and link rebuilds. Budgeted opens set `wal_autocheckpoint = 0`,
+  `journal_size_limit = 32 MiB`, and conditional `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE`
+  so large WALs never stall pre-query search; manual `keen index` runs
+  `PRAGMA wal_checkpoint(TRUNCATE)`. Query-path reranking is also bounded
+  against `query_timeout_secs` and gateway headroom.
+- **State consistency & livelock prevention.** `.sync` is stamped clean only
+  when a pass finishes with no remaining work; interrupted or `--mode lexical`
+  embeddings persist exact missing paths in `meta.auto_sync_pending_embed` so
+  the next hybrid search catches up only those paths without full-table scans.
+  Zero-progress truncations write a `backoff:<ts>:<phase>` marker (bypassed by
+  hybrid queries for `embed_deferred` and cleared by clean `keen index`) and
+  future-dated `.sync` timestamps self-heal instead of freezing sync.
+- **Soft lag reminders & bounded `keen.log` diagnostics.** Truncated, locked,
+  or errored `auto_sync` runs immediately return results from the current index
+  with an actionable `auto_sync_reminder: …` note and append structured JSONL
+  events to `<index_dir>/keen.log` (`0600`, single backup `keen.log.1`, hard
+  2 MiB ceiling, zero stdout/stderr pollution), summarized in `keen doctor`.
 
 ### v0.3.1
 

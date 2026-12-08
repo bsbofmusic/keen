@@ -10,6 +10,7 @@ pub mod backlink;
 pub mod chunk;
 pub mod config;
 pub mod dates;
+pub mod diaglog;
 pub mod filter;
 pub mod fuse;
 pub mod lexical;

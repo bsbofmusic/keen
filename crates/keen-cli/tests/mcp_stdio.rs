@@ -634,3 +634,78 @@ fn mcp_auto_sync_indexes_new_note_without_polluting_stdio() {
     let second = payload(&c.call("keen_search", json!({ "query": "Quiet Cooldown" })));
     assert!(hit_paths(&second).is_empty(), "cooldown must skip rescan: {second}");
 }
+
+#[test]
+fn mcp_auto_sync_budget_zero_returns_hits_reminder_diaglog_and_clean_stdio() {
+    let env = Env::new();
+    let cfg_text = std::fs::read_to_string(&env.config).unwrap();
+    std::fs::write(
+        &env.config,
+        format!("{cfg_text}\n[search]\nauto_sync_budget_ms = 0\n"),
+    )
+    .unwrap();
+
+    // Add a new note that cannot be indexed within a 0ms budget.
+    std::fs::write(
+        env.root.join("vault/late.md"),
+        "# Late Note\n\nunindexed note during 0ms budget\n",
+    )
+    .unwrap();
+
+    let mut cmd = env.command();
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn keen mcp");
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let (tx, lines) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            if line.map(|l| tx.send(l)).is_err() {
+                break;
+            }
+        }
+    });
+    let mut c = Client {
+        child,
+        stdin,
+        lines,
+        next_id: 1,
+    };
+    let init = c.initialize("2025-11-25");
+    assert_eq!(init["result"]["serverInfo"]["name"], "keen");
+
+    let search = payload(&c.call("keen_search", json!({ "query": "zebra" })));
+    assert!(!hit_paths(&search).is_empty(), "existing hits still returned: {search}");
+    let notes = search["notes"].as_array().unwrap();
+    assert!(
+        notes.iter().any(|n| n == "auto_sync:partial:wiki"),
+        "expected partial note: {search}"
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.as_str().unwrap_or("").starts_with("auto_sync_reminder:")),
+        "expected consolidated reminder note: {search}"
+    );
+
+    let doctor = payload(&c.call("keen_doctor", json!({})));
+    assert_eq!(doctor["status"], "degraded", "{doctor}");
+    let diag = doctor["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|ch| ch["component"] == "diagnostics")
+        .unwrap();
+    assert_eq!(diag["degraded"], true, "{diag}");
+    assert_eq!(diag["lagging_collections"][0]["name"], "wiki", "{diag}");
+
+    let status = c.finish();
+    assert_eq!(status.code(), Some(0), "{status:?}");
+    let mut err_buf = String::new();
+    std::io::Read::read_to_string(&mut stderr, &mut err_buf).unwrap();
+    assert!(err_buf.is_empty(), "MCP stdio must emit zero stderr: {err_buf:?}");
+    assert!(env.index_dir.join("keen.log").is_file());
+}

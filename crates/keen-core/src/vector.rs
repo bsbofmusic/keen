@@ -210,6 +210,44 @@ pub fn count_missing_for_paths(conn: &Connection, paths: &[String]) -> Result<us
     Ok(n.max(0) as usize)
 }
 
+/// Distinct document paths among `paths` that still have at least one chunk
+/// without a stored vector in `vec`.
+pub fn paths_missing_vectors(conn: &Connection, paths: &[String]) -> Result<Vec<String>> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut missing = std::collections::HashSet::new();
+    for chunk in paths.chunks(500) {
+        let placeholders = (0..chunk.len())
+            .map(|i| format!("?{}", i + 1))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT DISTINCT c.path
+               FROM chunks c
+               LEFT JOIN vectors v ON v.chunk_id = c.chunk_id
+              WHERE c.path IN ({placeholders})
+                AND (v.rowid IS NULL OR NOT EXISTS (SELECT 1 FROM vec e WHERE e.rowid = v.rowid))"
+        );
+        let args: Vec<rusqlite::types::Value> = chunk
+            .iter()
+            .map(|p| rusqlite::types::Value::Text(p.clone()))
+            .collect();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(args.iter()), |r| {
+            r.get::<_, String>(0)
+        })?;
+        for r in rows {
+            missing.insert(r?);
+        }
+    }
+    Ok(paths
+        .iter()
+        .filter(|p| missing.remove(p.as_str()))
+        .cloned()
+        .collect())
+}
+
 pub fn count_vectors(conn: &Connection) -> Result<i64> {
     Ok(conn.query_row("SELECT COUNT(*) FROM vec", [], |r| r.get(0))?)
 }
@@ -418,5 +456,37 @@ mod tests {
     fn validate_dims_rejects_mismatch() {
         assert!(validate_dims(8, 8).is_ok());
         assert!(validate_dims(4, 8).is_err());
+    }
+
+    #[test]
+    fn paths_missing_vectors_preserves_caller_order_and_deduplicates() {
+        let p = tmpdb("missing-paths");
+        let conn = open_rw(&p, 8, "int8").unwrap();
+        let a = vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        conn.execute(
+            "INSERT INTO chunks(chunk_id, path, seq, line_start, line_end, text, text_hash)
+             VALUES('c1', 'a.md', 0, 1, 2, 't1', 'h1'),
+                   ('c2', 'b.md', 0, 1, 2, 't2', 'h2'),
+                   ('c3', 'c.md', 0, 1, 2, 't3', 'h3')",
+            [],
+        )
+        .unwrap();
+        let row_a: i64 = conn
+            .query_row("SELECT id FROM chunks WHERE chunk_id='c1'", [], |r| r.get(0))
+            .unwrap();
+        conn.execute(
+            "INSERT INTO vectors(rowid, chunk_id, vhash) VALUES(?1, 'c1', 'vh1')",
+            [row_a],
+        )
+        .unwrap();
+        put(&conn, row_a, &f32_blob(&a), 8, "int8").unwrap();
+
+        let out = paths_missing_vectors(
+            &conn,
+            &["c.md".into(), "a.md".into(), "b.md".into(), "c.md".into()],
+        )
+        .unwrap();
+        assert_eq!(out, vec!["c.md", "b.md"]);
+        let _ = std::fs::remove_file(&p);
     }
 }

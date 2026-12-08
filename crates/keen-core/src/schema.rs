@@ -7,8 +7,9 @@
 
 use anyhow::{anyhow, Context, Result};
 use rusqlite::{Connection, OpenFlags};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Once;
+use std::time::{Duration, Instant};
 
 pub const SCHEMA_VERSION: &str = "1";
 /// `KEEN` in ASCII, stored in `PRAGMA application_id`.
@@ -49,37 +50,133 @@ pub fn vec_column_type(quant: &str) -> Result<&'static str> {
 
 /// Open a collection database read-write (index path only).
 pub fn open_rw(path: &Path, dims: usize, quant: &str) -> Result<Connection> {
+    open_rw_budgeted(path, dims, quant, None)
+}
+
+/// Companion WAL path (`{db_path}-wal`).
+pub(crate) fn wal_path_for(db_path: &Path) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push("-wal");
+    PathBuf::from(os)
+}
+
+/// Disable SQLite's automatic checkpoint-on-close when a budgeted run is low on
+/// remaining time or the companion WAL already exceeds 8 MiB.
+pub(crate) fn disable_ckpt_on_close_if_needed(
+    conn: &Connection,
+    db_path: &Path,
+    deadline: Option<Instant>,
+) {
+    if deadline.is_none() {
+        return;
+    }
+    let low_budget =
+        deadline.is_some_and(|d| d.saturating_duration_since(Instant::now()) < Duration::from_millis(500));
+    let large_wal = std::fs::metadata(wal_path_for(db_path))
+        .map(|m| m.len())
+        .unwrap_or(0)
+        > 8 * 1024 * 1024;
+    if low_budget || large_wal {
+        let _ = conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true);
+    }
+}
+
+/// Open a collection database read-write with an optional wall-clock deadline
+/// (used by pre-query `auto_sync`).
+pub fn open_rw_budgeted(
+    path: &Path,
+    dims: usize,
+    quant: &str,
+    deadline: Option<std::time::Instant>,
+) -> Result<Connection> {
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return Err(anyhow!("auto_sync budget expired before opening {}", path.display()));
+    }
     let column = vec_column_type(quant)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("mkdir {}", parent.display()))?;
     }
     register_sqlite_vec();
     let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
-    // SQLite does not invoke the busy handler while switching to WAL, so a
-    // concurrent reader can make this fail transiently. Retry explicitly.
-    let mut last_err = None;
-    for _ in 0..20 {
-        match conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0)) {
-            Ok(_) => {
-                last_err = None;
-                break;
+
+    let already_wal = conn
+        .query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
+        .map(|m| m.eq_ignore_ascii_case("wal"))
+        .unwrap_or(false);
+    if !already_wal {
+        // SQLite does not invoke the busy handler while switching to WAL, so a
+        // concurrent reader can make this fail transiently. Retry explicitly.
+        let mut last_err = None;
+        for _ in 0..20 {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Err(anyhow!("auto_sync budget expired switching {} to WAL", path.display()));
             }
-            Err(e) => {
-                last_err = Some(e);
-                std::thread::sleep(std::time::Duration::from_millis(50));
+            match conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0)) {
+                Ok(_) => {
+                    last_err = None;
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    let sleep_for = match deadline {
+                        Some(d) => {
+                            let rem = d.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                break;
+                            }
+                            rem.min(Duration::from_millis(50))
+                        }
+                        None => Duration::from_millis(50),
+                    };
+                    std::thread::sleep(sleep_for);
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        break;
+                    }
+                }
             }
         }
+        if let Some(e) = last_err {
+            return Err(e).context("switch to WAL");
+        }
     }
-    if let Some(e) = last_err {
-        return Err(e).context("switch to WAL");
-    }
-    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+
+    let busy = match deadline {
+        Some(d) => {
+            let rem = d.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(anyhow!("auto_sync budget expired before configuring {}", path.display()));
+            }
+            rem.min(Duration::from_millis(500)).max(Duration::from_millis(20))
+        }
+        None => Duration::from_secs(5),
+    };
+    conn.busy_timeout(busy)?;
     conn.execute_batch(
         "PRAGMA synchronous=NORMAL;
          PRAGMA cache_size=-8000;
-         PRAGMA foreign_keys=ON;",
+         PRAGMA foreign_keys=ON;
+         PRAGMA journal_size_limit=33554432;",
     )?;
-    init_schema(&conn, dims, column)?;
+    if deadline.is_some() {
+        conn.execute_batch("PRAGMA wal_autocheckpoint=0;")?;
+        let wal_path = wal_path_for(path);
+        if std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0) > 8 * 1024 * 1024 {
+            let _ = conn.set_db_config(
+                rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                true,
+            );
+        }
+    }
+
+    let skip_init = deadline.is_some()
+        && conn
+            .query_row("PRAGMA application_id", [], |r| r.get::<_, i64>(0))
+            .map(|app| app == APPLICATION_ID)
+            .unwrap_or(false)
+        && get_meta(&conn, "schema_version").as_deref() == Some(SCHEMA_VERSION);
+    if !skip_init {
+        init_schema(&conn, dims, column)?;
+    }
     Ok(conn)
 }
 

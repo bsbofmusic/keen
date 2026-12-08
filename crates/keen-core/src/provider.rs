@@ -306,10 +306,24 @@ impl RerankerClient {
         }))
     }
 
+    pub fn timeout(&self) -> std::time::Duration {
+        self.timeout
+    }
+
     /// Score each document against the query. Returns one score per input, in
     /// input order; a failed call returns an error the caller turns into a
     /// degradation note rather than a hard failure.
     pub fn rerank(&self, query: &str, documents: &[String]) -> Result<Vec<f32>> {
+        self.rerank_bounded(query, documents, self.timeout)
+    }
+
+    /// Score each document against the query with an explicit HTTP timeout.
+    pub fn rerank_bounded(
+        &self,
+        query: &str,
+        documents: &[String],
+        timeout: std::time::Duration,
+    ) -> Result<Vec<f32>> {
         if documents.is_empty() {
             return Ok(Vec::new());
         }
@@ -321,7 +335,7 @@ impl RerankerClient {
             "top_n": documents.len(),
             "return_documents": false,
         });
-        let agent = http_agent(self.timeout);
+        let agent = http_agent(timeout.max(std::time::Duration::from_millis(100)));
         let mut req = agent.post(&url).header("Content-Type", "application/json");
         if let Some(k) = &self.api_key {
             req = req.header("Authorization", &format!("Bearer {k}"));
@@ -569,5 +583,58 @@ api_key_file = "{}"
         let checks = probe(&off);
         let r = checks.iter().find(|(k, _, _)| k == "reranker").unwrap();
         assert!(r.1 && r.2 == "disabled", "{r:?}");
+    }
+
+    #[test]
+    fn rerank_bounded_times_out_promptly_on_slow_server() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1000));
+                let body = r#"{"results":[{"index":0,"relevance_score":0.9}]}"#;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+            }
+        });
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[provider]
+kind = "none"
+
+[reranker]
+enabled = true
+base_url = "http://{addr}/v1"
+model = "slow-rerank"
+timeout_secs = 30
+"#
+        ))
+        .unwrap();
+        let client = RerankerClient::from_config(&cfg).unwrap().unwrap();
+        let t0 = std::time::Instant::now();
+        let res = client.rerank_bounded(
+            "test query",
+            &["candidate doc".into()],
+            std::time::Duration::from_millis(150),
+        );
+        let elapsed = t0.elapsed();
+        assert!(res.is_err(), "expected bounded timeout error, got {res:?}");
+        assert!(
+            elapsed < std::time::Duration::from_millis(750),
+            "rerank_bounded took too long: {elapsed:?}"
+        );
+        let _ = handle.join();
     }
 }

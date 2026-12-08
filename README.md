@@ -107,7 +107,7 @@ Upstream dependencies are tracked automatically via **weekly Dependabot PRs** (`
 13. **Opt-In Spend Guard** (`embed_limit = 0` off by default; `--embed-limit N` / `--no-embed` on demand)
 14. **184x Header-Only Diff Refresh** (`chunk_id` diff touches zero vectors when only frontmatter changes)
 15. **Surgical Single-File Re-Index** (`keen index --collection X --path file.md --force`)
-16. **Throttled In-Process `auto_sync`** (cooldown + time budget + non-blocking lock, 0 MB idle RAM)
+16. **Throttled In-Process `auto_sync`** (full-stage time budget + `mtime`-storm tolerance + soft lag reminders, 0 MB idle RAM)
 17. **Backlink Graph Boost** (`[[wikilinks]]` + `sources` in-degree, `+0.05` cap, zero re-embedding)
 18. **Business-Date Recency Decay** (prefers frontmatter `date`/`started_at`/`created` over `mtime`)
 19. **Vector Search (`sqlite-vec`)** (single-file ACID, isolated behind a swappable adapter)
@@ -125,7 +125,7 @@ Upstream dependencies are tracked automatically via **weekly Dependabot PRs** (`
 31. **Adjacent Chunk Dedup** (removes touching line ranges from the same document)
 32. **AutoCut Cliff Detection** (trims padded tail results automatically)
 33. **Off-Topic Signal & Lexical Grounding** (anti-hallucination safety net for AI agents)
-34. **Diagnostic Suite** (`keen status`, `keen doctor` with degraded reporting, `keen miss` stage tracer, `keen prune`)
+34. **Diagnostic Suite** (`keen status`, `keen doctor` with bounded `keen.log` diagnostics & lag reporting, `keen miss`, `keen prune`)
 
 </details>
 

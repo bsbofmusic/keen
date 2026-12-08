@@ -1034,3 +1034,142 @@ fn index_path_targets_one_file_and_force_rebuilds_only_that_file() {
         );
     }
 }
+
+#[test]
+fn doctor_reports_lagging_diagnostics_after_partial_autosync_and_clears_after_index() {
+    let sb = Sandbox::build(
+        "doctor-diag",
+        &notes(),
+        "[provider]\nkind = \"none\"\n[search]\nauto_sync_budget_ms = 0\n",
+    );
+    sb.index(&[]);
+
+    // Initially clean: diagnostics check exists and is not degraded.
+    let clean = run_doctor_ok(&sb);
+    let diag = clean["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["component"] == "diagnostics")
+        .unwrap_or_else(|| panic!("missing diagnostics check: {clean}"));
+    assert_eq!(diag["ok"], true);
+    assert_eq!(diag["degraded"], false, "{diag}");
+    assert_eq!(diag["lagging_collections"].as_array().unwrap().len(), 0);
+
+    // Search with 0ms auto_sync budget triggers auto_sync_partial and writes keen.log.
+    let search = sb.verb("search", &["--query", "zymurgy"]);
+    search.assert_code(0);
+    assert_eq!(search.stderr, "");
+    let sjson = search.json();
+    assert!(
+        sjson["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n == "auto_sync:partial:wiki"),
+        "{sjson}"
+    );
+    assert!(
+        sjson["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n.as_str().unwrap_or("").starts_with("auto_sync_reminder:")),
+        "{sjson}"
+    );
+
+    // Doctor now reports degraded=true with lagging_collections=["wiki"].
+    let lag = sb.verb("doctor", &[]);
+    lag.assert_code(0);
+    assert_eq!(lag.stderr, "");
+    let ljson = lag.json();
+    assert_eq!(ljson["status"], "degraded", "{ljson}");
+    let diag = ljson["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["component"] == "diagnostics")
+        .unwrap();
+    assert_eq!(diag["degraded"], true, "{diag}");
+    assert_eq!(diag["lagging_collections"][0]["name"], "wiki", "{diag}");
+    assert_eq!(diag["counts_24h"]["auto_sync_partial"], 1, "{diag}");
+    assert!(
+        diag["detail"].as_str().unwrap().contains("keen index --collection wiki"),
+        "{diag}"
+    );
+
+    // Full `keen index` logs `index_complete`, clearing the lag back to degraded=false.
+    sb.index(&[]);
+    let cleared = run_doctor_ok(&sb);
+    let diag = cleared["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["component"] == "diagnostics")
+        .unwrap();
+    assert_eq!(diag["degraded"], false, "{diag}");
+    assert_eq!(diag["lagging_collections"].as_array().unwrap().len(), 0, "{diag}");
+}
+
+#[test]
+fn no_embed_with_pending_vectors_does_not_clear_diaglog_lag() {
+    let stub = Stub::start();
+    let owned = four_notes();
+    let notes: Vec<(&str, &str)> = owned.iter().map(|(p, b)| (p.as_str(), b.as_str())).collect();
+    let sb = Sandbox::build(
+        "ops5-noembed",
+        &notes,
+        &format!(
+            "[provider]\nkind = \"openai-compatible\"\nbase_url = \"{}\"\nmodel = \"stub-embed\"\n\
+             native_dims = 8\nbatch_size = 2\n[search]\nauto_sync_budget_ms = 0\n",
+            stub.url
+        ),
+    );
+    sb.index(&[]);
+
+    // Search with 0ms budget triggers auto_sync_partial lag in keen.log.
+    sb.verb("search", &["--query", "ledger", "--rerank", "off"]).assert_code(0);
+    let lag_doc = sb.verb("doctor", &[]);
+    lag_doc.assert_code(0);
+    let diag = lag_doc.json()["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["component"] == "diagnostics")
+        .unwrap()
+        .clone();
+    assert_eq!(diag["degraded"], true, "{diag}");
+
+    // Add a new note and run `keen index --no-embed`: pending_chunks > 0, so
+    // `index_complete` must NOT be emitted and diagnostics lag stays degraded.
+    std::fs::write(
+        sb.root.join("vault/extra.md"),
+        "# Extra\n\nThe extra procedure describes how the extra ledger is reconciled.\n",
+    )
+    .unwrap();
+    let no_embed = sb.index(&["--no-embed"]);
+    assert!(no_embed["pending_chunks"].as_u64().unwrap() > 0, "{no_embed}");
+
+    let still_lag = sb.verb("doctor", &[]);
+    still_lag.assert_code(0);
+    let diag_after = still_lag.json()["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["component"] == "diagnostics")
+        .unwrap()
+        .clone();
+    assert_eq!(diag_after["degraded"], true, "{diag_after}");
+
+    // Full `keen index` (with vectors) clears both pending vectors and lag.
+    sb.index(&[]);
+    let clean = run_doctor_ok(&sb);
+    let diag_clean = clean["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["component"] == "diagnostics")
+        .unwrap()
+        .clone();
+    assert_eq!(diag_clean["degraded"], false, "{diag_clean}");
+}

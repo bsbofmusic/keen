@@ -107,7 +107,7 @@ flowchart LR
 13. **可选限额护栏**（默认 `embed_limit = 0` 不挡正常建库，支持 `--embed-limit N` / `--no-embed` 按需开启）
 14. **184 倍提速改头差分刷新**（只改 frontmatter 时按 `chunk_id` 原地更新，零向量写入）
 15. **单文件外科定向重算**（`keen index --collection X --path file.md --force`）
-16. **进程内节流自动追平 `auto_sync`**（冷却期 + 时间预算 + 非阻塞文件锁，MCP `stdout` 零污染）
+16. **进程内节流自动追平 `auto_sync`**（全阶段时间预算 + `mtime` 风暴防护 + 滞后软性提醒，MCP `stdout` 零污染）
 17. **双链图谱加权 `backlink_boost`**（解析 `[[双链]]` 与 `sources`，封顶 `+0.05`，零重嵌成本）
 18. **业务日期时效衰减**（优先读 frontmatter `date`/`started_at`/`created`，不被批量重洗 `mtime` 欺骗）
 19. **单文件向量检索（`sqlite-vec`）**（封装在独立 `vector.rs` 适配器后，便于未来热替换）
@@ -125,7 +125,7 @@ flowchart LR
 31. **邻块去重**（过滤同一文件里首尾相连的重复切片）
 32. **AutoCut 悬崖截断**（自动砍掉分数断崖下跌后的噪音结果）
 33. **离题雷达与字面锚定**（专门帮 AI Agent 识别「库里根本没这事」防幻觉）
-34. **全套自检工具箱**（`keen status`、`keen doctor` 含降级提示、`keen miss` 逐层淘汰追踪、`keen prune` 孤儿清理）
+34. **全套自检工具箱**（`keen status`、`keen doctor` 含 `keen.log` 有界诊断日志与滞后告警、`keen miss`、`keen prune`）
 
 </details>
 

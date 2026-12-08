@@ -26,12 +26,18 @@ fn strip_bom(s: &str) -> &str {
     s.strip_prefix('\u{feff}').unwrap_or(s)
 }
 
+/// Content hash of a raw Markdown document (after stripping any UTF-8 BOM),
+/// matching [`Doc::doc_hash`].
+pub fn doc_hash_of(raw: &str) -> String {
+    sha256_hex(strip_bom(raw).as_bytes())
+}
+
 /// Parse a markdown document.
 ///
 /// `path` must be the vault-relative path using forward slashes.
 pub fn parse_document(path: &str, raw: &str, mtime: i64, size: i64) -> Doc {
+    let doc_hash = doc_hash_of(raw);
     let raw = strip_bom(raw);
-    let doc_hash = sha256_hex(raw.as_bytes());
 
     let (front, body, body_first_line) = split_frontmatter(raw);
     let (frontmatter, frontmatter_warning) = parse_frontmatter(front);

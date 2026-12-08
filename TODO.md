@@ -1,7 +1,7 @@
 # TODO
 
 Live progress ledger. "DONE" means the behaviour is exercised by a test or a
-recorded real run, not that the file exists. Snapshot: v0.3.1, 34 mechanisms
+recorded real run, not that the file exists. Snapshot: v0.3.2, 34 mechanisms
 reported by `keen status`, plus `version`, `full_blood`, `switches`,
 `capabilities`, and `orphans` blocks.
 
@@ -127,6 +127,14 @@ exit 1 with the accepted list" cheap to enforce.
 | Targeted `keen index --path <REL/PATH> [--force]` | DONE | `writer::mock_embedding_tests::index_paths_rebuilds_only_target_and_preserves_shared_vectors_of_other_docs`, `index_paths_enforces_scan_rules_and_sets_format_rev_on_fresh_db`, `force_cross_round_duplicate_vhash_never_copies_sibling_old_vector`, `cli_binary::index_path_targets_one_file_and_force_rebuilds_only_that_file` |
 | Default `embed_limit = 0` + per-run `vhash` idempotency + 3-failure circuit breaker | DONE | `writer::mock_embedding_tests::same_run_vhash_idempotency_never_sends_duplicate_text_twice`, `consecutive_provider_failures_trip_circuit_breaker` |
 | Single-source `status`/`doctor` + top-level `version` + `search.rs` convergence | DONE | `helpers::tests::status_report_and_doctor_verdict_preserve_expected_shapes`; CLI + MCP parity verified; 450+ workspace tests green with 0 warnings |
+
+## v0.3.2 (hard budget guards, mtime-storm tolerance, soft reminders, bounded diaglog)
+
+| area | status | evidence |
+|---|---|---|
+| Full-stage `auto_sync` deadline + `mtime`-storm prioritization + WAL/rerank timeout bounds | DONE | `autosync::tests`, `writer::autosync_budget_tests`, `provider::tests::rerank_bounded_times_out_promptly_on_slow_server`; real VPS migration `mtime` storm verified well below 20 s gateway idle timeout |
+| Pending-vector state consistency (`auto_sync_pending_embed`), backoff anti-livelock, clock-skew self-heal | DONE | `autosync::tests` (deferred embed resume, lexical→hybrid handoff, zero-progress backoff + manual index clear, future `.sync` skew); independent `hlds` adversarial re-audit PASS |
+| Actionable `auto_sync_reminder` notes + bounded `<index_dir>/keen.log` (≤2 MiB, `0600`, symlink-safe) + `doctor` diagnostics | DONE | `diaglog::tests`, `cli_binary` & `mcp_stdio` integration tests (480/480 workspace tests green, 0 warnings, 0 bytes MCP stderr) |
 
 ## Known gaps
 

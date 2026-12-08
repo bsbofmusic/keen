@@ -571,7 +571,11 @@ impl Config {
         crate::provider::validate_provider(&self.provider)?;
         let mut seen = std::collections::HashSet::new();
         for c in &self.collections {
-            if c.name.is_empty() || c.name.contains(['/', '\\']) || c.name == "all" {
+            if c.name.is_empty()
+                || c.name.contains(['/', '\\', ','])
+                || c.name.chars().any(char::is_whitespace)
+                || c.name == "all"
+            {
                 anyhow::bail!("collection name `{}` is not allowed", c.name);
             }
             if !seen.insert(c.name.as_str()) {
@@ -760,5 +764,18 @@ mrl_dimensions = 512
         assert!(!custom.search.auto_sync);
         assert_eq!(custom.search.auto_sync_cooldown_secs, 15);
         assert_eq!(custom.search.auto_sync_budget_ms, 500);
+    }
+
+    #[test]
+    fn validate_rejects_commas_and_whitespace_in_collection_names() {
+        for bad in ["", "all", "a/b", "a\\b", "a,b", "my wiki", "tab\tname"] {
+            let mut cfg = Config::default();
+            cfg.collections.push(Collection {
+                name: bad.into(),
+                path: "/tmp".into(),
+                ..Collection::default()
+            });
+            assert!(cfg.validate().is_err(), "expected `{bad}` to be rejected");
+        }
     }
 }

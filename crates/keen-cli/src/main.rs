@@ -468,11 +468,34 @@ fn cmd_index(args: IndexArgs) -> Result<()> {
             embed: embed_pass,
         };
 
+        let index_started = std::time::Instant::now();
         let report = if args.paths.is_empty() {
             index_collection(&plan)?
         } else {
             index_paths(&plan, &args.paths, args.force)?
         };
+        if args.paths.is_empty()
+            && report.errors == 0
+            && !report.partial
+            && report.embed_skipped.is_none()
+            && !(c.embed && embedder.is_some() && report.pending_chunks > 0)
+        {
+            keen_core::diaglog::record(
+                &index_dir,
+                keen_core::diaglog::LogEvent::new("info", "index_complete")
+                    .with_collection(name)
+                    .with_elapsed_ms(index_started.elapsed().as_millis() as u64)
+                    .with_detail(format!(
+                        "scanned={} indexed={} updated={} removed={} embedded={} pending={}",
+                        report.scanned,
+                        report.indexed,
+                        report.updated,
+                        report.removed,
+                        report.embedded,
+                        report.pending_chunks
+                    )),
+            );
+        }
         let mut entry = json!({
             "collection": name,
             "db": db.display().to_string(),

@@ -254,16 +254,19 @@ impl<'a> Engine<'a> {
         // Pre-query throttled incremental catch-up: runs inside the process
         // with a non-blocking lock, cooldown, and latency budget before any
         // collection database is opened for searching.
-        if allow_auto_sync && sw.auto_sync {
-            let sync_notes = crate::autosync::sync_collections(
+        let auto_sync_ms = if allow_auto_sync && sw.auto_sync {
+            let sync_report = crate::autosync::sync_collections_detailed(
                 self.cfg,
                 &self.index_dir,
                 &names,
                 &sw,
                 embedder.as_ref(),
             );
-            notes.extend(sync_notes);
-        }
+            notes.extend(sync_report.notes);
+            sync_report.elapsed_ms
+        } else {
+            0
+        };
 
         let mut cache_hit = false;
         // The cache is optional: a cache that cannot be opened costs one provider
@@ -581,7 +584,9 @@ impl<'a> Engine<'a> {
         {
             notes.push("vector_only_no_lexical_support".into());
             notes.push("suppressed:low_confidence_vector_only".into());
-            return Ok(self.empty_routed(req, names, notes, started, routing));
+            let resp = self.empty_routed(req, names, notes, started, routing);
+            self.record_slow_search_if_needed(allow_auto_sync, req.query.len(), &resp, auto_sync_ms);
+            return Ok(resp);
         }
         if cands.combined.keyword.is_empty() && !cands.combined.vector.is_empty() {
             notes.push("vector_only_no_lexical_support".into());
@@ -596,7 +601,9 @@ impl<'a> Engine<'a> {
         routing.candidates = fused.len();
         if fused.is_empty() {
             notes.push("no_candidates".into());
-            return Ok(self.empty_routed(req, names, notes, started, routing));
+            let resp = self.empty_routed(req, names, notes, started, routing);
+            self.record_slow_search_if_needed(allow_auto_sync, req.query.len(), &resp, auto_sync_ms);
+            return Ok(resp);
         }
 
         // Score every candidate, then decide about reranking.
@@ -689,7 +696,20 @@ impl<'a> Engine<'a> {
                         .iter()
                         .map(|id| hydrated_text.get(id).cloned().unwrap_or_default())
                         .collect();
-                    match client.rerank(&clean_query, &docs) {
+                    let query_cap =
+                        std::time::Duration::from_secs(self.cfg.provider.query_timeout_secs.max(1));
+                    let mut rerank_timeout = client.timeout().min(query_cap);
+                    let elapsed = started.elapsed();
+                    let soft_wall = std::time::Duration::from_secs(16);
+                    if elapsed < soft_wall {
+                        let headroom = soft_wall
+                            .saturating_sub(elapsed)
+                            .max(std::time::Duration::from_secs(2));
+                        rerank_timeout = rerank_timeout.min(headroom);
+                    } else {
+                        rerank_timeout = rerank_timeout.min(std::time::Duration::from_secs(2));
+                    }
+                    match client.rerank_bounded(&clean_query, &docs, rerank_timeout) {
                         Ok(scores) => {
                             for (h, rs) in scored.iter_mut().zip(scores.iter()) {
                                 let blended = 0.4 * h.score + 0.6 * rs;
@@ -778,17 +798,79 @@ impl<'a> Engine<'a> {
         }
         let hits = pruned;
 
-        routing.total_ms = started.elapsed().as_millis();
-        Ok(SearchResponse {
+        let took_ms = started.elapsed().as_millis();
+        routing.total_ms = took_ms;
+        let resp = SearchResponse {
             ok: true,
             query: req.query.to_string(),
             collections: names,
             hits,
             notes,
-            took_ms: started.elapsed().as_millis(),
+            took_ms,
             off_topic: routing.off_topic.clone(),
-            routing: if req.explain { Some(routing) } else { None },
-        })
+            routing: if req.explain { Some(routing.clone()) } else { None },
+        };
+        if should_log_slow_search(allow_auto_sync, took_ms, auto_sync_ms) {
+            self.log_slow_search(req.query.len(), &routing, &resp.collections, resp.hits.len(), took_ms, auto_sync_ms);
+        }
+        Ok(resp)
+    }
+
+    fn record_slow_search_if_needed(
+        &self,
+        allow_auto_sync: bool,
+        query_len: usize,
+        resp: &SearchResponse,
+        auto_sync_ms: u64,
+    ) {
+        if should_log_slow_search(allow_auto_sync, resp.took_ms, auto_sync_ms) {
+            if let Some(routing) = &resp.routing {
+                self.log_slow_search(
+                    query_len,
+                    routing,
+                    &resp.collections,
+                    resp.hits.len(),
+                    resp.took_ms,
+                    auto_sync_ms,
+                );
+            } else {
+                crate::diaglog::record(
+                    &self.index_dir,
+                    crate::diaglog::LogEvent::new("warn", "slow_search")
+                        .with_elapsed_ms(resp.took_ms as u64)
+                        .with_detail(format!(
+                            "query_len={query_len} collections={} hits={} took_ms={} auto_sync_ms={auto_sync_ms}",
+                            resp.collections.join(","),
+                            resp.hits.len(),
+                            resp.took_ms,
+                        )),
+                );
+            }
+        }
+    }
+
+    fn log_slow_search(
+        &self,
+        query_len: usize,
+        routing: &Routing,
+        collections: &[String],
+        hits: usize,
+        took_ms: u128,
+        auto_sync_ms: u64,
+    ) {
+        crate::diaglog::record(
+            &self.index_dir,
+            crate::diaglog::LogEvent::new("warn", "slow_search")
+                .with_elapsed_ms(took_ms as u64)
+                .with_detail(format!(
+                    "query_len={query_len} mode={} collections={} hits={hits} took_ms={took_ms} auto_sync_ms={auto_sync_ms} bm25_ms={} vector_ms={} rerank_ms={}",
+                    routing.mode,
+                    collections.join(","),
+                    routing.bm25_ms,
+                    routing.vector_ms,
+                    routing.rerank_ms,
+                )),
+        );
     }
 
     fn empty(
@@ -973,6 +1055,13 @@ impl<'a> Engine<'a> {
         }
         out
     }
+}
+
+fn should_log_slow_search(allow_auto_sync: bool, took_ms: u128, auto_sync_ms: u64) -> bool {
+    allow_auto_sync
+        && (took_ms.saturating_sub(auto_sync_ms as u128) >= 3000
+            || (auto_sync_ms == 0 && took_ms >= 3000)
+            || took_ms >= 10_000)
 }
 
 /// Per-search candidate accumulators shared across the lexical, hint, and
@@ -2441,5 +2530,18 @@ groups = [["K8s", "Kubernetes"]]"#,
         }
         let fb = ms.iter().find(|m| m.name == "full_blood").unwrap();
         assert!(fb.value.contains("on"), "{fb:?}");
+    }
+
+    #[test]
+    fn orphan_indexes_ignores_diag_logs() {
+        let (idx, cfg) = build("orphans-diag", "");
+        std::fs::write(idx.join("keen.log"), "{}\n").unwrap();
+        std::fs::write(idx.join("keen.log.1"), "{}\n").unwrap();
+        let e = Engine::new(&cfg, idx);
+        let orphans = e.orphan_indexes().unwrap();
+        assert!(
+            orphans.iter().all(|o| o.files.iter().all(|f| !f.ends_with("keen.log") && !f.ends_with("keen.log.1"))),
+            "diag logs must never be treated as orphans: {orphans:?}"
+        );
     }
 }

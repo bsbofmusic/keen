@@ -181,8 +181,8 @@ pub fn status_report(cfg: &Config, index_dir: &Path) -> Value {
     })
 }
 
-/// Provider probes and per-collection health rows shared by `keen doctor`
-/// and the `keen_doctor` MCP tool.
+/// Provider probes, per-collection health rows, and diagnostic log summary
+/// shared by `keen doctor` and the `keen_doctor` MCP tool.
 pub fn doctor_checks(cfg: &Config, index_dir: &Path) -> Vec<Value> {
     let mut checks = Vec::new();
     for (name, ok, detail) in keen_core::provider::probe(cfg) {
@@ -195,6 +195,65 @@ pub fn doctor_checks(cfg: &Config, index_dir: &Path) -> Vec<Value> {
             && cfg.collection(&s.name).map(|c| c.embed).unwrap_or(false);
         checks.push(collection_check(&s, embeds));
     }
+
+    let collection_names: Vec<String> = cfg.collections.iter().map(|c| c.name.clone()).collect();
+    let summary = keen_core::diaglog::summarize(index_dir, &collection_names);
+    let diag_degraded = !summary.lagging_collections.is_empty();
+    let large_wal_advisory = (!summary.large_wals.is_empty()).then(|| {
+        let items: Vec<String> = summary
+            .large_wals
+            .iter()
+            .map(|w| format!("{}({}MiB)", w.collection, w.bytes / (1024 * 1024)))
+            .collect();
+        format!("large_wals=[{}]", items.join(", "))
+    });
+    let mut diag_detail = if !diag_degraded {
+        format!(
+            "clean (log_bytes={}, 24h: partial={} locked={} error={} slow={})",
+            summary.log_bytes,
+            summary.counts_24h.auto_sync_partial,
+            summary.counts_24h.auto_sync_locked,
+            summary.counts_24h.auto_sync_error,
+            summary.counts_24h.slow_search,
+        )
+    } else {
+        let mut fix_names: Vec<&str> = Vec::new();
+        let items: Vec<String> = summary
+            .lagging_collections
+            .iter()
+            .map(|l| {
+                if !fix_names.contains(&l.name.as_str()) {
+                    fix_names.push(&l.name);
+                }
+                match (&l.phase, l.remaining_est) {
+                    (Some(p), Some(r)) => format!("{}({}:{p}, rem~{r})", l.name, l.event),
+                    (Some(p), None) => format!("{}({}:{p})", l.name, l.event),
+                    _ => format!("{}({})", l.name, l.event),
+                }
+            })
+            .collect();
+        let cmd = if fix_names.len() == 1 {
+            format!("run: keen index --collection {}", fix_names[0])
+        } else {
+            format!("run: keen index --collections {}", fix_names.join(","))
+        };
+        format!("lagging=[{}]; {cmd}", items.join(", "))
+    };
+    if let Some(advisory) = large_wal_advisory {
+        diag_detail.push_str(&format!("; {advisory}"));
+    }
+    checks.push(json!({
+        "component": "diagnostics",
+        "ok": true,
+        "degraded": diag_degraded,
+        "detail": diag_detail,
+        "log_path": summary.log_path,
+        "log_bytes": summary.log_bytes,
+        "counts_24h": summary.counts_24h,
+        "lagging_collections": summary.lagging_collections,
+        "large_wals": summary.large_wals,
+        "recent_events": summary.recent_events,
+    }));
     checks
 }
 
@@ -864,5 +923,26 @@ mod tests {
         assert_eq!((ff, fd), (1, 1));
         assert_eq!(fail_doc["ok"], false);
         assert_eq!(fail_doc["status"], "failing");
+    }
+
+    #[test]
+    fn doctor_checks_treats_large_wal_as_advisory_not_degraded() {
+        let f = fixture("large-wal", &[("a.md", "# A\n\nhello world\n")], false);
+        index(&f);
+        let wal = f.index_dir.join("collections/wiki.sqlite-wal");
+        let file = std::fs::File::create(&wal).unwrap();
+        file.set_len(keen_core::diaglog::LARGE_WAL_BYTES + 4096).unwrap();
+
+        let checks = doctor_checks(&f.cfg, &f.index_dir);
+        let diag = checks
+            .iter()
+            .find(|c| c["component"] == "diagnostics")
+            .unwrap();
+        assert_eq!(diag["degraded"], false, "{diag}");
+        assert_eq!(diag["large_wals"].as_array().unwrap().len(), 1, "{diag}");
+        assert!(diag["detail"].as_str().unwrap().contains("large_wals=[wiki("), "{diag}");
+        let (verdict, failed, degraded) = doctor_verdict(checks, None);
+        assert_eq!((failed, degraded), (0, 0));
+        assert_eq!(verdict["status"], "ok", "{verdict}");
     }
 }
