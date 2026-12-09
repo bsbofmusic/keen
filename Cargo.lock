@@ -1115,7 +1115,7 @@ dependencies = [
 
 [[package]]
 name = "keen-cli"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1130,7 +1130,7 @@ dependencies = [
 
 [[package]]
 name = "keen-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "chrono",

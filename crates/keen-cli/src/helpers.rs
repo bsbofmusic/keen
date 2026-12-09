@@ -7,7 +7,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use keen_core::config::Config;
 use keen_core::model::CollectionStats;
-use keen_core::search::{Engine, MAX_LEX_HINTS};
+use keen_core::search::{Engine, MAX_LEX_HINT_BYTES, MAX_LEX_HINTS, MAX_QUERY_BYTES};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -29,7 +29,20 @@ pub const DEFAULT_WINDOW_LINES: usize = 400;
 pub const PLACEHOLDER_DIMS: usize = 8;
 
 /// Range checks shared by `keen search` and the `keen_search` tool.
-pub fn validate_search(limit: usize, context_chunks: usize, min_score: f32, lex: &[String]) -> Result<()> {
+///
+/// The size caps come from `keen_core::search`, which enforces the same limits
+/// on its own entry point: one definition, so a CLI-only cap could never let a
+/// query through that the engine would have refused.
+pub fn validate_search(
+    query: &str,
+    limit: usize,
+    context_chunks: usize,
+    min_score: f32,
+    lex: &[String],
+) -> Result<()> {
+    if query.len() > MAX_QUERY_BYTES {
+        bail!("query must be at most {MAX_QUERY_BYTES} bytes, got {}", query.len());
+    }
     if !(1..=MAX_LIMIT).contains(&limit) {
         bail!("limit must be between 1 and {MAX_LIMIT}, got {limit}");
     }
@@ -41,6 +54,11 @@ pub fn validate_search(limit: usize, context_chunks: usize, min_score: f32, lex:
     }
     if lex.len() > MAX_LEX_HINTS {
         bail!("at most {MAX_LEX_HINTS} lex hints are allowed, got {}", lex.len());
+    }
+    for (i, hint) in lex.iter().enumerate() {
+        if hint.len() > MAX_LEX_HINT_BYTES {
+            bail!("lex hint {i} must be at most {MAX_LEX_HINT_BYTES} bytes, got {}", hint.len());
+        }
     }
     Ok(())
 }
@@ -695,8 +713,8 @@ mod tests {
 
     #[test]
     fn search_ranges_are_enforced() {
-        assert!(validate_search(1, 0, 0.0, &[]).is_ok());
-        assert!(validate_search(50, 3, 1.0, &s(&["a"; 8])).is_ok());
+        assert!(validate_search("q", 1, 0, 0.0, &[]).is_ok());
+        assert!(validate_search("q", 50, 3, 1.0, &s(&["a"; 8])).is_ok());
         for (limit, ctx, min, lex, want) in [
             (0, 1, 0.0, 0, "limit"),
             (51, 1, 0.0, 0, "limit"),
@@ -706,9 +724,22 @@ mod tests {
             (10, 1, f32::NAN, 0, "min_score"),
             (10, 1, 0.0, 9, "lex"),
         ] {
-            let e = validate_search(limit, ctx, min, &vec!["x".to_string(); lex]).unwrap_err();
+            let e = validate_search("q", limit, ctx, min, &vec!["x".to_string(); lex]).unwrap_err();
             assert!(format!("{e:#}").contains(want), "{want}: {e:#}");
         }
+    }
+
+    #[test]
+    fn oversized_queries_and_hints_are_refused() {
+        let long = "a".repeat(MAX_QUERY_BYTES + 1);
+        let e = validate_search(&long, 10, 1, 0.0, &[]).unwrap_err();
+        assert!(format!("{e:#}").contains("query must be at most"), "{e:#}");
+        assert!(validate_search(&"a".repeat(MAX_QUERY_BYTES), 10, 1, 0.0, &[]).is_ok());
+
+        let hint = "a".repeat(MAX_LEX_HINT_BYTES + 1);
+        let e = validate_search("q", 10, 1, 0.0, &[hint]).unwrap_err();
+        assert!(format!("{e:#}").contains("lex hint 0 must be at most"), "{e:#}");
+        assert!(validate_search("q", 10, 1, 0.0, &["a".repeat(MAX_LEX_HINT_BYTES)]).is_ok());
     }
 
     #[test]

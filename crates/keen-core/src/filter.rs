@@ -69,6 +69,7 @@ pub fn compile(input: &str, alias: &str) -> Result<Option<CompiledFilter>> {
         pos: 0,
         alias: alias.to_string(),
         args: Vec::new(),
+        depth: 0,
     };
     let sql = p.parse_expr()?;
     p.skip_ws();
@@ -78,11 +79,17 @@ pub fn compile(input: &str, alias: &str) -> Result<Option<CompiledFilter>> {
     Ok(Some(CompiledFilter { sql, args: p.args }))
 }
 
+/// Deepest parenthesis nesting a filter may use. Each level recurses through
+/// `parse_expr` → `parse_term` → `parse_atom`, so this bounds both the parser's
+/// stack use and the size of the SQL fragment it can build.
+const MAX_FILTER_DEPTH: usize = 64;
+
 struct Parser<'a> {
     src: &'a [u8],
     pos: usize,
     alias: String,
     args: Vec<Value>,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -133,10 +140,15 @@ impl<'a> Parser<'a> {
     fn parse_atom(&mut self) -> Result<String> {
         self.skip_ws();
         if self.eat("(") {
+            self.depth += 1;
+            if self.depth > MAX_FILTER_DEPTH {
+                bail!("filter nesting deeper than {MAX_FILTER_DEPTH} parentheses");
+            }
             let inner = self.parse_expr()?;
             if !self.eat(")") {
                 bail!("unclosed parenthesis");
             }
+            self.depth -= 1;
             return Ok(inner);
         }
         self.parse_condition()
@@ -147,11 +159,19 @@ impl<'a> Parser<'a> {
         if raw_field.is_empty() {
             bail!("expected a field name at byte {}", self.pos);
         }
-        // `has:<field>` is sugar for "key exists".
+        // `has:<field>` is sugar for "key exists", and it is the *only* prefix
+        // this grammar accepts. Anything else used to fall through to the same
+        // existence check, so `not_has:status` and `tag:rust` silently answered
+        // a question nobody asked instead of failing.
         if self.eat(":") {
+            if !raw_field.eq_ignore_ascii_case("has") {
+                bail!(
+                    "unknown filter prefix `{raw_field}:`; use `has:<field>` for existence or `{raw_field} == '<value>'` to compare"
+                );
+            }
             let target = self.read_ident()?;
             if target.is_empty() {
-                bail!("expected a field name after `{raw_field}:`");
+                bail!("expected a field name after `has:`");
             }
             return Ok(self.exists_expr(&target));
         }
@@ -422,6 +442,35 @@ mod tests {
     #[test]
     fn empty_filter_is_none() {
         assert!(compile("   ", "c").unwrap().is_none());
+    }
+
+    #[test]
+    fn an_unknown_colon_prefix_is_an_error_not_an_exists_check() {
+        for bad in ["not_has:status", "tag:rust"] {
+            let err = compile(bad, "c").unwrap_err();
+            assert!(format!("{err:#}").contains("unknown filter prefix"), "{bad}: {err:#}");
+        }
+        // `has:` still means existence, in any case.
+        assert!(compile("has:status", "c").unwrap().is_some());
+        assert!(compile("HAS:status", "c").unwrap().is_some());
+    }
+
+    #[test]
+    fn deeply_nested_parentheses_are_refused() {
+        let deep = format!(
+            "{}a == 1{}",
+            "(".repeat(MAX_FILTER_DEPTH + 1),
+            ")".repeat(MAX_FILTER_DEPTH + 1)
+        );
+        let err = compile(&deep, "c").unwrap_err();
+        assert!(format!("{err:#}").contains("nesting deeper than"), "{err:#}");
+        // At the cap it still compiles.
+        let ok = format!(
+            "{}a == 1{}",
+            "(".repeat(MAX_FILTER_DEPTH),
+            ")".repeat(MAX_FILTER_DEPTH)
+        );
+        assert!(compile(&ok, "c").unwrap().is_some());
     }
 
     #[test]

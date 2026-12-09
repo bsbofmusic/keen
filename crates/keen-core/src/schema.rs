@@ -102,7 +102,12 @@ pub fn open_ro(path: &Path) -> Result<Connection> {
     )
     .with_context(|| format!("open read-only {}", path.display()))?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
-    conn.execute_batch("PRAGMA query_only=ON; PRAGMA cache_size=-8000;")?;
+    // `mmap_size` lets the read-only side read pages through the page cache
+    // instead of one `pread()` per page, which is what a `sqlite-vec` scan over
+    // a 600 MB+ collection spends its time on.
+    conn.execute_batch(
+        "PRAGMA query_only=ON; PRAGMA cache_size=-8000; PRAGMA mmap_size=268435456;",
+    )?;
     let app: i64 = conn.query_row("PRAGMA application_id", [], |r| r.get(0))?;
     if app != APPLICATION_ID {
         return Err(anyhow!(
@@ -271,6 +276,22 @@ mod tests {
         let c = open_ro(&p).unwrap();
         let qo: i64 = c.query_row("PRAGMA query_only", [], |r| r.get(0)).unwrap();
         assert_eq!(qo, 1, "open_ro must enforce PRAGMA query_only=ON");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn open_ro_requests_the_read_only_mmap() {
+        let p = tmp("mmap.sqlite");
+        let _ = std::fs::remove_file(&p);
+        {
+            let _c = open_rw(&p, 8, "int8").unwrap();
+        }
+        let c = open_ro(&p).unwrap();
+        let m: i64 = c.query_row("PRAGMA mmap_size", [], |r| r.get(0)).unwrap();
+        assert!(
+            m == 268_435_456 || m == 0,
+            "open_ro must request the 256 MiB read-only mmap (0 means this SQLite build compiled mmap out): {m}"
+        );
         let _ = std::fs::remove_file(&p);
     }
 }

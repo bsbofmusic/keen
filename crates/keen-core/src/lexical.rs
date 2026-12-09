@@ -162,18 +162,20 @@ pub fn search_ops(conn: &Connection, q: &LexQuery<'_>) -> Result<(Vec<LexicalCan
     // would answer a different question.
     if let Some(bigrams) = long_cjk {
         if q.long_query_fallback {
+            let capped_pairs = cap_bigram_pairs(&bigrams);
             out = run_selective_bigrams(
                 conn,
-                &bigrams,
+                &capped_pairs,
                 phrase_expr.as_deref(),
                 q.filter,
                 q.limit,
                 exclude_expr.as_deref(),
             )?;
             if !out.is_empty() {
+                let capped_bigrams = capped_pairs.join(" OR ");
                 let wide_expr = match &phrase_expr {
-                    Some(p) => format!("({bigrams}) AND {p}"),
-                    None => bigrams,
+                    Some(p) => format!("({capped_bigrams}) AND {p}"),
+                    None => capped_bigrams,
                 };
                 out = widen_if_narrow(
                     conn,
@@ -288,6 +290,31 @@ fn widen_if_narrow(
     }
 }
 
+/// Most pairs the selective-bigram tier may probe.
+///
+/// This tier spends one `COUNT(*)` probe plus one widening `MATCH` per pair, and
+/// a legal 2 KiB query of unspaced CJK yields ~680 pairs. Bounding the pair
+/// count bounds the whole tier; the leading pairs are kept because that is
+/// where a sentence carries its meaning, and a caller with a longer query
+/// should split it rather than pay for it here.
+const MAX_SELECTIVE_BIGRAMS: usize = 32;
+
+/// Deduplicate and cap tier-3 bigram pairs in first-seen order so both
+/// `run_selective_bigrams` (probes, widening loop, and empty-result fallback)
+/// and the post-tier `widen_if_narrow` share the exact same bounded pair set.
+fn cap_bigram_pairs(bigrams: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    for pair in split_or_terms(bigrams) {
+        if !out.contains(&pair) {
+            out.push(pair);
+            if out.len() >= MAX_SELECTIVE_BIGRAMS {
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// Tier-3 execution: widen the bigram OR only as far as needed.
 ///
 /// A single OR over every bigram is correct but expensive: on a 144k-chunk
@@ -308,26 +335,28 @@ fn widen_if_narrow(
 ///   least one character bigram of the query, in order.
 fn run_selective_bigrams(
     conn: &Connection,
-    bigrams: &str,
+    pairs: &[&str],
     phrase: Option<&str>,
     filter_sql: Option<&crate::filter::CompiledFilter>,
     limit: usize,
     exclude: Option<&str>,
 ) -> Result<Vec<LexicalCandidate>> {
+    if pairs.is_empty() {
+        return Ok(Vec::new());
+    }
     let wrap = |expr: &str| match phrase {
         Some(p) => format!("({expr}) AND {p}"),
         None => expr.to_string(),
     };
-    let pairs: Vec<&str> = split_or_terms(bigrams);
-    if pairs.len() < 2 {
-        return run_match(conn, &wrap(bigrams), filter_sql, limit, exclude);
+    if pairs.len() == 1 {
+        return run_match(conn, &wrap(pairs[0]), filter_sql, limit, exclude);
     }
 
     // Document frequency per pair. `COUNT(*)` over a phrase match is served from
     // the FTS index alone (no chunk join, no BM25), so even eight of them cost a
     // fraction of one ranked scan.
     let mut scored: Vec<(i64, &str)> = Vec::with_capacity(pairs.len());
-    for p in &pairs {
+    for &p in pairs {
         let df: i64 = conn
             .query_row("SELECT COUNT(*) FROM fts WHERE fts MATCH ?1", [p], |r| r.get(0))
             .unwrap_or(0);
@@ -351,8 +380,9 @@ fn run_selective_bigrams(
     }
     if out.is_empty() {
         // Every pair was individually empty or the cumulative OR stayed empty;
-        // one final full OR keeps the behaviour identical to the old tier.
-        out = run_match(conn, &wrap(bigrams), filter_sql, limit, exclude)?;
+        // one final full OR keeps the behaviour identical to the old tier. It
+        // is built from the capped set, so the cap bounds this query too.
+        out = run_match(conn, &wrap(&pairs.join(" OR ")), filter_sql, limit, exclude)?;
     }
     Ok(out)
 }
@@ -987,5 +1017,20 @@ mod diversity_tests {
         assert_eq!(fhits.len(), 1);
         assert_eq!(fhits[0].chunk_id, "c2");
         let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn cap_bigram_pairs_deduplicates_and_caps_at_limit() {
+        let repeated = ["\"现 金\"", "\"金 流\"", "\"现 金\"", "\"流 现\""].join(" OR ");
+        assert_eq!(
+            super::cap_bigram_pairs(&repeated),
+            vec!["\"现 金\"", "\"金 流\"", "\"流 现\""]
+        );
+        let many: Vec<String> = (0..100).map(|i| format!("\"t{i} u{i}\"")).collect();
+        let joined = many.join(" OR ");
+        let capped = super::cap_bigram_pairs(&joined);
+        assert_eq!(capped.len(), super::MAX_SELECTIVE_BIGRAMS);
+        assert_eq!(capped[0], "\"t0 u0\"");
+        assert_eq!(capped[super::MAX_SELECTIVE_BIGRAMS - 1], "\"t31 u31\"");
     }
 }

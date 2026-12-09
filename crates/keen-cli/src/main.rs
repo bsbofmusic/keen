@@ -714,7 +714,7 @@ fn cmd_search(args: SearchArgs) -> Result<()> {
     let limit = args.limit.unwrap_or(cfg.search.limit);
     let min_score = args.min_score.unwrap_or(cfg.search.min_score);
     let context_chunks = args.context_chunks.unwrap_or(cfg.search.context_chunks);
-    helpers::validate_search(limit, context_chunks, min_score, &args.lex)?;
+    helpers::validate_search(&args.query, limit, context_chunks, min_score, &args.lex)?;
 
     let engine = Engine::with_config_path(&cfg, index_dir, config_path_of(&args.common));
     let resp = engine.search(&SearchRequest {

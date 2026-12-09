@@ -289,7 +289,7 @@ pub fn global(cfg: &Config) -> Vec<Mechanism> {
         } else {
             "off".into()
         },
-        note: "O(1) pre-query gate that detaches one `keen index --background` child (setsid, null stdio); strictly read-only on the vault and silent on stdout".into(),
+        note: "O(1) gate that runs after the answer and detaches one `keen index --background` child (setsid, nice +10, null stdio); strictly read-only on the vault and silent on stdout".into(),
     });
 
     // --- model / corpus dependent layer --------------------------------

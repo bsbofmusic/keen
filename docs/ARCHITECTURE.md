@@ -61,7 +61,7 @@ interpreter, no shared libraries), built and smoke-tested on Ubuntu, Debian,
 Rocky and Alpine by `.github/workflows/release.yml`:
 
 ```bash
-v=v0.3.3; base=https://github.com/bsbofmusic/keen/releases/download/$v
+v=v0.4.1; base=https://github.com/bsbofmusic/keen/releases/download/$v
 curl -fsSLO $base/keen-linux-x86_64 -fsSLO $base/keen-linux-x86_64.sha256
 sha256sum -c keen-linux-x86_64.sha256 && install -m 0755 keen-linux-x86_64 ~/.local/bin/keen
 ```
@@ -116,7 +116,7 @@ max_per_path = 2                      # per-document quota; 0 disables
 dedup_adjacent = true                 # collapse touching chunks from one file
 backlink_boost = true                 # bounded in-degree tiebreaker (+0.05 max) from [[wikilinks]] and sources:
 query_operators = true                # "exact phrase" and -exclusion across both arms
-auto_sync = true                      # O(1) pre-query gate + one detached `keen index --background`
+auto_sync = true                      # O(1) gate after the answer + one detached `keen index --background`
 auto_sync_cooldown_secs = 60          # per-collection cooldown after a clean stamp (0 = check every search)
 parallel = true                       # bounded zero-dep parallel search + embed/BM25F overlap
 [index]
@@ -526,6 +526,72 @@ workspace crates to their latest stable releases.
   `serde_json 1.0.157`, `ureq 3.6.0`, `sha2 0.11.3`, `toml 1.2.3+spec-1.1.0`,
   `serde-saphyr 3.0.0`, `walkdir 3.1.0`), keeping `sqlite-vec =0.1.9` pinned
   and MSRV at `1.90`.
+
+### v0.4.1
+
+Timing correction for the v0.4.0 gate: the refresh is now scheduled *after* the
+answer is built, and the child is deprioritised.
+
+- **The gate runs last, not first.** `search.rs` used to call
+  `autosync::request_background_refresh` before the BM25F and vector stages. The
+  gate only stats files and takes a lock, but the child it detaches
+  (`keen index --background`) immediately sweeps every configured collection —
+  ~20k documents, ~13 s of saturated CPU and IO. On a 2-vCPU host that starved
+  the very query that fired it: measured `vector_ms` 15,877-28,681 ms for
+  queries whose vector work alone is ~1 s. The call now sits at the
+  post-retrieval exits (the hit-returning path plus the post-retrieval empty
+  returns `suppressed:low_confidence_vector_only` and `no_candidates`), so a
+  search never competes with the refresh it schedules. The reported `took_ms`
+  is likewise measured before the gate, so latency numbers no longer include
+  the spawn.
+- **Readers are closed before the hand-off.** The gate now runs with the answer
+  already built, so the parent drops its read-only collection handles first;
+  otherwise the detached child would open the same databases read-write and
+  checkpoint against readers that are still open.
+- **The early-failure ghost hand-off retries.** A child that dies before it ever
+  takes a lock (unreadable credential) races the parent's `spawning:` re-stamp,
+  which lands microseconds after `spawn()`. A single `try_lock` made that
+  conversion a coin flip, so `mark_background_error` now retries across the
+  parent's write instead of leaving a dead `spawning:` stamp behind.
+- **The child is `nice +10`.** In `spawn_refresh`'s Unix `pre_exec`,
+  `libc::setpriority(PRIO_PROCESS, 0, 10)` follows `setsid()`. `setsid` is
+  POSIX async-signal-safe; `setpriority` is *not* on the POSIX async-signal-safe
+  list, so it is justified by implementation inspection (thin glibc/musl syscall
+  stub, no heap allocation, no locks; error paths only write static-TLS `errno`)
+  rather than by the standard. `PRIO_PROCESS` with `who = 0` addresses the
+  forked child and raising nice to `+10` needs no privilege unless the parent
+  already runs at `nice > 10` (in which case `EACCES` is harmlessly ignored).
+  The call is deliberately non-fatal: a kernel that refuses the deprioritisation
+  must not abort the spawn, because a refresh at normal priority is still better
+  than no refresh, and it is already the lower-value side of the trade.
+- **Longer cooldown on a small host.** The reference config uses
+  `auto_sync_cooldown_secs = 1800`: a sweep costs ~13 s over ~20k files, and the
+  6-hour pipeline already owns bulk catch-up, so a 5-minute foreground cadence
+  is wasted IO rather than freshness.
+
+Input bounds added in the same release, all of them refusals rather than
+truncations or silent degradations:
+
+- **Query and hint size.** `MAX_QUERY_BYTES = 2048` and
+  `MAX_LEX_HINT_BYTES = 512` are defined once in `search.rs` and enforced both
+  in `Engine::search_inner` and in `helpers::validate_search`, so the CLI and
+  MCP surfaces cannot admit what the engine would refuse. An over-long query is
+  an error, not a prefix: 9 KiB of unspaced CJK used to stall the FTS5 bigram
+  tier past 10 s.
+- **Bounded selective bigrams.** `run_selective_bigrams` probes at most
+  `MAX_SELECTIVE_BIGRAMS = 32` distinct pairs, and both its final full-`OR`
+  fallback and the post-tier `widen_if_narrow` pass use the same deduplicated,
+  capped set — capping only the probe loop would have left the fallback and
+  widening query unbounded.
+- **`has:` is the only filter prefix.** The `:` sugar used to fall through to
+  `exists_expr` for *any* identifier, so `not_has:status` and `tag:rust`
+  answered an existence question nobody asked with `rc=0`. Anything but `has`
+  (case-insensitive) is now an error naming `has:<field>` and `<field> == '<value>'`.
+- **Bounded filter nesting.** `MAX_FILTER_DEPTH = 64` caps `parse_atom`'s
+  recursion, which bounds both parser stack use and the generated SQL size.
+- **Read-only mmap.** `schema::open_ro` sets `PRAGMA mmap_size = 268435456`, so
+  a `sqlite-vec` scan over a 600 MB+ collection reads pages through the page
+  cache instead of one `pread()` each.
 
 ### v0.4.0
 

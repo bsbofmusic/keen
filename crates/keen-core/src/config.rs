@@ -332,7 +332,8 @@ pub struct SearchDefaults {
     /// Honour `"exact phrase"` and `-excluded` query operators.
     #[serde(default = "d_true", deserialize_with = "bool01")]
     pub query_operators: bool,
-    /// Throttled pre-query incremental catch-up inside the search process.
+    /// O(1) catch-up gate: the answer is built first, then one detached
+    /// `keen index --background` child refreshes outside the search process.
     #[serde(default = "d_true", deserialize_with = "bool01")]
     pub auto_sync: bool,
     /// Minimum interval in seconds between two background refreshes of the

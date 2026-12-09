@@ -134,6 +134,16 @@ pub struct SearchRequest<'a> {
 /// Upper bound on `lex_hints`; each one is a full BM25F pass per collection.
 pub const MAX_LEX_HINTS: usize = 8;
 
+/// Largest query, in bytes, a search accepts.
+///
+/// An unbounded query is a denial-of-service lever, not a feature: 9 KiB of
+/// unspaced CJK pushed the FTS5 bigram tier past 10 s on a 2-vCPU host. The cap
+/// is inclusive, and over-long input is refused loudly instead of truncated.
+pub const MAX_QUERY_BYTES: usize = 2048;
+/// Largest single `lex` hint, in bytes. Same reasoning as [`MAX_QUERY_BYTES`]:
+/// each hint becomes its own BM25F sub-query.
+pub const MAX_LEX_HINT_BYTES: usize = 512;
+
 /// How many nearest neighbours to fetch before a metadata filter is applied.
 ///
 /// sqlite-vec cannot evaluate the filter inside the KNN scan (chunk metadata is
@@ -216,6 +226,22 @@ impl<'a> Engine<'a> {
         let started = Instant::now();
         let mut notes: Vec<String> = Vec::new();
         let mut routing = Routing::default();
+
+        // Bound the input before any stage can spend work on it.
+        if req.query.len() > MAX_QUERY_BYTES {
+            anyhow::bail!(
+                "query must be at most {MAX_QUERY_BYTES} bytes, got {}",
+                req.query.len()
+            );
+        }
+        for (i, hint) in req.lex_hints.iter().enumerate() {
+            if hint.len() > MAX_LEX_HINT_BYTES {
+                anyhow::bail!(
+                    "lex hint {i} must be at most {MAX_LEX_HINT_BYTES} bytes, got {}",
+                    hint.len()
+                );
+            }
+        }
 
         let names = self.resolve_collections(&req.collections)?;
         if names.is_empty() {
@@ -335,19 +361,6 @@ impl<'a> Engine<'a> {
             }
             None
         };
-
-        // O(1) refresh gate: two stats and one non-blocking lock per
-        // collection, before any database is opened for searching. Everything
-        // that needs work happens in a detached `keen index --background`.
-        if allow_auto_sync {
-            notes.extend(crate::autosync::request_background_refresh(
-                self.cfg,
-                &self.index_dir,
-                &names,
-                &sw,
-                self.config_path.as_deref(),
-            ));
-        }
 
         let mut cache_hit = false;
         // The cache is optional: a cache that cannot be opened costs one provider
@@ -662,9 +675,11 @@ impl<'a> Engine<'a> {
             && !cands.combined.vector.is_empty()
             && off_topic == Some(crate::autocut::Band::Low)
         {
+            drop(open_conns);
             notes.push("vector_only_no_lexical_support".into());
             notes.push("suppressed:low_confidence_vector_only".into());
-            let resp = self.empty_routed(req, names, notes, started, routing);
+            let mut resp = self.empty_routed(req, names, notes, started, routing);
+            resp.notes.extend(self.refresh_notes(allow_auto_sync, &resp.collections, &sw));
             self.record_slow_search_if_needed(allow_auto_sync, req.query.len(), &resp);
             return Ok(resp);
         }
@@ -680,8 +695,10 @@ impl<'a> Engine<'a> {
         let fused = fuse::rrf(&cands.combined);
         routing.candidates = fused.len();
         if fused.is_empty() {
+            drop(open_conns);
             notes.push("no_candidates".into());
-            let resp = self.empty_routed(req, names, notes, started, routing);
+            let mut resp = self.empty_routed(req, names, notes, started, routing);
+            resp.notes.extend(self.refresh_notes(allow_auto_sync, &resp.collections, &sw));
             self.record_slow_search_if_needed(allow_auto_sync, req.query.len(), &resp);
             return Ok(resp);
         }
@@ -944,9 +961,15 @@ impl<'a> Engine<'a> {
         routing.hydrate_ms = hydrate_elapsed.as_millis();
         let hits = pruned;
 
+        // Release the read-only collection handles before the gate spawns a
+        // writer: the child opens the same databases read-write immediately, and
+        // keeping readers alive across that hand-off can only make its
+        // checkpoint wait on us.
+        drop(open_conns);
+
         let took_ms = started.elapsed().as_millis();
         routing.total_ms = took_ms;
-        let resp = SearchResponse {
+        let mut resp = SearchResponse {
             ok: true,
             query: req.query.to_string(),
             collections: names,
@@ -956,10 +979,46 @@ impl<'a> Engine<'a> {
             off_topic: routing.off_topic.clone(),
             routing: if req.explain { Some(routing.clone()) } else { None },
         };
+        // The O(1) refresh gate runs *here*, after every retrieval stage has
+        // already produced the answer and after `took_ms` is frozen, so the
+        // number a caller reads is the retrieval and never a spawn. Launched up
+        // front it would detach a `keen index --background` that saturates a
+        // small box for seconds and slow the very query that asked for it.
+        resp.notes.extend(self.refresh_notes(allow_auto_sync, &resp.collections, &sw));
         if should_log_slow_search(allow_auto_sync, took_ms) {
             self.log_slow_search(req.query.len(), &routing, &resp.collections, resp.hits.len(), took_ms);
         }
         Ok(resp)
+    }
+
+    /// The O(1) refresh gate, run as the very last step of a search.
+    ///
+    /// This is deliberately *not* called before retrieval. The gate detaches
+    /// `keen index --background`, which then saturates a small host for seconds;
+    /// on a 2-vCPU box that inflated the `vector_ms` of the query which fired it
+    /// from ~1 s to 15.9-28.7 s. The gate exists to keep the foreground fast, so
+    /// it must never compete with the query that triggered it. The answer is
+    /// already built here, so starting the refresh later costs the caller
+    /// nothing at all.
+    ///
+    /// `allow_auto_sync == false` (the `crate::miss` replay path) must not touch
+    /// the index, so it returns no notes.
+    fn refresh_notes(
+        &self,
+        allow_auto_sync: bool,
+        names: &[String],
+        sw: &crate::switches::Switches,
+    ) -> Vec<String> {
+        if !allow_auto_sync {
+            return Vec::new();
+        }
+        crate::autosync::request_background_refresh(
+            self.cfg,
+            &self.index_dir,
+            names,
+            sw,
+            self.config_path.as_deref(),
+        )
     }
 
     fn record_slow_search_if_needed(
@@ -1040,14 +1099,15 @@ impl<'a> Engine<'a> {
         started: Instant,
         mut routing: Routing,
     ) -> SearchResponse {
-        routing.total_ms = started.elapsed().as_millis();
+        let took_ms = started.elapsed().as_millis();
+        routing.total_ms = took_ms;
         SearchResponse {
             ok: true,
             query: req.query.to_string(),
             collections,
             hits: Vec::new(),
             notes,
-            took_ms: started.elapsed().as_millis(),
+            took_ms,
             off_topic: routing.off_topic.clone(),
             routing: if req.explain { Some(routing) } else { None },
         }
@@ -1876,6 +1936,90 @@ include_by_default = true
         assert!(bd.keyword_rank.is_some(), "a hint hit is lexical evidence");
         r0.lex_hints = (0..=MAX_LEX_HINTS).map(|i| format!("词{i}")).collect();
         assert!(e.search(&r0).is_err(), "more than MAX_LEX_HINTS must be refused");
+    }
+
+    #[test]
+    fn an_oversized_query_or_hint_is_refused_before_any_work() {
+        let (idx, cfg) = setup("query-cap");
+        let e = Engine::new(&cfg, idx);
+        let mut r0 = req("现金流", 5);
+        // 3 bytes per character, so this is three times the cap.
+        let over = "现".repeat(MAX_QUERY_BYTES);
+        r0.query = &over;
+        let err = e.search(&r0).unwrap_err();
+        assert!(format!("{err:#}").contains("query must be at most"), "{err:#}");
+        // Exactly at the cap is still a legal query.
+        let at_cap = "a".repeat(MAX_QUERY_BYTES);
+        r0.query = &at_cap;
+        assert!(e.search(&r0).is_ok(), "the cap is inclusive");
+
+        let mut r1 = req("现金流", 5);
+        r1.lex_hints = vec!["词".repeat(MAX_LEX_HINT_BYTES)];
+        let err = e.search(&r1).unwrap_err();
+        assert!(format!("{err:#}").contains("lex hint 0 must be at most"), "{err:#}");
+    }
+
+    #[test]
+    fn a_long_unspaced_cjk_query_stays_bounded() {
+        let (idx, cfg) = setup("long-cjk");
+        let e = Engine::new(&cfg, idx);
+        // Two 600-character (1800-byte) legal unspaced CJK queries with >100
+        // distinct bigrams: one matching the corpus (exercises selective
+        // bigrams + widen_if_narrow) and one missing completely (exercises the
+        // empty-result fallback OR).
+        let distinct_tail: String = (0x4e00u32..0x4e00 + 597)
+            .filter_map(char::from_u32)
+            .collect();
+        let matching = format!("现金流{distinct_tail}");
+        let missing: String = (0x5100u32..0x5100 + 600)
+            .filter_map(char::from_u32)
+            .collect();
+        for q in [matching.as_str(), missing.as_str()] {
+            assert!(q.len() <= MAX_QUERY_BYTES);
+            let mut r0 = req(q, 5);
+            r0.mode = crate::switches::Mode::Lexical;
+            let t = std::time::Instant::now();
+            let r = e.search(&r0).unwrap();
+            assert!(
+                t.elapsed() < std::time::Duration::from_secs(10),
+                "a legal long CJK query must stay bounded, took {:?}",
+                t.elapsed()
+            );
+            assert!(r.took_ms < 10_000, "took_ms={}", r.took_ms);
+        }
+    }
+
+    #[test]
+    fn post_retrieval_early_return_gates_and_blank_query_does_not() {
+        let (idx, mut cfg) = setup("early-gate");
+        // Cooldown = 0 makes both halves non-vacuous: any call to the gate will
+        // immediately emit `index_refresh:wiki:requested`.
+        cfg.search.auto_sync_cooldown_secs = 0;
+        cfg.search.query_operators = false;
+        let e = Engine::new(&cfg, idx);
+
+        // Blank query returns before validation/retrieval and must not trigger
+        // a background refresh (preserving v0.4.0 semantics).
+        let mut blank_req = req("   ", 5);
+        blank_req.full_blood = Some(false);
+        let blank = e.search(&blank_req).unwrap();
+        assert!(blank.notes.iter().any(|n| n == "nothing_to_search_for"), "{:?}", blank.notes);
+        assert!(
+            !blank.notes.iter().any(|n| n.starts_with("index_refresh:")),
+            "nothing_to_search_for must not schedule a refresh: {:?}",
+            blank.notes
+        );
+
+        // Post-retrieval `no_candidates` still runs the gate after freezing
+        // `took_ms` / `routing.total_ms` from a single sample.
+        let miss = e.search(&req("完全不存在的词组", 5)).unwrap();
+        assert!(miss.notes.iter().any(|n| n == "no_candidates"), "{:?}", miss.notes);
+        assert!(
+            miss.notes.iter().any(|n| n == "index_refresh:wiki:requested"),
+            "post-retrieval empty return must still run the gate: {:?}",
+            miss.notes
+        );
+        assert_eq!(miss.took_ms, miss.routing.as_ref().unwrap().total_ms);
     }
 
     #[test]

@@ -72,7 +72,7 @@ Upstream dependencies are tracked automatically via **weekly Dependabot PRs** (`
 | `rerank` | Cross-encoder reranking over top candidates | On (when reranker configured) |
 | `margin_bypass` | Skip reranker call when #1 already leads #2 decisively | On |
 | `query_cache` | Local LRU cache for query embeddings (`query_cache.db`) | On |
-| `auto_sync` | O(1) pre-query gate that detaches one `keen index --background` refresh (no daemon, no waiting) | On |
+| `auto_sync` | O(1) gate that runs after the answer and detaches one `keen index --background` refresh (no daemon, no waiting) | On |
 | `backlink_boost` | Log-damped tiebreaker bonus for notes linked by `[[wikilinks]]` / `sources` | On |
 | `query_operators` | `"exact phrase"` and `-exclusion` enforced on both lexical & vector arms | On |
 | `synonyms` | Config-driven personal synonym groups injected as damped `lex` hints | On (when `[synonyms].groups` set) |
@@ -198,6 +198,41 @@ keen status && keen doctor                                               # Inspe
 ```
 
 For full config reference, CJK tokenizer math, and architecture invariants, see **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
+
+## Changelog
+
+### v0.4.1
+
+The refresh is scheduled after the answer, not before it, and the child is deprioritised.
+
+- **Gate after retrieval.** `autosync::request_background_refresh` moved from
+  before the BM25F/vector stages to the post-retrieval exits (hit-returning and
+  post-retrieval empty returns). On a 2-vCPU host the detached sweep used to
+  starve the query that fired it (`vector_ms` 15.9-28.7 s against ~1 s of real
+  vector work). `took_ms` is now frozen before the gate, and the parent's
+  read-only handles are closed before the hand-off.
+- **Child at `nice +10`.** `spawn_refresh`'s Unix `pre_exec` calls
+  `libc::setpriority(PRIO_PROCESS, 0, 10)` after `setsid()`; non-fatal, so a
+  kernel that refuses cannot abort the spawn.
+- **Early-failure ghost retry.** `mark_background_error` retries `try_lock`
+  across the parent's `spawning:` re-stamp instead of losing that race and
+  leaving a dead stamp behind.
+- **Cooldown.** The reference host config uses `auto_sync_cooldown_secs = 1800`;
+  the code default stays 60.
+
+Input bounds, all of them refusals rather than silent truncation:
+
+- **Query and hint size.** `MAX_QUERY_BYTES = 2048` and
+  `MAX_LEX_HINT_BYTES = 512`, enforced by both the CLI and the engine.
+- **Bounded bigram probing.** The selective-bigram tier deduplicates and caps
+  probing, fallback, and narrow-result widening at 32 pairs.
+- **Stricter filters.** Only `has:` may use the `:` prefix, and nesting is
+  capped at 64 levels.
+- **Read-only mmap.** Read-only opens request a 256 MiB mmap.
+
+### v0.4.0
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#v040).
 
 ## License
 

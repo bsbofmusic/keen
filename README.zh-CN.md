@@ -72,7 +72,7 @@ flowchart LR
 | `rerank` | 交叉编码器二次精排 | 开（配置 Reranker 后生效） |
 | `margin_bypass` | 第一名明显拉开第二名时直接跳过重排省时省钱 | 开 |
 | `query_cache` | 本地查询向量 LRU 缓存（`query_cache.db`） | 开 |
-| `auto_sync` | 查询前 O(1) 闸门，按需脱钩一个 `keen index --background` 后台刷新（无守护进程、查询零等待） | 开 |
+| `auto_sync` | 答完后再跑的 O(1) 闸门，按需脱钩一个 `keen index --background` 后台刷新（无守护进程、查询零等待） | 开 |
 | `backlink_boost` | 根据 `[[双链]]` 与 `sources` 入度给核心总纲页加轻量权重 | 开 |
 | `query_operators` | `"精确短语"` 与 `-排除词` 在词法/向量双臂对称生效 | 开 |
 | `synonyms` | 个人热词同义词表（命中自动注入阻尼 `lex` 通道） | 开（配了 `[synonyms].groups` 后生效） |

@@ -1,7 +1,7 @@
 # TODO
 
 Live progress ledger. "DONE" means the behaviour is exercised by a test or a
-recorded real run, not that the file exists. Snapshot: v0.3.3, 34 mechanisms
+recorded real run, not that the file exists. Snapshot: v0.4.1, 34 mechanisms
 reported by `keen status`, plus `version`, `full_blood`, `switches`,
 `capabilities`, and `orphans` blocks.
 
@@ -118,6 +118,21 @@ exit 1 with the accepted list" cheap to enforce.
 | Query operators (`"exact phrase"`, `-exclusion`, `-"phrase"`) | DONE | `query::tests` (18 tests incl. Unicode whitespace, `-""` rejection, `MAX_EXCLUSIONS = 16`, FTS5 token-boundary `accepts_fields`); `search::vector_arm` quoted `Intent::Exact` (`alpha=0.0`) + tag/word-boundary vector post-filtering; `miss::malformed_query_operators_fail_even_when_target_is_absent` |
 | Bidirectional synonym groups (`[synonyms]`) | DONE | `search::v030_mechanisms` expansion + off toggle; single damped `lex`-hint channel |
 | Weekly Dependabot + PR CI | DONE | `.github/dependabot.yml` (grouped cargo minor/patch + github-actions, limit 5) + `.github/workflows/ci.yml` |
+
+## v0.4.1 (gate deferred past retrieval, deprioritised child, longer cooldown)
+
+| area | status | evidence |
+|---|---|---|
+| Refresh no longer competes with the query that fires it | DONE | `search_inner` calls `refresh_notes` only at the post-retrieval exits (`suppressed:low_confidence_vector_only`, `no_candidates`, and the hit-returning path); `took_ms` is frozen before the gate, so `vector_ms`/`took_ms` no longer include a background sweep |
+| Background child deprioritised | DONE | `autosync::spawn_refresh` `pre_exec` runs `libc::setpriority(PRIO_PROCESS, 0, 10)` after `setsid()`; non-fatal so a refusing kernel cannot abort the spawn |
+| Cooldown sized for a 2-vCPU host | DONE | reference `config.toml` sets `auto_sync_cooldown_secs = 1800` (sweep ≈13 s over ~20k files; 6-hour pipeline owns bulk catch-up) |
+| Read-only handles closed before the hand-off | DONE | `search_inner` drops `open_conns` before `refresh_notes`, so the detached writer never checkpoints against the parent's readers |
+| Early-failure ghost no longer races the parent | DONE | `autosync::mark_background_error` retries `try_lock` across the parent's `spawning:` re-stamp (a single attempt made `early_background_failure_sets_backoff_and_surfaces_in_doctor` flaky) |
+| Query and hint size are bounded | DONE | `MAX_QUERY_BYTES = 2048` / `MAX_LEX_HINT_BYTES = 512`, enforced in `Engine::search_inner` and `helpers::validate_search` from one definition; a 9 KiB unspaced CJK query is refused instead of hanging FTS5 past 10 s |
+| Selective-bigram tier is bounded | DONE | `lexical::cap_bigram_pairs` deduplicates and caps tier-3 bigrams at `MAX_SELECTIVE_BIGRAMS = 32` for probes, empty-result fallback OR, and post-tier `widen_if_narrow`, so a legal 2 KiB CJK query (~680 pairs) can no longer explode the tier |
+| Unknown filter prefixes fail loudly | DONE | `filter.rs` accepts only `has:` (case-insensitive) for the `:` sugar; `not_has:status` / `tag:rust` used to return `rc=0` as an existence check and now name the correct syntax |
+| Filter nesting is bounded | DONE | `MAX_FILTER_DEPTH = 64` in `filter::Parser`; 900-level nesting is refused instead of recursing |
+| Read-only opens use an mmap | DONE | `schema::open_ro` adds `PRAGMA mmap_size = 268435456`, replacing per-page `pread()` in `sqlite-vec` scans over 600 MB+ collections |
 
 ## v0.4.0 (O(1) foreground gate + detached background index refresh)
 

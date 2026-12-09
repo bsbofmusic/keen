@@ -345,7 +345,8 @@ fn search(cfg: &Config, index_dir: &Path, config_path: &Path, a: SearchArgs) -> 
     if mode == keen_core::switches::Mode::Lexical && a.rerank == Some(true) {
         return Err(bad("mode `lexical` cannot be combined with rerank = true"));
     }
-    helpers::validate_search(limit, context_chunks, min_score, &lex_hints).map_err(|e| bad(format!("{e:#}")))?;
+    helpers::validate_search(&query, limit, context_chunks, min_score, &lex_hints)
+        .map_err(|e| bad(format!("{e:#}")))?;
     let response = Engine::with_config_path(cfg, index_dir.to_path_buf(), config_path.to_path_buf())
         .search(&SearchRequest {
         query: &query,

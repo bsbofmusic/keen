@@ -148,10 +148,11 @@ and re-index.
 (mtime, size), a file whose header changed but whose paragraphs did not keeps
 every stored vector, and only new text is embedded. Already-built collections
 catch up through `auto_sync` (`[search].auto_sync = true`,
-`auto_sync_cooldown_secs = 60`): a search runs an O(1) gate — two stats and one
-non-blocking lock per collection, no vault walk and no database open — and when
-something needs work it detaches one `keen index --background` child
-(`setsid()`, null stdio, reaped by the parent on the next gate call). The query
+`auto_sync_cooldown_secs = 60`): a search runs an O(1) gate *after* the answer is
+built — two stats and one non-blocking lock per collection, no vault walk and no
+database open — and when something needs work it detaches one
+`keen index --background` child (`setsid()`, `nice +10`, null stdio, reaped by
+the parent on the next gate call). The query
 answers immediately from the current index and never waits; vault files are
 never written, and a `--mode lexical` search passes `--no-embed` to that child,
 so a lexical refresh costs zero vectors and zero provider requests. To rebuild

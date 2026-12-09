@@ -222,11 +222,22 @@ pub fn mark_background_error(index_dir: &Path, name: &str) {
     else {
         return;
     };
-    if file.try_lock().is_err() {
-        return;
-    }
-    if matches!(read_stamp(&mut file), Some(SyncStamp::Spawning { .. })) {
-        let _ = write_stamp(&mut file, &stamp_backoff(now_millis(), "error"));
+    // The parent re-stamps `spawning:` microseconds after `spawn()`, and this
+    // child can fail inside that very window (a missing credential dies before
+    // it ever indexes anything). One `try_lock` therefore makes the
+    // ghost-into-backoff hand-off a coin flip: lose it and a dead `spawning:`
+    // stamp outlives the failure, the next search waits on nothing, and
+    // `keen doctor` never sees the lag. Retry across the parent's write instead.
+    for attempt in 0..40 {
+        if file.try_lock().is_ok() {
+            if matches!(read_stamp(&mut file), Some(SyncStamp::Spawning { .. })) {
+                let _ = write_stamp(&mut file, &stamp_backoff(now_millis(), "error"));
+            }
+            return;
+        }
+        if attempt < 39 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 }
 
@@ -452,15 +463,26 @@ fn spawn_refresh(
     {
         use std::os::unix::process::CommandExt;
         // SAFETY: `pre_exec` runs in the forked child between `fork` and
-        // `exec`, where only async-signal-safe work is allowed. `setsid`
-        // detaches the new session and touches no memory shared with the
-        // parent; its only failure mode is an `errno` returned as an
-        // `io::Error`, which aborts the spawn.
+        // `exec`, where only async-signal-safe work is allowed. `setsid` is
+        // POSIX async-signal-safe; it detaches the new session and touches no
+        // parent state, failing only via `errno` returned as `io::Error`.
+        //
+        // `setpriority` is not on the POSIX async-signal-safe list; it is used
+        // here on the implementation-level ground that the glibc and musl
+        // wrappers are thin syscall stubs (no heap allocation, no locks; error
+        // paths only write static-TLS `errno`, which is safe post-`fork`).
+        // `PRIO_PROCESS` with `who = 0` addresses the forked child itself;
+        // raising nice to `+10` needs no privilege unless the parent already
+        // runs at `nice > 10` (in which case `EACCES` is harmlessly ignored by
+        // `let _ =`). It stays advisory so a refusing kernel never aborts the
+        // spawn, while keeping the background sweep from starving foreground
+        // searches of CPU.
         unsafe {
             cmd.pre_exec(|| {
                 if libc::setsid() == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
+                let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
                 Ok(())
             });
         }
@@ -740,5 +762,25 @@ mod tests {
         let sw = switches(&f.cfg);
         write(&f, &now_millis().to_string());
         assert!(notes(&f, &sw).is_empty(), "inside cooldown the gate is silent");
+    }
+
+    #[test]
+    fn mark_background_error_retries_across_transient_lock_contention() {
+        let f = fixture("err-retry", true);
+        let p = lock_path(&f.index_dir, "wiki");
+        write(&f, &stamp_spawning(now_millis(), 9999));
+        let holder = OpenOptions::new().read(true).write(true).open(&p).unwrap();
+        holder.try_lock().unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            drop(holder);
+        });
+        mark_background_error(&f.index_dir, "wiki");
+        releaser.join().unwrap();
+        assert!(
+            matches!(stamp_of(&f), Some(SyncStamp::Backoff { ref phase, .. }) if phase == "error"),
+            "transient parent lock must not leave a dead spawning stamp: {:?}",
+            stamp_of(&f)
+        );
     }
 }
