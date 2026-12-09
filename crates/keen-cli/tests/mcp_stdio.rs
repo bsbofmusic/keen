@@ -804,3 +804,18 @@ fn mcp_search_stays_silent_when_the_background_kill_switch_is_set() {
     );
     assert!(procs_of(c.child.id()).is_empty(), "no child may be detached");
 }
+
+#[test]
+fn mcp_empty_config_and_index_dir_flags_fall_back_to_env_defaults() {
+    let env = Env::new();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_keen"));
+    cmd.args(["mcp", "--config", "", "--index-dir", ""])
+        .env("KEEN_CONFIG", &env.config)
+        .env("KEEN_INDEX_DIR", &env.index_dir);
+    let mut c = Client::spawn_captured(&mut cmd);
+    c.initialize("2025-11-25");
+    let status = payload(&c.call("keen_status", json!({})));
+    assert_eq!(status["ok"], true, "{status}");
+    assert!(c.finish().success());
+    assert_eq!(c.stderr_text(), "");
+}

@@ -1,7 +1,7 @@
 # TODO
 
 Live progress ledger. "DONE" means the behaviour is exercised by a test or a
-recorded real run, not that the file exists. Snapshot: v0.4.1, 34 mechanisms
+recorded real run, not that the file exists. Snapshot: v0.4.3, 34 mechanisms
 reported by `keen status`, plus `version`, `full_blood`, `switches`,
 `capabilities`, and `orphans` blocks.
 
@@ -118,6 +118,15 @@ exit 1 with the accepted list" cheap to enforce.
 | Query operators (`"exact phrase"`, `-exclusion`, `-"phrase"`) | DONE | `query::tests` (18 tests incl. Unicode whitespace, `-""` rejection, `MAX_EXCLUSIONS = 16`, FTS5 token-boundary `accepts_fields`); `search::vector_arm` quoted `Intent::Exact` (`alpha=0.0`) + tag/word-boundary vector post-filtering; `miss::malformed_query_operators_fail_even_when_target_is_absent` |
 | Bidirectional synonym groups (`[synonyms]`) | DONE | `search::v030_mechanisms` expansion + off toggle; single damped `lex`-hint channel |
 | Weekly Dependabot + PR CI | DONE | `.github/dependabot.yml` (grouped cargo minor/patch + github-actions, limit 5) + `.github/workflows/ci.yml` |
+
+## v0.4.3 (deterministic CI tests, `keen init` / MCP / `~` edge hardening, poison-safe locks)
+
+| area | status | evidence |
+|---|---|---|
+| Cross-test `ACTIVE_SEARCH_WORKERS` race & timing flakes eliminated | DONE | `search::p0_p1_tests::serial_vs_parallel_equivalence_and_worker_budget` checks isolated counter + unwind Drop + concurrency-safe `<= cap` invariant; `provider::endpoint_path_tests::rerank_bounded_times_out_promptly_on_slow_server` uses channel synchronization; `cli_binary::multi_collection_background_refresh_does_not_duplicate_when_first_is_slow` uses `StubGate` condvar barrier |
+| `keen init` reserved `all` & temp symlink TOCTOU closed | DONE | `sanitize_collection_name` falls back `all` -> `notes` on auto-derive and rejects `--name all`; `cmd_init` writes temp file with `OpenOptions::create_new(true)` (`main::offline_tests` + `cli_binary::init_handles_reserved_all_dir_spaces_blank_env_and_symlinks`) |
+| Docker full-blood parity, MCP empty flags & `expand_home` | DONE | `Dockerfile` sets `[search] full_blood = true`; `mcp::resolve_paths` and `main::index_dir_of` filter empty paths (`mcp::tests` + `mcp_stdio`); `config::expand_home` handles bare `"~"` and ignores blank `HOME` (`config::tests`) |
+| Poison-safe slot mutex recovery | DONE | all 6 `slots[idx].lock()` sites in `search.rs` use `.unwrap_or_else(|e| e.into_inner())` |
 
 ## v0.4.1 (gate deferred past retrieval, deprioritised child, longer cooldown)
 

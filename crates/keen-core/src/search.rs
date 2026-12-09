@@ -548,7 +548,7 @@ impl<'a> Engine<'a> {
         let mut alpha_note: Option<String> = None;
         let mut open_conns: Vec<Option<rusqlite::Connection>> = Vec::with_capacity(names.len());
         for (idx, name) in names.iter().enumerate() {
-            let slot = std::mem::take(&mut *slots[idx].lock().unwrap());
+            let slot = std::mem::take(&mut *slots[idx].lock().unwrap_or_else(|e| e.into_inner()));
             let Some(collection) = self.cfg.collection(name) else {
                 open_conns.push(slot.conn);
                 continue; // unreachable: `resolve_collections` validated every name
@@ -1253,14 +1253,14 @@ impl<'a> Engine<'a> {
         let db = self.db_path(name);
         if !db.exists() {
             slot.notes.push(format!("collection_not_built:{name}"));
-            *slots[idx].lock().unwrap() = slot;
+            *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = slot;
             return;
         }
         let conn = match schema::open_ro(&db) {
             Ok(c) => c,
             Err(err) => {
                 slot.notes.push(format!("collection_unavailable:{name}: {err:#}"));
-                *slots[idx].lock().unwrap() = slot;
+                *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = slot;
                 return;
             }
         };
@@ -1376,7 +1376,7 @@ impl<'a> Engine<'a> {
             populate_slot_backlinks(&conn, &mut slot);
         }
         slot.conn = Some(conn);
-        *slots[idx].lock().unwrap() = slot;
+        *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = slot;
     }
 
     fn run_phase2_slot(
@@ -1390,7 +1390,7 @@ impl<'a> Engine<'a> {
         let Some(collection) = self.cfg.collection(name) else {
             return;
         };
-        let mut slot = std::mem::take(&mut *slots[idx].lock().unwrap());
+        let mut slot = std::mem::take(&mut *slots[idx].lock().unwrap_or_else(|e| e.into_inner()));
         if let Some(conn) = slot.conn.take() {
             if let (Some(qv), true) = (query_vec, slot.has_vectors) {
                 let k = if ctx.filter_sql.is_some() || !ctx.ops.is_plain() {
@@ -1424,7 +1424,7 @@ impl<'a> Engine<'a> {
             }
             slot.conn = Some(conn);
         }
-        *slots[idx].lock().unwrap() = slot;
+        *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = slot;
     }
 
     /// Index files that no configured collection owns: a collection removed
@@ -3425,13 +3425,22 @@ include_by_default = true
         }
         assert_eq!(counter.load(Ordering::Acquire), 0);
 
-        for _ in 0..50 {
-            if ACTIVE_SEARCH_WORKERS.load(Ordering::Acquire) == 0 {
-                break;
-            }
-            std::thread::yield_now();
-        }
-        assert_eq!(ACTIVE_SEARCH_WORKERS.load(Ordering::Acquire), 0);
+        // Unwind safety: a panicking scope still releases its budget reservation.
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (_g, _) = acquire_worker_budget_on(&counter, 4);
+            panic!("simulated worker panic");
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+
+        // Other unit tests in this process may legitimately run `Engine::search`
+        // concurrently, so asserting `== 0` on the process-global counter races
+        // with sibling tests. Instead check the concurrency-safe cap invariant
+        // (which also catches any `fetch_sub` underflow to `usize::MAX`).
+        assert!(
+            ACTIVE_SEARCH_WORKERS.load(Ordering::Acquire) <= cap,
+            "ACTIVE_SEARCH_WORKERS exceeded cap {cap}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

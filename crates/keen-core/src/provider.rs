@@ -596,6 +596,9 @@ api_key_file = "{}"
         use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        // Hold the response behind a channel so the stub never races the client
+        // timeout under CI load and exits immediately once the timeout fires.
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let handle = std::thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -605,7 +608,7 @@ api_key_file = "{}"
                         break;
                     }
                 }
-                std::thread::sleep(std::time::Duration::from_millis(1000));
+                let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
                 let body = r#"{"results":[{"index":0,"relevance_score":0.9}]}"#;
                 let _ = write!(
                     stream,
@@ -636,9 +639,10 @@ timeout_secs = 30
             std::time::Duration::from_millis(150),
         );
         let elapsed = t0.elapsed();
+        drop(release_tx);
         assert!(res.is_err(), "expected bounded timeout error, got {res:?}");
         assert!(
-            elapsed < std::time::Duration::from_millis(750),
+            elapsed < std::time::Duration::from_secs(5),
             "rerank_bounded took too long: {elapsed:?}"
         );
         let _ = handle.join();

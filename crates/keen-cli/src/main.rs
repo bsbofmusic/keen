@@ -14,6 +14,7 @@
 //! Everything prints JSON on stdout. Nothing here ever writes to the vault.
 
 use anyhow::{bail, Result};
+use clap::builder::{OsStringValueParser, TypedValueParser as _};
 use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand};
 use keen_core::config::{default_config_path, default_index_dir, Config};
@@ -140,10 +141,10 @@ struct PruneArgs {
 #[command(args_override_self = true, allow_negative_numbers = true)]
 struct Common {
     /// Config file [default: $KEEN_CONFIG or ~/.config/keen/config.toml]
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, value_name = "PATH", value_parser = OsStringValueParser::new().map(PathBuf::from))]
     config: Option<PathBuf>,
     /// Index directory [default: $KEEN_INDEX_DIR or ~/.local/state/keen]
-    #[arg(long, value_name = "DIR")]
+    #[arg(long, value_name = "DIR", value_parser = OsStringValueParser::new().map(PathBuf::from))]
     index_dir: Option<PathBuf>,
     /// Accepted for compatibility; output is always JSON
     #[arg(long)]
@@ -355,7 +356,7 @@ fn main() {
     // only channels are the index it updates and the diagnostic log.
     let detached = match &command {
         Command::Index(a) if a.background => Some((
-            a.common.index_dir.clone().unwrap_or_else(default_index_dir),
+            index_dir_of(&a.common),
             distinct(a.collections.clone()),
         )),
         _ => None,
@@ -437,12 +438,7 @@ fn distinct(values: Vec<String>) -> Vec<String> {
 
 fn load_config(common: &Common) -> Result<(Config, PathBuf)> {
     let cfg = Config::load(&config_path_of(common))?;
-    let index = common
-        .index_dir
-        .clone()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(default_index_dir);
-    Ok((cfg, index))
+    Ok((cfg, index_dir_of(common)))
 }
 
 /// The config file this invocation reads. A background refresh inherits it
@@ -453,6 +449,14 @@ fn config_path_of(common: &Common) -> PathBuf {
         .clone()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(default_config_path)
+}
+
+fn index_dir_of(common: &Common) -> PathBuf {
+    common
+        .index_dir
+        .clone()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(default_index_dir)
 }
 
 fn print_json(v: &Value) {
@@ -827,6 +831,9 @@ fn sanitize_collection_name(raw: Option<&str>, dir: &std::path::Path) -> Result<
         {
             bail!("collection name `{explicit}` must be non-empty ASCII letters, digits, `-` or `_`");
         }
+        if trimmed == "all" {
+            bail!("collection name `all` is reserved; choose another name with --name");
+        }
         return Ok(trimmed.to_string());
     }
     let derived: String = dir
@@ -838,7 +845,11 @@ fn sanitize_collection_name(raw: Option<&str>, dir: &std::path::Path) -> Result<
         .collect::<String>()
         .trim_matches('-')
         .to_string();
-    Ok(if derived.is_empty() { "notes".to_string() } else { derived })
+    Ok(if derived.is_empty() || derived == "all" {
+        "notes".to_string()
+    } else {
+        derived
+    })
 }
 
 /// Write a clean, full-blood `config.toml` pointing at an existing Markdown
@@ -920,8 +931,20 @@ fn cmd_init(args: InitArgs) -> Result<()> {
     toml.push_str(&format!("embed = {}\n", hybrid.is_some()));
 
     let tmp_path = config_path.with_extension(format!("toml.tmp.{}", std::process::id()));
-    std::fs::write(&tmp_path, toml.as_bytes())
-        .map_err(|e| anyhow::anyhow!("write {}: {e}", tmp_path.display()))?;
+    // O_CREAT | O_EXCL (`create_new`) refuses to follow a pre-planted symlink
+    // or clobber an existing file at the temp path (TOCTOU defence).
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| anyhow::anyhow!("create {}: {e}", tmp_path.display()))?;
+        if let Err(e) = std::io::Write::write_all(&mut f, toml.as_bytes()) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(anyhow::anyhow!("write {}: {e}", tmp_path.display()));
+        }
+    }
     if let Err(e) = Config::load(&tmp_path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e);
@@ -1475,5 +1498,55 @@ mod offline_tests {
         run_ok(&f, "status", &[]);
         run_ok(&f, "miss", &["--query", "offline", "--path", "a.md"]);
         assert!(run(command(&f, "miss", &["--query", " ", "--path", "a.md"])).is_err());
+    }
+
+    #[test]
+    fn sanitize_collection_name_handles_reserved_all_and_special_dirs() {
+        use std::path::Path;
+        // Auto-derived `all` (including after sanitization) falls back to `notes`.
+        assert_eq!(sanitize_collection_name(None, Path::new("/tmp/all")).unwrap(), "notes");
+        assert_eq!(sanitize_collection_name(None, Path::new("/tmp/---all---")).unwrap(), "notes");
+        assert_eq!(sanitize_collection_name(None, Path::new("/tmp/my notes")).unwrap(), "my-notes");
+        assert_eq!(sanitize_collection_name(None, Path::new("/tmp/笔记")).unwrap(), "notes");
+        assert_eq!(sanitize_collection_name(None, Path::new("/tmp/wiki_v2")).unwrap(), "wiki_v2");
+        // Explicit `--name all` is rejected loudly.
+        for reserved in ["all", " all "] {
+            let err = format!("{:#}", sanitize_collection_name(Some(reserved), Path::new("/tmp/vault")).unwrap_err());
+            assert!(err.contains("reserved"), "{reserved:?}: {err}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cmd_init_refuses_preexisting_temp_symlink_without_following() {
+        let root = std::env::temp_dir().join(format!("keen-init-toctou-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let sentinel = root.join("victim.txt");
+        std::fs::write(&sentinel, "DO NOT TOUCH").unwrap();
+        let cfg_path = root.join("config.toml");
+        let tmp_path = cfg_path.with_extension(format!("toml.tmp.{}", std::process::id()));
+        std::os::unix::fs::symlink(&sentinel, &tmp_path).unwrap();
+
+        let err = cmd_init(InitArgs {
+            path: vault,
+            name: None,
+            base_url: None,
+            model: None,
+            dims: None,
+            api_key_file: None,
+            force: true,
+            common: Common {
+                config: Some(cfg_path.clone()),
+                index_dir: None,
+                json: false,
+            },
+        })
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("create "), "{err:#}");
+        assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "DO NOT TOUCH");
+        assert!(!cfg_path.exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

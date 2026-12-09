@@ -618,9 +618,24 @@ impl Config {
 }
 
 pub fn expand_home(s: &str) -> String {
-    if let Some(rest) = s.strip_prefix("~/") {
-        if let Ok(home) = std::env::var("HOME") {
-            return format!("{home}/{rest}");
+    let home = std::env::var("HOME").ok();
+    expand_home_with(s, home.as_deref())
+}
+
+fn expand_home_with(s: &str, home: Option<&str>) -> String {
+    let home = home.filter(|h| !h.trim().is_empty());
+    if s == "~" {
+        if let Some(h) = home {
+            return h.to_string();
+        }
+    } else if let Some(rest) = s.strip_prefix("~/") {
+        if let Some(h) = home {
+            let trimmed = h.trim_end_matches('/');
+            return if trimmed.is_empty() {
+                format!("/{rest}")
+            } else {
+                format!("{trimmed}/{rest}")
+            };
         }
     }
     s.to_string()
@@ -795,5 +810,23 @@ mrl_dimensions = 512
             });
             assert!(cfg.validate().is_err(), "expected `{bad}` to be rejected");
         }
+    }
+
+    #[test]
+    fn expand_home_handles_bare_tilde_and_ignores_blank_home() {
+        assert_eq!(expand_home_with("~", Some("/home/alice")), "/home/alice");
+        assert_eq!(expand_home_with("~/notes", Some("/home/alice")), "/home/alice/notes");
+        assert_eq!(expand_home_with("~/notes", Some("/home/alice/")), "/home/alice/notes");
+        assert_eq!(expand_home_with("~/notes", Some("/")), "/notes");
+        assert_eq!(expand_home_with("~/", Some("/home/alice")), "/home/alice/");
+        // Blank or unset HOME must not corrupt `~/notes` into `/notes` or `~` into `""`.
+        for blank in [None, Some(""), Some("   ")] {
+            assert_eq!(expand_home_with("~", blank), "~");
+            assert_eq!(expand_home_with("~/notes", blank), "~/notes");
+        }
+        // Non-self tilde prefixes and plain paths stay untouched.
+        assert_eq!(expand_home_with("~bob/notes", Some("/home/alice")), "~bob/notes");
+        assert_eq!(expand_home_with("/abs/notes", Some("/home/alice")), "/abs/notes");
+        assert_eq!(expand_home_with("rel/notes", Some("")), "rel/notes");
     }
 }

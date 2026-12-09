@@ -61,7 +61,7 @@ interpreter, no shared libraries), built and smoke-tested on Ubuntu, Debian,
 Rocky and Alpine by `.github/workflows/release.yml`:
 
 ```bash
-v=v0.4.1; base=https://github.com/bsbofmusic/keen/releases/download/$v
+v=v0.4.3; base=https://github.com/bsbofmusic/keen/releases/download/$v
 curl -fsSLO $base/keen-linux-x86_64 -fsSLO $base/keen-linux-x86_64.sha256
 sha256sum -c keen-linux-x86_64.sha256 && install -m 0755 keen-linux-x86_64 ~/.local/bin/keen
 ```

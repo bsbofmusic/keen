@@ -12,6 +12,7 @@
 
 use crate::helpers::{self, MAX_CONTEXT_CHUNKS, MAX_GET_IDS, MAX_LIMIT, MAX_WINDOW_LINES};
 use anyhow::{anyhow, Result};
+use clap::builder::{OsStringValueParser, TypedValueParser as _};
 use clap::Parser;
 use keen_core::config::{default_config_path, default_index_dir, Config};
 use keen_core::search::{Engine, SearchRequest, MAX_LEX_HINTS};
@@ -33,17 +34,28 @@ use std::sync::Arc;
 #[command(name = "keen mcp", about = "Read-only MCP server over stdio", no_binary_name = true)]
 struct McpArgs {
     /// Config file. Default: the per-user keen config.
-    #[arg(long)]
+    #[arg(long, value_parser = OsStringValueParser::new().map(PathBuf::from))]
     config: Option<PathBuf>,
     /// Directory holding the per-collection indexes. Default: the per-user index dir.
-    #[arg(long)]
+    #[arg(long, value_parser = OsStringValueParser::new().map(PathBuf::from))]
     index_dir: Option<PathBuf>,
+}
+
+fn resolve_paths(args: McpArgs) -> (PathBuf, PathBuf) {
+    let config_path = args
+        .config
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(default_config_path);
+    let index_dir = args
+        .index_dir
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(default_index_dir);
+    (config_path, index_dir)
 }
 
 pub fn serve(argv: &[String]) -> Result<()> {
     let args = McpArgs::try_parse_from(argv)?;
-    let config_path = args.config.unwrap_or_else(default_config_path);
-    let index_dir = args.index_dir.unwrap_or_else(default_index_dir);
+    let (config_path, index_dir) = resolve_paths(args);
     let cfg = Config::load(&config_path)?;
 
     // One thread reads stdin for the whole session; the rest run tool calls.
@@ -445,5 +457,18 @@ mod tests {
             e(search(&cfg, &dir, &config_path, parse(args(json!({ "query": " " }))).unwrap())),
             "invalid params: query is required"
         );
+    }
+
+    #[test]
+    fn empty_cli_paths_fall_back_to_defaults() {
+        let empty = McpArgs::try_parse_from(["--config", "", "--index-dir", ""]).unwrap();
+        let (cfg, idx) = resolve_paths(empty);
+        assert_eq!(cfg, default_config_path());
+        assert_eq!(idx, default_index_dir());
+
+        let explicit = McpArgs::try_parse_from(["--config", "/tmp/c.toml", "--index-dir", "/tmp/idx"]).unwrap();
+        let (cfg, idx) = resolve_paths(explicit);
+        assert_eq!(cfg, PathBuf::from("/tmp/c.toml"));
+        assert_eq!(idx, PathBuf::from("/tmp/idx"));
     }
 }

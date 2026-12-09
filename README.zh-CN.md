@@ -207,6 +207,17 @@ keen status && keen doctor                                               # 查�
 
 完整配置参数、中文分词细节与架构不变量详见 **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**。
 
+## 更新日志
+
+### v0.4.3
+
+修复发布流水线测试竞态、补齐开箱边界与并发锁卫生：
+
+- **确定性 CI 测试**：根治 `serial_vs_parallel_equivalence_and_worker_budget` 对进程全局 `ACTIVE_SEARCH_WORKERS` 计数器的并发测试竞争；用同步通道与确定性屏障替换 `provider.rs` 与 `cli_binary.rs` 中的硬编码 sleep 窗口。
+- **`keen init` 边界加固**：目录名命中保留字 `all` 时自动回退 `notes`，显式 `--name all` 明确报错；临时配置文件改用 `create_new(true)`（`O_CREAT | O_EXCL`）堵住同路径预置软链接 TOCTOU。
+- **容器与路径/环境变量对齐**：`Dockerfile` 内置 `/etc/keen/config.toml` 补齐 `[search] full_blood = true`；`keen mcp` 与 CLI 对齐过滤空串 `--config`/`--index-dir`；`expand_home` 兼容裸 `"~"` 并忽略空白 `HOME=""`。
+- **并发槽位锁容错**：`search.rs` 中 6 处 `slots[idx].lock()` 统一改为 poison-safe 恢复，防止单线程异常触发连锁 panic。
+
 ## 开源协议
 
 [MIT](LICENSE)

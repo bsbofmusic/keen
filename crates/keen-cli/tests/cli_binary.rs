@@ -23,7 +23,7 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 static SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -646,13 +646,56 @@ struct Stub {
     inputs: Arc<Mutex<Vec<String>>>,
 }
 
-impl Stub {
-    fn start() -> Self {
-        Self::start_slow(std::time::Duration::ZERO)
+/// Shared `(arrived, released)` barrier state for [`StubGate`].
+type GateState = Arc<(Mutex<(bool, bool)>, Condvar)>;
+
+/// Deterministic barrier for `/embeddings` requests whose input contains
+/// `needle`. Replaces sleep-based overlap in multi-collection refresh tests.
+struct StubGate {
+    needle: &'static str,
+    state: GateState,
+}
+
+impl StubGate {
+    fn wait_arrived(&self, timeout: std::time::Duration) {
+        let (lock, cv) = &*self.state;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (guard, _) = cv
+            .wait_timeout_while(guard, timeout, |s| !s.0)
+            .unwrap_or_else(|e| e.into_inner());
+        let arrived = guard.0;
+        drop(guard);
+        assert!(arrived, "timed out waiting for stub request matching {:?}", self.needle);
     }
 
-    /// The same stub, answering every `/embeddings` request `delay` late.
-    fn start_slow(delay: std::time::Duration) -> Self {
+    fn release(&self) {
+        let (lock, cv) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.1 = true;
+        cv.notify_all();
+    }
+}
+
+impl Drop for StubGate {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+impl Stub {
+    fn start() -> Self {
+        Self::spawn(None)
+    }
+
+    /// Stub that pauses any `/embeddings` request containing `needle` until the
+    /// caller invokes `gate.release()`.
+    fn start_gated(needle: &'static str) -> (Self, StubGate) {
+        let state = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let stub = Self::spawn(Some((needle, state.clone())));
+        (stub, StubGate { needle, state })
+    }
+
+    fn spawn(gate: Option<(&'static str, GateState)>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
         let inputs = Arc::new(Mutex::new(Vec::new()));
@@ -661,7 +704,8 @@ impl Stub {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { continue };
                 let seen = seen.clone();
-                std::thread::spawn(move || serve(stream, &seen, delay));
+                let gate = gate.clone();
+                std::thread::spawn(move || serve(stream, &seen, gate));
             }
         });
         Self { url, inputs }
@@ -685,7 +729,11 @@ fn fake_vector(text: &str) -> Vec<f32> {
         .collect()
 }
 
-fn serve(mut stream: std::net::TcpStream, seen: &Mutex<Vec<String>>, delay: std::time::Duration) {
+fn serve(
+    mut stream: std::net::TcpStream,
+    seen: &Mutex<Vec<String>>,
+    gate: Option<(&'static str, GateState)>,
+) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let (mut len, mut chunked) = (0usize, false);
     loop {
@@ -724,8 +772,14 @@ fn serve(mut stream: std::net::TcpStream, seen: &Mutex<Vec<String>>, delay: std:
         Value::String(one) => vec![one.clone()],
         other => panic!("unexpected embeddings input: {other}"),
     };
-    if !delay.is_zero() {
-        std::thread::sleep(delay);
+    if let Some((needle, state)) = gate {
+        if texts.iter().any(|t| t.contains(needle)) {
+            let (lock, cv) = &*state;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.0 = true;
+            cv.notify_all();
+            let _ = cv.wait_timeout_while(guard, std::time::Duration::from_secs(30), |s| !s.1);
+        }
     }
     seen.lock().unwrap().extend(texts.iter().cloned());
     let data: Vec<Value> = texts
@@ -1563,13 +1617,15 @@ fn an_explicit_auto_sync_false_stays_silent_under_default_full_blood() {
 
 #[test]
 fn multi_collection_background_refresh_does_not_duplicate_when_first_is_slow() {
-    let stub = Stub::start_slow(std::time::Duration::from_millis(2500));
+    // Hold `big`'s chunk embedding deterministically at a barrier while the
+    // spawning grace window expires, so `second` never races `big` finishing.
+    let (stub, gate) = Stub::start_gated("Section");
     let sb = Sandbox::build("bg-batch", &[], "");
     std::fs::write(
         &sb.config,
         format!(
             "[provider]\nkind = \"openai-compatible\"\nbase_url = \"{}\"\nmodel = \"stub-embed\"\n\
-             native_dims = 8\nbatch_size = 1\n[search]\nauto_sync_cooldown_secs = 0\n\
+             native_dims = 8\nbatch_size = 1\nconcurrency = 1\n[search]\nauto_sync_cooldown_secs = 0\n\
              [[collections]]\nname = \"big\"\npath = \"{}\"\ninclude_by_default = true\n\
              [[collections]]\nname = \"small\"\npath = \"{}\"\nembed = false\ninclude_by_default = true\n",
             stub.url,
@@ -1600,15 +1656,18 @@ fn multi_collection_background_refresh_does_not_duplicate_when_first_is_slow() {
     assert!(notes.iter().any(|n| n == "index_refresh:big:requested"), "{notes:?}");
     assert!(notes.iter().any(|n| n == "index_refresh:small:requested"), "{notes:?}");
 
-    // Past the spawning window `small` is still owned: the batch pre-locked it,
-    // so no second refresh may be detached for it.
-    std::thread::sleep(std::time::Duration::from_millis(2500));
+    // Wait until the detached child has pre-locked both collections and entered
+    // `big`'s embedding pass, then wait past the 2 s `spawning:` window while
+    // `big` remains held at the barrier.
+    gate.wait_arrived(std::time::Duration::from_secs(10));
+    std::thread::sleep(std::time::Duration::from_millis(2200));
     let second = sb.verb("search", &["--query", "ledger", "--collections", "small", "--mode", "lexical"]);
     second.assert_code(0);
     let notes = notes_of(&second.json());
     assert!(notes.iter().any(|n| n == "index_refresh:small:running"), "{notes:?}");
     assert!(!notes.iter().any(|n| n == "index_refresh:small:requested"), "{notes:?}");
 
+    gate.release();
     wait_for_settled_stamp_of(&sb, "small");
     wait_for_settled_stamp_of(&sb, "big");
     assert_eq!(diag_events_for(&sb, "index_refresh_requested", "small"), 1, "exactly one refresh for small");
@@ -1886,4 +1945,87 @@ fn init_validates_provider_completeness_and_inputs() {
     ]);
     ok.assert_code(0);
     assert_eq!(ok.json()["mode"], "hybrid");
+}
+
+#[test]
+fn init_handles_reserved_all_dir_spaces_blank_env_and_symlinks() {
+    let sb = Sandbox::offline("init-edge", &[]);
+
+    // 1. Directory literally named `all` falls back to `notes` and works end-to-end.
+    let all_dir = sb.root.join("all");
+    std::fs::create_dir_all(&all_dir).unwrap();
+    std::fs::write(all_dir.join("note.md"), "# All Dir\n\nReserved directory fallback works.\n").unwrap();
+    let all_cfg = sb.root.join("all-cfg/config.toml");
+    let out = sb.run(&["init", "--path", all_dir.to_str().unwrap(), "--config", all_cfg.to_str().unwrap()]);
+    out.assert_code(0);
+    assert_eq!(out.json()["collection"], "notes");
+    sb.run(&["index", "--config", all_cfg.to_str().unwrap(), "--index-dir", sb.index_dir.to_str().unwrap()]).assert_code(0);
+    let srch = sb.run(&["search", "--query", "Reserved directory", "--config", all_cfg.to_str().unwrap(), "--index-dir", sb.index_dir.to_str().unwrap()]);
+    srch.assert_code(0);
+    assert!(!srch.json()["hits"].as_array().unwrap().is_empty());
+
+    // 2. Explicit `--name all` fails loudly.
+    let explicit_all = sb.run(&[
+        "init",
+        "--path",
+        all_dir.to_str().unwrap(),
+        "--name",
+        "all",
+        "--config",
+        sb.root.join("explicit-all.toml").to_str().unwrap(),
+    ]);
+    explicit_all.assert_code(1);
+    assert!(explicit_all.error().contains("reserved"), "{}", explicit_all.stderr);
+
+    // 3. Directory with spaces sanitizes cleanly and runs under blank KEEN_CONFIG / KEEN_INDEX_DIR.
+    let clean_home = sb.root.join("clean-home");
+    let space_dir = clean_home.join("my notes");
+    std::fs::create_dir_all(&space_dir).unwrap();
+    std::fs::write(space_dir.join("sp.md"), "# Space Vault\n\nBlank env vars fall back to HOME.\n").unwrap();
+    let run_clean = |args: &[&str]| -> Out {
+        let out = Command::new(env!("CARGO_BIN_EXE_keen"))
+            .args(args)
+            .env("HOME", &clean_home)
+            .env("KEEN_CONFIG", "")
+            .env("KEEN_INDEX_DIR", "")
+            .output()
+            .expect("spawn keen");
+        Out {
+            code: out.status.code().unwrap_or(-1),
+            stdout: String::from_utf8(out.stdout).unwrap(),
+            stderr: String::from_utf8(out.stderr).unwrap(),
+        }
+    };
+    let init_sp = run_clean(&["init", "--path", space_dir.to_str().unwrap()]);
+    init_sp.assert_code(0);
+    assert_eq!(init_sp.json()["collection"], "my-notes");
+    assert!(clean_home.join(".config/keen/config.toml").is_file());
+    run_clean(&["index"]).assert_code(0);
+    assert!(clean_home.join(".local/state/keen/collections/my-notes.sqlite").is_file());
+    let srch_sp = run_clean(&["search", "--query", "Blank env vars"]);
+    srch_sp.assert_code(0);
+    assert!(!srch_sp.json()["hits"].as_array().unwrap().is_empty());
+    let doc_sp = run_clean(&["doctor"]);
+    doc_sp.assert_code(0);
+    assert_eq!(doc_sp.json()["ok"], true);
+
+    // 4. Symlinked target config path is rejected even with `--force`.
+    #[cfg(unix)]
+    {
+        let victim = sb.root.join("victim.toml");
+        std::fs::write(&victim, "keep-me").unwrap();
+        let sym_cfg = sb.root.join("link.toml");
+        std::os::unix::fs::symlink(&victim, &sym_cfg).unwrap();
+        let sym_out = sb.run(&[
+            "init",
+            "--path",
+            all_dir.to_str().unwrap(),
+            "--force",
+            "--config",
+            sym_cfg.to_str().unwrap(),
+        ]);
+        sym_out.assert_code(1);
+        assert!(sym_out.error().contains("symlink"), "{}", sym_out.stderr);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep-me");
+    }
 }

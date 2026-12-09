@@ -209,6 +209,15 @@ For full config reference, CJK tokenizer math, and architecture invariants, see 
 
 ## Changelog
 
+### v0.4.3
+
+Deterministic CI release, out-of-the-box edge hardening, and mutex hygiene.
+
+- **Deterministic parallel & timing tests.** Fixed a cross-test race in `serial_vs_parallel_equivalence_and_worker_budget` (which polled the process-global `ACTIVE_SEARCH_WORKERS` counter while sibling tests were searching), synchronized `rerank_bounded_times_out_promptly_on_slow_server` via a channel instead of a tight wall-clock sleep, and replaced sleep overlap in `multi_collection_background_refresh_does_not_duplicate_when_first_is_slow` with a deterministic barrier.
+- **`keen init` edge hardening.** Auto-derived collection names hitting the reserved keyword `all` now fall back to `notes`, explicit `--name all` fails loudly, and temp-file creation uses `O_CREAT | O_EXCL` (`create_new(true)`) to block pre-planted temp symlink TOCTOU.
+- **Out-of-the-box Docker & path/env parity.** `Dockerfile`'s baked `/etc/keen/config.toml` now enables `[search] full_blood = true`; `keen mcp` filters blank `--config`/`--index-dir` flags the same way as the CLI; `expand_home` handles bare `"~"` and ignores blank `HOME=""`.
+- **Poison-safe slot locks.** All 6 `slots[idx].lock()` calls in `search.rs` recover cleanly via `unwrap_or_else(|e| e.into_inner())`.
+
 ### v0.4.2
 
 Out-of-the-box initialization and host-agnostic polish.
