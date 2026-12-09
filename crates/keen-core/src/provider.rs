@@ -206,8 +206,11 @@ impl Embedder {
                         .with_context(|| "parse embeddings response")?;
                     let mut out: Vec<Option<Vec<f32>>> = vec![None; texts.len()];
                     for d in parsed.data {
-                        if d.index >= out.len() {
+                        let Some(slot) = out.get_mut(d.index) else {
                             bail!("embedding index {} out of range", d.index);
+                        };
+                        if slot.is_some() {
+                            bail!("duplicate embedding index {}", d.index);
                         }
                         if self.dims > 0 && d.embedding.len() != self.dims {
                             bail!(
@@ -217,7 +220,10 @@ impl Embedder {
                                 self.dims
                             );
                         }
-                        out[d.index] = Some(d.embedding);
+                        if !valid_embedding(&d.embedding) {
+                            bail!("invalid embedding at index {}: expected a finite, nonzero f32 L2 norm", d.index);
+                        }
+                        *slot = Some(d.embedding);
                     }
                     return out
                         .into_iter()
@@ -261,6 +267,13 @@ impl Embedder {
             Err(e) => Err(http_error(&e, "embeddings")),
         }
     }
+}
+
+/// Match the f32 norm used by sqlite-vec. NaN, infinity, overflow and an empty
+/// or effectively zero vector all fail this one check.
+pub(crate) fn valid_embedding(vector: &[f32]) -> bool {
+    let norm = vector.iter().map(|v| v * v).sum::<f32>().sqrt();
+    norm.is_finite() && norm > f32::EPSILON
 }
 
 pub struct RerankerClient {
@@ -357,13 +370,19 @@ impl RerankerClient {
         };
         let parsed: RerankResponse =
             serde_json::from_slice(&bytes).with_context(|| "parse rerank response")?;
-        let mut out = vec![0.0f32; documents.len()];
+        let mut out = vec![None; documents.len()];
         for d in parsed.results {
-            if d.index < out.len() {
-                out[d.index] = d.relevance_score.clamp(0.0, 1.0);
+            let slot = out.get_mut(d.index).ok_or_else(|| anyhow!("rerank index {} out of range", d.index))?;
+            if !d.relevance_score.is_finite() {
+                bail!("non-finite rerank score at index {}", d.index);
+            }
+            if slot.replace(d.relevance_score.clamp(0.0, 1.0)).is_some() {
+                bail!("duplicate rerank score at index {}", d.index);
             }
         }
-        Ok(out)
+        out.into_iter().enumerate().map(|(i, score)| {
+            score.ok_or_else(|| anyhow!("missing rerank score at index {i}"))
+        }).collect()
     }
 }
 
@@ -459,6 +478,69 @@ pub fn validate_provider(p: &Provider) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_numeric_rejects_invalid_embedding_batches_without_retry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let url = crate::testutil::start_stub_response(move |req| {
+            seen.fetch_add(1, Ordering::Relaxed);
+            let vector = req["input"][1].as_str().unwrap();
+            format!(r#"{{"data":[{{"index":0,"embedding":[1.0]}},{{"index":1,"embedding":{vector}}}]}}"#)
+        });
+        let cfg: Config = toml::from_str(&format!(
+            "[provider]\nkind = 'openai-compatible'\nbase_url = '{url}'\nmodel = 'test'\n"
+        )).unwrap();
+        let embedder = Embedder::from_config(&cfg).unwrap().unwrap();
+        let cases = ["[]", "[1e200]", "[1e20]", "[0.0]", "[1.1920928955078125e-7]"];
+        let accepted: Vec<_> = cases.into_iter().filter(|vector| {
+            embedder.embed_documents(&["first".into(), (*vector).into()]).is_ok()
+        }).collect();
+        assert!(accepted.is_empty(), "accepted invalid vectors: {accepted:?}");
+        assert_eq!(calls.load(Ordering::Relaxed), cases.len(), "don't retry invalid response data");
+    }
+
+    #[test]
+    fn embedding_response_rejects_duplicate_indices() {
+        let url = crate::testutil::start_stub_response(|_| {
+            r#"{"data":[{"index":1,"embedding":[2.0]},{"index":0,"embedding":[1.0]},{"index":1,"embedding":[3.0]}]}"#.into()
+        });
+        let cfg: Config = toml::from_str(&format!(
+            "[provider]\nkind = 'openai-compatible'\nbase_url = '{url}'\nmodel = 'test'\nnative_dims = 1\n"
+        ))
+        .unwrap();
+        let embedder = Embedder::from_config(&cfg).unwrap().unwrap();
+
+        // Every requested index is present, so the missing-index check cannot catch this.
+        let err = embedder.embed_documents(&["first".into(), "second".into()]).unwrap_err();
+        assert!(err.to_string().contains("duplicate embedding index 1"), "{err:#}");
+    }
+
+    #[test]
+    fn provider_numeric_requires_one_finite_rerank_score_per_candidate() {
+        let url = crate::testutil::start_stub_response(|req| req["query"].as_str().unwrap().into());
+        let cfg: Config = toml::from_str(&format!(
+            "[reranker]\nenabled = true\nbase_url = '{url}'\nmodel = 'test'\n"
+        )).unwrap();
+        let client = RerankerClient::from_config(&cfg).unwrap().unwrap();
+        let docs = ["first".into(), "second".into()];
+        let clamped = client.rerank(
+            r#"{"results":[{"index":1,"relevance_score":-2.0},{"index":0,"relevance_score":2.0}]}"#,
+            &docs,
+        ).unwrap();
+        assert_eq!(clamped, vec![1.0, 0.0]);
+        let cases = [
+            r#"{"results":[{"index":0,"relevance_score":1e40},{"index":1,"relevance_score":0.4}]}"#,
+            r#"{"results":[{"index":0,"relevance_score":0.9}]}"#,
+            r#"{"results":[{"index":0,"relevance_score":0.9},{"index":0,"relevance_score":0.2}]}"#,
+            r#"{"results":[{"index":0,"relevance_score":0.9},{"index":2,"relevance_score":0.2}]}"#,
+        ];
+        let accepted: Vec<_> = cases.into_iter().filter(|reply| client.rerank(reply, &docs).is_ok()).collect();
+        assert!(accepted.is_empty(), "accepted malformed scores: {accepted:?}");
+    }
 
     #[test]
     fn rejects_inline_key_with_loose_permissions() {

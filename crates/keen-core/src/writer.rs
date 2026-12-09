@@ -178,7 +178,7 @@ pub(crate) struct ScannedMeta {
 
 pub(crate) struct Prescan {
     pub scanned: usize,
-    pub known: HashMap<String, (String, i64, i64)>,
+    pub known: HashMap<String, (String, FileStamp)>,
     pub remaining_retry: HashSet<String>,
     pub priority_docs: Vec<ScannedMeta>,
     pub mtime_only_docs: Vec<ScannedMeta>,
@@ -191,15 +191,27 @@ pub(crate) struct Prescan {
     pub format_changed: bool,
 }
 
-/// Extract `(mtime_secs, size_bytes)` from filesystem metadata.
-pub(crate) fn file_mtime_size(meta: &std::fs::Metadata) -> (i64, i64) {
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    (mtime, meta.len() as i64)
+/// A file's size and mtime. Missing nanoseconds require a content check.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct FileStamp {
+    mtime: i64,
+    size: i64,
+    subsec_ns: Option<u32>,
+}
+
+impl FileStamp {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+        Self {
+            mtime: mtime.map_or(0, |d| d.as_secs() as i64),
+            size: meta.len() as i64,
+            subsec_ns: mtime.map(|d| d.subsec_nanos()),
+        }
+    }
+
+    fn matches(self, known: Self) -> bool {
+        self.subsec_ns.is_some() && self == known
+    }
 }
 
 /// Read the `failed_docs` retry list from `meta`.
@@ -218,23 +230,37 @@ pub(crate) fn load_pending_embed(conn: &Connection) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Bounded FD-fstat file read eliminating TOCTOU between stat and read.
-fn read_doc_bounded(path: &Path, max_bytes: u64) -> Result<(String, i64, i64)> {
+/// Read a regular document and its metadata from the same file descriptor.
+/// The size cap also applies if the file grows after the metadata check.
+pub fn read_doc_bounded(path: &Path, max_bytes: u64) -> Result<(String, FileStamp)> {
     use std::io::Read;
-    let file = std::fs::File::open(path).context("read")?;
+    let mut options = std::fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A replaced path must neither follow a new leaf symlink nor block
+        // on a FIFO before we can check the type of the open descriptor.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).context("read")?;
     let meta = file.metadata().context("read")?;
-    let (mtime, _) = file_mtime_size(&meta);
+    if !meta.is_file() {
+        anyhow::bail!("not a regular file");
+    }
+    let mut stamp = FileStamp::from_metadata(&meta);
     if meta.len() > max_bytes {
         anyhow::bail!("{} bytes exceeds the {} byte limit; not indexed", meta.len(), max_bytes);
     }
     let mut buf = Vec::with_capacity((meta.len() as usize).min(1024 * 1024));
-    file.take(max_bytes + 1).read_to_end(&mut buf).context("read")?;
+    file.take(max_bytes.saturating_add(1)).read_to_end(&mut buf).context("read")?;
     if buf.len() as u64 > max_bytes {
         anyhow::bail!("{} bytes exceeds the {} byte limit; not indexed", buf.len(), max_bytes);
     }
     let buf_len = buf.len() as i64;
     let raw = String::from_utf8(buf).context("read: stream did not contain valid UTF-8")?;
-    Ok((raw, mtime, buf_len))
+    stamp.size = buf_len;
+    Ok((raw, stamp))
 }
 
 /// Open a collection DB read-write, enforce its `profile_hash`, and refresh
@@ -255,6 +281,16 @@ fn prepare_db(plan: &IndexPlan<'_>) -> Result<(Connection, bool)> {
                 plan.db_path.display()
             );
         }
+    }
+    // Old rows keep their epoch seconds for recency and acquire the subsecond
+    // stamp on the first content check. Only the writer reads the new column.
+    let has_subsec: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('docs') WHERE name = 'mtime_subsec_ns')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_subsec {
+        conn.execute("ALTER TABLE docs ADD COLUMN mtime_subsec_ns INTEGER", [])?;
     }
     let dims_str = plan.dims.to_string();
     let pairs = [
@@ -452,26 +488,26 @@ pub fn index_paths(
                 continue;
             }
         };
-        let (mtime, size) = file_mtime_size(&meta);
+        let stamp = FileStamp::from_metadata(&meta);
 
-        let known: Option<(String, i64, i64)> = conn
+        let known: Option<(String, FileStamp)> = conn
             .query_row(
-                "SELECT doc_hash, mtime, size FROM docs WHERE path = ?1 AND active = 1",
+                "SELECT doc_hash, mtime, size, mtime_subsec_ns FROM docs WHERE path = ?1 AND active = 1",
                 [rel.as_str()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, FileStamp { mtime: r.get(1)?, size: r.get(2)?, subsec_ns: r.get(3)? })),
             )
             .optional()?;
         let must_retry = failed_set.contains(rel);
 
         if !force && !must_retry {
-            if let Some((_, kmtime, ksize)) = &known {
-                if *kmtime == mtime && *ksize == size && !format_changed {
+            if let Some((_, known_stamp)) = &known {
+                if stamp.matches(*known_stamp) && !format_changed {
                     report.unchanged += 1;
                     continue;
                 }
             }
         }
-        let (raw, mtime, size) = match read_doc_bounded(abs, MAX_DOC_BYTES) {
+        let (raw, stamp) = match read_doc_bounded(abs, MAX_DOC_BYTES) {
             Ok(v) => v,
             Err(e) => {
                 report.errors += 1;
@@ -482,13 +518,13 @@ pub fn index_paths(
                 continue;
             }
         };
-        let doc = parse_document(rel, &raw, mtime, size);
+        let doc = parse_document(rel, &raw, stamp.mtime, stamp.size);
 
-        if let Some((hash, _, _)) = &known {
+        if let Some((hash, _)) = &known {
             if !force && *hash == doc.doc_hash && !format_changed && !must_retry {
                 if let Err(e) = conn.execute(
-                    "UPDATE docs SET mtime=?2, size=?3 WHERE path=?1",
-                    params![rel, mtime, size],
+                    UPDATE_STAMP_SQL,
+                    params![rel, stamp.mtime, stamp.size, stamp.subsec_ns],
                 ) {
                     report.errors += 1;
                     report.first_error.get_or_insert(format!("{rel}: refresh mtime: {e}"));
@@ -509,7 +545,7 @@ pub fn index_paths(
             report.first_frontmatter_warning.get_or_insert(format!("{rel}: {w}"));
         }
 
-        match write_document(&conn, &doc, &plan.chunk, plan, format_changed || force, force) {
+        match write_document(&conn, &doc, stamp.subsec_ns, &plan.chunk, plan, format_changed || force, force) {
             Ok((written, reused)) => {
                 report.chunks_written += written;
                 report.chunks_reused += reused;
@@ -700,26 +736,29 @@ fn checkpoint(conn: &Connection, mode: IndexMode) {
 /// open connection so the caller can record `sync_last_secs` and checkpoint
 /// before the stamp is published.
 fn run_full_index(plan: &IndexPlan<'_>) -> Result<(IndexReport, Connection)> {
-    let (conn, format_changed) = prepare_db(plan)?;
     let scan_report = crate::scan::scan_report(plan.vault_root, &plan.scan);
+    if let Some(err) = &scan_report.walk_error {
+        anyhow::bail!("incomplete vault scan: {err}");
+    }
+    let (conn, format_changed) = prepare_db(plan)?;
 
     let remaining_retry = load_failed_docs(&conn);
     let raw_pending_embed = load_pending_embed(&conn);
-    let mut known: HashMap<String, (String, i64, i64)> = HashMap::new();
+    let mut known = HashMap::new();
     {
-        let mut stmt =
-            conn.prepare("SELECT path, doc_hash, mtime, size FROM docs WHERE active = 1")?;
+        let mut stmt = conn.prepare(
+            "SELECT path, doc_hash, mtime, size, mtime_subsec_ns FROM docs WHERE active = 1",
+        )?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, i64>(3)?,
+                FileStamp { mtime: r.get(2)?, size: r.get(3)?, subsec_ns: r.get(4)? },
             ))
         })?;
         for row in rows {
-            let (p, h, m, s) = row?;
-            known.insert(p, (h, m, s));
+            let (path, hash, stamp) = row?;
+            known.insert(path, (hash, stamp));
         }
     }
 
@@ -740,18 +779,18 @@ fn run_full_index(plan: &IndexPlan<'_>) -> Result<(IndexReport, Connection)> {
                 continue;
             }
         };
-        let (mtime, size) = file_mtime_size(&meta);
+        let stamp = FileStamp::from_metadata(&meta);
         let must_retry = remaining_retry.contains(&f.rel);
-        let known_stat = known.get(&f.rel).map(|(_, km, ks)| (*km, *ks));
-        let scanned = ScannedMeta { abs: f.abs, rel: f.rel, size };
+        let known_stat = known.get(&f.rel).map(|(_, known_stamp)| *known_stamp);
+        let scanned = ScannedMeta { abs: f.abs, rel: f.rel, size: stamp.size };
         match known_stat {
             // Same bytes and same stamp: nothing to read. A changed mtime with
             // an unchanged size is the mtime-storm case, verified after the
             // real work so a storm can never delay a new note.
-            Some((kmtime, ksize)) if !must_retry && !format_changed => {
-                if kmtime == mtime && ksize == size {
+            Some(known_stamp) if !must_retry && !format_changed => {
+                if stamp.matches(known_stamp) {
                     unchanged += 1;
-                } else if ksize == size {
+                } else if known_stamp.size == stamp.size {
                     mtime_only_docs.push(scanned);
                 } else {
                     priority_docs.push(scanned);
@@ -793,9 +832,11 @@ fn run_full_index(plan: &IndexPlan<'_>) -> Result<(IndexReport, Connection)> {
     Ok((report, conn))
 }
 
+const UPDATE_STAMP_SQL: &str = "UPDATE docs SET mtime=?2, size=?3, mtime_subsec_ns=?4 WHERE path=?1";
+
 fn flush_mtime_batch(
     conn: &Connection,
-    batch: &mut Vec<(String, i64, i64)>,
+    batch: &mut Vec<(String, FileStamp)>,
     mtime_refreshed: &mut usize,
 ) -> Result<()> {
     if batch.is_empty() {
@@ -803,9 +844,9 @@ fn flush_mtime_batch(
     }
     let tx = conn.unchecked_transaction()?;
     {
-        let mut stmt = tx.prepare("UPDATE docs SET mtime=?2, size=?3 WHERE path=?1")?;
-        for (rel, mtime, size) in batch.iter() {
-            stmt.execute(params![rel, mtime, size])?;
+        let mut stmt = tx.prepare(UPDATE_STAMP_SQL)?;
+        for (rel, stamp) in batch.iter() {
+            stmt.execute(params![rel, stamp.mtime, stamp.size, stamp.subsec_ns])?;
         }
     }
     tx.commit()?;
@@ -834,7 +875,7 @@ fn run_prescan_plan(
     }
 
     let mut touched_paths: Vec<String> = Vec::new();
-    let mut mtime_batch: Vec<(String, i64, i64)> = Vec::new();
+    let mut mtime_batch = Vec::new();
 
     // New and resized documents first, smallest first: a burst of edits must
     // not sit behind an mtime storm.
@@ -848,7 +889,7 @@ fn run_prescan_plan(
         }
         let known_entry = prescan.known.get(&f.rel);
         let must_retry = prescan.remaining_retry.contains(&f.rel);
-        let (raw, actual_mtime, actual_size) = match read_doc_bounded(&f.abs, MAX_DOC_BYTES) {
+        let (raw, stamp) = match read_doc_bounded(&f.abs, MAX_DOC_BYTES) {
             Ok(v) => v,
             Err(e) => {
                 report.errors += 1;
@@ -860,9 +901,9 @@ fn run_prescan_plan(
         };
 
         let doc_hash = crate::parse::doc_hash_of(&raw);
-        if let Some((known_hash, _, _)) = known_entry {
+        if let Some((known_hash, _)) = known_entry {
             if !must_retry && !prescan.format_changed && *known_hash == doc_hash {
-                mtime_batch.push((f.rel.clone(), actual_mtime, actual_size));
+                mtime_batch.push((f.rel.clone(), stamp));
                 report.unchanged += 1;
                 if mtime_batch.len() >= MTIME_BATCH_SIZE {
                     flush_mtime_batch(conn, &mut mtime_batch, &mut report.mtime_refreshed)?;
@@ -872,7 +913,7 @@ fn run_prescan_plan(
         }
 
         flush_mtime_batch(conn, &mut mtime_batch, &mut report.mtime_refreshed)?;
-        let doc = parse_document(&f.rel, &raw, actual_mtime, actual_size);
+        let doc = parse_document(&f.rel, &raw, stamp.mtime, stamp.size);
         if let Some(w) = &doc.frontmatter_warning {
             report.frontmatter_warnings += 1;
             report
@@ -880,7 +921,7 @@ fn run_prescan_plan(
                 .get_or_insert(format!("{}: {w}", f.rel));
         }
         let is_update = known_entry.is_some();
-        match write_document(conn, &doc, &plan.chunk, plan, prescan.format_changed, false) {
+        match write_document(conn, &doc, stamp.subsec_ns, &plan.chunk, plan, prescan.format_changed, false) {
             Ok((written, reused)) => {
                 if is_update {
                     report.updated += 1;
@@ -910,7 +951,7 @@ fn run_prescan_plan(
             report.failed_paths.push((f.rel.clone(), why));
             continue;
         }
-        let (raw, actual_mtime, actual_size) = match read_doc_bounded(&f.abs, MAX_DOC_BYTES) {
+        let (raw, stamp) = match read_doc_bounded(&f.abs, MAX_DOC_BYTES) {
             Ok(v) => v,
             Err(e) => {
                 report.errors += 1;
@@ -921,23 +962,23 @@ fn run_prescan_plan(
             }
         };
         let doc_hash = crate::parse::doc_hash_of(&raw);
-        let known_hash = prescan.known.get(&f.rel).map(|(h, _, _)| h.as_str());
+        let known_hash = prescan.known.get(&f.rel).map(|(h, _)| h.as_str());
         if known_hash == Some(doc_hash.as_str()) {
-            mtime_batch.push((f.rel.clone(), actual_mtime, actual_size));
+            mtime_batch.push((f.rel.clone(), stamp));
             report.unchanged += 1;
             if mtime_batch.len() >= MTIME_BATCH_SIZE {
                 flush_mtime_batch(conn, &mut mtime_batch, &mut report.mtime_refreshed)?;
             }
         } else {
             flush_mtime_batch(conn, &mut mtime_batch, &mut report.mtime_refreshed)?;
-            let doc = parse_document(&f.rel, &raw, actual_mtime, actual_size);
+            let doc = parse_document(&f.rel, &raw, stamp.mtime, stamp.size);
             if let Some(w) = &doc.frontmatter_warning {
                 report.frontmatter_warnings += 1;
                 report
                     .first_frontmatter_warning
                     .get_or_insert(format!("{}: {w}", f.rel));
             }
-            match write_document(conn, &doc, &plan.chunk, plan, prescan.format_changed, false) {
+            match write_document(conn, &doc, stamp.subsec_ns, &plan.chunk, plan, prescan.format_changed, false) {
                 Ok((written, reused)) => {
                     report.updated += 1;
                     report.chunks_written += written;
@@ -1088,6 +1129,7 @@ fn finalize_links(conn: &Connection, report: &mut IndexReport) -> Result<()> {
 fn write_document(
     conn: &Connection,
     doc: &Doc,
+    mtime_subsec_ns: Option<u32>,
     chunk_opts: &ChunkOptions,
     plan: &IndexPlan<'_>,
     rebuild_fts: bool,
@@ -1163,22 +1205,24 @@ fn write_document(
     // document with zero chunks still has to be recorded or it will be
     // re-read on every run.
     tx.execute(
-        "INSERT INTO docs(path, title, doc_hash, mtime, size, active, indexed_at)
-         VALUES(?1, ?2, ?3, ?4, ?5, 1, ?6)
+        "INSERT INTO docs(path, title, doc_hash, mtime, size, active, indexed_at, mtime_subsec_ns)
+         VALUES(?1, ?2, ?3, ?4, ?5, 1, ?6, ?7)
          ON CONFLICT(path) DO UPDATE SET
             title = excluded.title,
             doc_hash = excluded.doc_hash,
             mtime = excluded.mtime,
             size = excluded.size,
             active = 1,
-            indexed_at = excluded.indexed_at",
+             indexed_at = excluded.indexed_at,
+             mtime_subsec_ns = excluded.mtime_subsec_ns",
         params![
             doc.path,
             doc.title,
             doc.doc_hash,
             doc.mtime,
             doc.size,
-            now_iso()
+            now_iso(),
+            mtime_subsec_ns,
         ],
     )?;
 
@@ -1193,7 +1237,7 @@ fn write_document(
         // keep their embeddings without re-calling the provider.
         if plan.embed_enabled() {
             for (cid, _) in &removed_cids {
-                if let Some((h, blob)) = crate::vector::stored_for_chunk(&tx, cid)? {
+                if let Some((h, blob)) = crate::vector::stored_for_chunk(&tx, cid, plan.dims, plan.quant)? {
                     own_vectors.insert(h, blob);
                 }
             }
@@ -1247,69 +1291,20 @@ fn write_document(
         let vhash = vector_hash(plan, &chunk.text_hash);
         let rowid = insert_chunk(&tx, doc, chunk, &meta_json, &tags)?;
         insert_fts(&tx, rowid, doc, chunk, &tags)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO vectors(rowid, chunk_id, vhash) VALUES(?1, ?2, ?3)",
+            params![rowid, chunk.chunk_id, vhash],
+        )?;
 
-        // Reuse an existing vector for identical content, elsewhere in the db.
-        // "No such row" is the normal miss; any other error is a real failure.
-        //
-        // The existence check is a correlated point lookup into `vec`. The
-        // former `rowid IN (SELECT rowid FROM vec)` made SQLite materialise
-        // every vector rowid of the collection for each chunk: 132 ms per
-        // chunk on a 197k-vector collection, which is what capped indexing at
-        // ~300 chunks a minute. The point lookup is 0.04 ms.
-        let existing: Option<i64> = if force {
-            None
-        } else {
-            crate::vector::find_reusable(&tx, &vhash).context("look up a reusable vector")?
-        };
-        match existing {
-            Some(src) => {
-                tx.execute(
-                    "INSERT OR REPLACE INTO vectors(rowid, chunk_id, vhash) VALUES(?1, ?2, ?3)",
-                    params![rowid, chunk.chunk_id, vhash],
-                )?;
-                if plan.embed_enabled() {
-                    // Copy the stored vector blob rather than re-embedding.
-                    //
-                    // The blob is read into Rust and written back through the
-                    // typed constructor, never `INSERT INTO vec ... SELECT
-                    // vec_int8(embedding) FROM vec`: SQLite materialises a
-                    // SELECT that reads the table it inserts into, the
-                    // materialised value loses sqlite-vec's int8 subtype, and
-                    // the insert is rejected ("expected int8, but a float32
-                    // vector was provided"). That statement failed for every
-                    // single copy, so any chunk whose text also existed in
-                    // another document aborted that whole document.
-                    let blob = crate::vector::read_blob(&tx, src)
-                        .with_context(|| format!("read vector {src} for chunk {}", chunk.chunk_id))?
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "vector row {src} for chunk {} vanished before it could be reused",
-                                chunk.chunk_id
-                            )
-                        })?;
-                    crate::vector::store_blob(&tx, rowid, &blob, plan.quant)
-                        .with_context(|| format!("copy vector for chunk {}", chunk.chunk_id))?;
-                }
+        if !force && plan.embed_enabled() {
+            // Look up identical content by hash, then check the stash of this
+            // document's removed chunks. Without either, leave the map pending.
+            let existing = crate::vector::find_reusable(&tx, &vhash, plan.dims, plan.quant)
+                .context("look up a reusable vector")?;
+            if let Some(blob) = existing.as_ref().or_else(|| own_vectors.get(&vhash)) {
+                crate::vector::store_blob(&tx, rowid, blob, plan.quant)
+                    .with_context(|| format!("copy vector for chunk {}", chunk.chunk_id))?;
                 reused += 1;
-            }
-            None if own_vectors.contains_key(&vhash) => {
-                // Same text as this document's own previous chunk: the vector is
-                // still correct even though the row is gone.
-                tx.execute(
-                    "INSERT OR REPLACE INTO vectors(rowid, chunk_id, vhash) VALUES(?1, ?2, ?3)",
-                    params![rowid, chunk.chunk_id, vhash],
-                )?;
-                if let Some(blob) = own_vectors.get(&vhash) {
-                    crate::vector::store_blob(&tx, rowid, blob, plan.quant)
-                        .with_context(|| format!("restore own vector for chunk {}", chunk.chunk_id))?;
-                }
-                reused += 1;
-            }
-            None => {
-                tx.execute(
-                    "INSERT OR REPLACE INTO vectors(rowid, chunk_id, vhash) VALUES(?1, ?2, ?3)",
-                    params![rowid, chunk.chunk_id, vhash],
-                )?;
             }
         }
     }
@@ -1423,18 +1418,16 @@ fn embed_missing(
                 continue;
             }
             if allow_cross_doc_reuse {
-                if let Some(src) = crate::vector::find_reusable(conn, &vhash)? {
-                    if let Some(blob) = crate::vector::read_blob(conn, src)? {
-                        if !stats_cleared {
-                            clear_cached_stats(conn)?;
-                            stats_cleared = true;
-                        }
-                        crate::vector::store_blob(conn, rowid, &blob, quant)
-                            .with_context(|| format!("reuse stored vector for chunk {cid}"))?;
-                        seen_vhashes.insert(vhash, Some(rowid));
-                        report.chunks_reused += 1;
-                        continue;
+                if let Some(blob) = crate::vector::find_reusable(conn, &vhash, dims, quant)? {
+                    if !stats_cleared {
+                        clear_cached_stats(conn)?;
+                        stats_cleared = true;
                     }
+                    crate::vector::store_blob(conn, rowid, &blob, quant)
+                        .with_context(|| format!("reuse stored vector for chunk {cid}"))?;
+                    seen_vhashes.insert(vhash, Some(rowid));
+                    report.chunks_reused += 1;
+                    continue;
                 }
             }
             seen_vhashes.insert(vhash.clone(), None);
@@ -1471,6 +1464,15 @@ fn embed_missing(
 
         let mut tripped = false;
         for (group, result) in groups.iter().zip(results) {
+            // Treat a bad retained prefix as a provider batch failure so the
+            // affected chunks stay pending and paid sibling batches still write.
+            let result = result.and_then(|vectors| {
+                for (index, vector) in vectors.iter().enumerate() {
+                    crate::vector::validate_embedding_prefix(vector, dims)
+                        .with_context(|| format!("document embedding at index {index}"))?;
+                }
+                Ok(vectors)
+            });
             match result {
                 Ok(vectors) => {
                     // Always persist already-paid vectors returned by sibling
@@ -1925,8 +1927,7 @@ mod tests {
         // Rewrite the last section only, at the same length so the chunker
         // cannot legitimately move a boundary: the test is about vector reuse,
         // not about chunk-layout stability.
-        // The incremental pass compares mtime at one-second resolution, so the
-        // rewrite has to land in a later second or it looks "unchanged".
+        // Use a distinct timestamp even on filesystems with coarse mtimes.
         std::thread::sleep(std::time::Duration::from_millis(1100));
         fs::write(vault.join("a.md"), body("检索底座的向量分层决定回填开销。")).unwrap();
 
@@ -2803,6 +2804,7 @@ mod background_refresh_tests {
     use super::*;
     use crate::autosync::{parse_stamp, sync_lock_path, SyncStamp};
     use crate::chunk::ChunkOptions;
+    use crate::provider::Embedder;
     use crate::scan::ScanOptions;
     use crate::schema::open_rw;
     use crate::testutil::start_stub;
@@ -2826,6 +2828,47 @@ mod background_refresh_tests {
 
     fn stamp(db: &Path) -> Option<SyncStamp> {
         parse_stamp(&fs::read_to_string(sync_lock_path(db)).unwrap())
+    }
+
+    #[test]
+    fn refresh_detects_same_size_edits_within_the_same_second() {
+        let root = std::env::temp_dir().join(format!("keen-w-subsec-{}", std::process::id()));
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        let db = root.join("c.sqlite");
+        let plan = plan_for(&vault, &db);
+        let path = vault.join("a.md");
+        let set_note = |text: &str, nanos| {
+            fs::write(&path, text).unwrap();
+            fs::File::open(&path).unwrap().set_modified(
+                std::time::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, nanos),
+            ).unwrap();
+        };
+        set_note("# A\n\nfirst note\n", 100_000_000);
+        assert_eq!(index_collection(&plan, IndexMode::Manual).unwrap().indexed, 1);
+
+        let stored_doc = |conn: &Connection| {
+            conn.query_row("SELECT doc_hash, mtime, size, indexed_at FROM docs", [], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?))
+            }).unwrap()
+        };
+        let original = {
+            let conn = open_rw(&db, 8, "int8").unwrap();
+            let original = stored_doc(&conn);
+            conn.execute("ALTER TABLE docs DROP COLUMN mtime_subsec_ns", []).unwrap();
+            original
+        };
+        let legacy = index_collection(&plan, IndexMode::Manual).unwrap();
+        assert_eq!((legacy.unchanged, legacy.mtime_refreshed, legacy.chunks_written), (1, 1, 0));
+        assert_eq!(stored_doc(&open_ro(&db).unwrap()), original);
+        assert_eq!(original.1, 1_700_000_000);
+        assert_eq!(index_collection(&plan, IndexMode::Manual).unwrap().mtime_refreshed, 0);
+
+        set_note("# A\n\nother note\n", 200_000_000);
+        assert_eq!(index_collection(&plan, IndexMode::Manual).unwrap().updated, 1);
+        set_note("# A\n\nthird note\n", 900_000_000);
+        assert_eq!(index_paths(&plan, &["a.md".into()], false).unwrap().updated, 1);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -2991,6 +3034,172 @@ mod background_refresh_tests {
             stamp(&db)
         );
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn indexing_rejects_degenerate_mrl_prefix_and_retries_pending_chunk() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let root = std::env::temp_dir().join(format!("keen-w-zero-prefix-{}", std::process::id()));
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        fs::write(vault.join("a.md"), "# A\n\nbad prefix witness\n").unwrap();
+        fs::write(vault.join("b.md"), "# B\n\ngood sibling vector\n").unwrap();
+        let db = root.join("c.sqlite");
+
+        let fail = Arc::new(AtomicBool::new(true));
+        let bad_prefix = fail.clone();
+        let url = crate::testutil::start_stub_response(move |req| {
+            let text = req["input"][0].as_str().unwrap();
+            let vector = if text.contains("bad prefix witness") && bad_prefix.load(Ordering::Relaxed) {
+                [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]
+            } else {
+                [1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]
+            };
+            serde_json::json!({"data": [{"index": 0, "embedding": vector}]}).to_string()
+        });
+        let cfg: crate::config::Config = toml::from_str(&format!(
+            "[provider]\nkind = 'openai-compatible'\nbase_url = '{url}'\nmodel = 'mock-embed'\nnative_dims = 8\nbatch_size = 1\n"
+        ))
+        .unwrap();
+        let embedder = crate::provider::Embedder::from_config(&cfg).unwrap().unwrap();
+        let plan = IndexPlan {
+            dims: 4,
+            quant: "f32",
+            provider_id: embedder.provider_id(),
+            model_id: embedder.model_id(),
+            embed: Some(EmbedPass {
+                embedder: &embedder,
+                dims: 4,
+                quant: "f32",
+                concurrency: 2,
+                max_pending: 0,
+            }),
+            ..plan_for(&vault, &db)
+        };
+
+        let report = index_collection(&plan, IndexMode::Manual).unwrap();
+        assert_eq!((report.embedded, report.errors, report.pending_chunks), (1, 1, 1), "{report:?}");
+        let conn = crate::schema::open_ro(&db).unwrap();
+        assert_eq!(load_pending_embed(&conn), ["a.md"]);
+        drop(conn);
+
+        fail.store(false, Ordering::Relaxed);
+        let retry = index_collection(&plan, IndexMode::Manual).unwrap();
+        assert_eq!((retry.embedded, retry.errors, retry.pending_chunks), (1, 0, 0), "{retry:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn legacy_blob_plan<'a>(vault: &'a Path, db: &'a Path, embedder: &'a Embedder) -> IndexPlan<'a> {
+        IndexPlan {
+            dims: 4,
+            quant: "f32",
+            provider_id: embedder.provider_id(),
+            model_id: embedder.model_id(),
+            embed: Some(EmbedPass {
+                embedder,
+                dims: 4,
+                quant: "f32",
+                concurrency: 1,
+                max_pending: 0,
+            }),
+            ..plan_for(vault, db)
+        }
+    }
+
+    fn seed_legacy_blob(conn: &Connection, path: &str, seq: i64) -> Vec<u8> {
+        let rowid: i64 = conn
+            .query_row("SELECT id FROM chunks WHERE path = ?1 AND seq = ?2", params![path, seq], |r| r.get(0))
+            .unwrap();
+        let blob = crate::vector::f32_blob(&[f32::NAN; 4]);
+        conn.execute("DELETE FROM vec WHERE rowid = ?1", [rowid]).unwrap();
+        conn.execute("INSERT INTO vec(rowid, embedding) VALUES(?1, vec_f32(?2))", params![rowid, &blob])
+            .unwrap();
+        blob
+    }
+
+    #[test]
+    fn cross_document_reuse_skips_legacy_blob_and_embeds_pending_copies() {
+        let root = std::env::temp_dir().join(format!("keen-w-legacy-copy-{}", std::process::id()));
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        let db = root.join("c.sqlite");
+        let (url, log) = start_stub();
+        let cfg: crate::config::Config = toml::from_str(&format!(
+            "[provider]\nkind = 'openai-compatible'\nbase_url = '{url}'\nmodel = 'mock-embed'\nnative_dims = 8\n"
+        ))
+        .unwrap();
+        let embedder = Embedder::from_config(&cfg).unwrap().unwrap();
+        let plan = legacy_blob_plan(&vault, &db, &embedder);
+        let deferred = IndexPlan { embed: None, ..legacy_blob_plan(&vault, &db, &embedder) };
+        let poisoned = "# A\n\noriginal note content\n";
+        let clean = "# Clean\n\na separate valid note\n";
+        fs::write(vault.join("a.md"), poisoned).unwrap();
+        fs::write(vault.join("clean.md"), clean).unwrap();
+        assert_eq!(index_collection(&plan, IndexMode::Manual).unwrap().embedded, 2);
+        let conn = open_rw(&db, 4, "f32").unwrap();
+        let bad_blob = seed_legacy_blob(&conn, "a.md", 0);
+        drop(conn);
+
+        fs::write(vault.join("b.md"), poisoned).unwrap();
+        fs::write(vault.join("clean-copy.md"), clean).unwrap();
+        let deferred_report = index_paths(&deferred, &["b.md".into(), "clean-copy.md".into()], false).unwrap();
+        assert_eq!((deferred_report.chunks_reused, deferred_report.pending_chunks), (1, 1), "{deferred_report:?}");
+
+        log.lock().unwrap().clear();
+        let filled = index_collection(&plan, IndexMode::Manual).unwrap();
+        assert_eq!((filled.embedded, filled.pending_chunks, filled.errors), (1, 0, 0), "{filled:?}");
+        assert_eq!(log.lock().unwrap().len(), 1);
+        let conn = open_ro(&db).unwrap();
+        let stored = |path: &str| -> Vec<u8> {
+            conn.query_row(
+                "SELECT v.embedding FROM chunks c JOIN vec v ON v.rowid = c.id WHERE c.path = ?1",
+                [path],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(stored("a.md"), bad_blob);
+        assert!(crate::provider::valid_embedding(&crate::vector::blob_to_f32(&stored("b.md"))));
+        assert_eq!(stored("clean-copy.md"), stored("clean.md"));
+        drop(conn);
+
+        fs::write(vault.join("c.md"), poisoned).unwrap();
+        let copied = index_paths(&plan, &["c.md".into()], false).unwrap();
+        assert_eq!((copied.embedded, copied.chunks_reused, copied.pending_chunks), (0, 1, 0), "{copied:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn moved_chunk_reuse_skips_legacy_blob() {
+        let root = std::env::temp_dir().join(format!("keen-w-legacy-move-{}", std::process::id()));
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        let db = root.join("c.sqlite");
+        let (url, log) = start_stub();
+        let cfg: crate::config::Config = toml::from_str(&format!(
+            "[provider]\nkind = 'openai-compatible'\nbase_url = '{url}'\nmodel = 'mock-embed'\nnative_dims = 8\n"
+        ))
+        .unwrap();
+        let embedder = Embedder::from_config(&cfg).unwrap().unwrap();
+        let mut plan = legacy_blob_plan(&vault, &db, &embedder);
+        plan.chunk = ChunkOptions { target_chars: 45, overlap_chars: 0, min_chars: 10, ..plan.chunk };
+        let first = "重复段落内容用于测试跨轮次强制重算时绝不回退复制兄弟文档的旧向量。";
+        let second = "中间隔离段落，保证前后两个相同内容的分块落入不同的嵌入批次轮次。";
+        let path = vault.join("a.md");
+        fs::write(&path, format!("{first}\n\n{second}\n")).unwrap();
+        assert_eq!(index_collection(&plan, IndexMode::Manual).unwrap().embedded, 2);
+        let conn = open_rw(&db, 4, "f32").unwrap();
+        seed_legacy_blob(&conn, "a.md", 0);
+        drop(conn);
+
+        log.lock().unwrap().clear();
+        fs::write(&path, format!("{second}\n\n{first}\n")).unwrap();
+        let moved = index_paths(&plan, &["a.md".into()], false).unwrap();
+        assert_eq!((moved.embedded, moved.chunks_reused, moved.pending_chunks), (1, 1, 0), "{moved:?}");
+        assert_eq!(log.lock().unwrap().as_slice(), [first]);
         let _ = fs::remove_dir_all(&root);
     }
 

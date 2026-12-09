@@ -116,6 +116,10 @@ impl Switches {
     /// `full_blood` overrides the config's master switch for this call only
     /// (`--full-blood` / `--no-full-blood`); `mode` overrides the vector arm.
     pub fn resolve(cfg: &Config, full_blood: Option<bool>, mode: Mode) -> Self {
+        Self::resolve_for(cfg, full_blood, mode, false)
+    }
+
+    pub(crate) fn resolve_for(cfg: &Config, full_blood: Option<bool>, mode: Mode, live_probe: bool) -> Self {
         let full = full_blood.unwrap_or(cfg.search.full_blood);
         let s = &cfg.search;
         // `--mode lexical` is a per-call scope, not a config edit: it must not
@@ -140,13 +144,13 @@ impl Switches {
             "margin_bypass",
             cfg.reranker.enabled && cfg.reranker.margin_bypass.enabled,
             rerank_available,
-            lexical,
+            lexical || live_probe,
         );
         let query_cache = push(
             "query_cache",
             vec_configured && s.query_cache_enabled,
             vec_available,
-            lexical,
+            lexical || live_probe,
         );
         let proximity_boost = push("proximity_boost", s.proximity_boost, true, false);
         let autocut = push("autocut", s.autocut_enabled, true, false);
@@ -192,14 +196,9 @@ impl Switches {
         // `auto_sync` is a process-spawning kill switch that already defaults to
         // `true`: unlike retrieval mechanisms, `full_blood = true` must never
         // silently re-enable an explicit `auto_sync = false`.
-        let auto_sync = s.auto_sync;
-        states.push(SwitchState {
-            name: "auto_sync",
-            configured: s.auto_sync,
-            effective: auto_sync,
-            overridden: false,
-            available: true,
-        });
+        let auto_sync_state = SwitchState::new("auto_sync", s.auto_sync, true, false, live_probe);
+        let auto_sync = auto_sync_state.effective;
+        states.push(auto_sync_state);
 
         Switches {
             full_blood: full,

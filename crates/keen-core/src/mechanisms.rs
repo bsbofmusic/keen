@@ -194,7 +194,7 @@ pub fn global(cfg: &Config) -> Vec<Mechanism> {
         layer: "default-on".into(),
         enabled: sw.query_operators,
         value: if sw.query_operators { "\"exact phrase\" and -exclusion on both arms".into() } else { "off (literal queries)".into() },
-        note: "enforces quoted phrases and exclusions in FTS5 and as a post-filter on vector hits".into(),
+        note: "uses FTS5 to narrow lexical candidates and checks quoted wording in stored fields on both arms".into(),
     });
 
     out.push(Mechanism {

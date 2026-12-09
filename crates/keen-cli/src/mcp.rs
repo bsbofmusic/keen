@@ -13,6 +13,7 @@
 use crate::helpers::{self, MAX_CONTEXT_CHUNKS, MAX_GET_IDS, MAX_LIMIT, MAX_WINDOW_LINES};
 use anyhow::{anyhow, Result};
 use clap::builder::{OsStringValueParser, TypedValueParser as _};
+use clap::error::ErrorKind;
 use clap::Parser;
 use keen_core::config::{default_config_path, default_index_dir, Config};
 use keen_core::search::{Engine, SearchRequest, MAX_LEX_HINTS};
@@ -54,7 +55,11 @@ fn resolve_paths(args: McpArgs) -> (PathBuf, PathBuf) {
 }
 
 pub fn serve(argv: &[String]) -> Result<()> {
-    let args = McpArgs::try_parse_from(argv)?;
+    let args = match McpArgs::try_parse_from(argv) {
+        Ok(args) => args,
+        Err(err) if err.kind() == ErrorKind::DisplayHelp => err.exit(),
+        Err(err) => return Err(err.into()),
+    };
     let (config_path, index_dir) = resolve_paths(args);
     let cfg = Config::load(&config_path)?;
 
@@ -156,19 +161,27 @@ impl Keen {
     #[tool(
         name = "keen_status",
         description = "Per-collection index snapshot: document/chunk/vector counts, profile hash, build time. Read-only.",
+        input_schema = input_schema::<EmptyArgs>(),
         annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true)
     )]
-    async fn keen_status(&self) -> CallToolResult {
-        self.blocking(|cfg, index_dir, _| status(cfg, index_dir)).await
+    async fn keen_status(&self, args: JsonObject) -> CallToolResult {
+        self.blocking(move |cfg, index_dir, _| {
+            parse::<EmptyArgs>(args)?;
+            status(cfg, index_dir)
+        }).await
     }
 
     #[tool(
         name = "keen_doctor",
         description = "Health probe: credential readability, provider/reranker configuration, and whether each collection is built, readable and has content. Read-only.",
+        input_schema = input_schema::<EmptyArgs>(),
         annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true)
     )]
-    async fn keen_doctor(&self) -> CallToolResult {
-        self.blocking(|cfg, index_dir, _| doctor(cfg, index_dir)).await
+    async fn keen_doctor(&self, args: JsonObject) -> CallToolResult {
+        self.blocking(move |cfg, index_dir, _| {
+            parse::<EmptyArgs>(args)?;
+            doctor(cfg, index_dir)
+        }).await
     }
 
     #[tool(
@@ -199,6 +212,7 @@ enum Collections {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 #[schemars(crate = "rmcp::schemars")]
 struct SearchArgs {
     /// Natural language or keyword query.
@@ -235,6 +249,7 @@ struct SearchArgs {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 #[schemars(crate = "rmcp::schemars")]
 struct GetArgs {
     /// Chunk ids from keen_search hits; duplicates collapse. Ids that do not exist are listed in `missing_ids`; if none exists the call fails with not_found.
@@ -257,6 +272,7 @@ struct GetArgs {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 #[schemars(crate = "rmcp::schemars")]
 struct MetadataArgs {
     #[schemars(required)]
@@ -264,6 +280,11 @@ struct MetadataArgs {
     /// Optional: only report this key.
     key: Option<String>,
 }
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(crate = "rmcp::schemars")]
+struct EmptyArgs {}
 
 /// The tool's `inputSchema`, generated from its argument struct.
 ///
@@ -274,7 +295,7 @@ struct MetadataArgs {
 /// per-argument schemas are reduced to the plain form: `"type": "integer"`.
 fn input_schema<T: JsonSchema + 'static>() -> Arc<JsonObject> {
     let mut schema = (*schema_for_input::<T>().expect("an argument struct is a JSON object schema")).clone();
-    if let Some(Value::Object(properties)) = schema.get_mut("properties") {
+    if let Value::Object(properties) = schema.entry("properties".to_owned()).or_insert_with(|| json!({})) {
         properties.values_mut().for_each(plain);
     }
     Arc::new(schema)

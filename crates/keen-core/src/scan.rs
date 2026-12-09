@@ -84,6 +84,9 @@ pub struct ScanReport {
     /// Unreadable directories, malformed ignore-file lines and the like. The
     /// affected paths are missing from `files`, so callers should surface them.
     pub warnings: Vec<String>,
+    /// A walk error makes absence inconclusive. Keep ignore-rule parse warnings
+    /// separate because the walk still visits every reachable directory.
+    pub(crate) walk_error: Option<String>,
     /// Markdown files that an ignore file inside the root excluded.
     ///
     /// Only populated when the root actually holds a `.gitignore`, `.ignore` or
@@ -132,6 +135,10 @@ pub fn scan(root: &Path, opts: &ScanOptions) -> Vec<ScannedFile> {
 /// have seen the whole vault, otherwise a missing file would look like a
 /// deletion.
 pub fn scan_report(root: &Path, opts: &ScanOptions) -> ScanReport {
+    scan_report_in(root, opts, None)
+}
+
+fn scan_report_in(root: &Path, opts: &ScanOptions, subtree: Option<PathBuf>) -> ScanReport {
     let mut report = ScanReport::default();
     // The old walker applied the SKIP_DIRS test to the root too, so a root that
     // is itself named e.g. `target` yielded nothing. Kept as is.
@@ -140,6 +147,7 @@ pub fn scan_report(root: &Path, opts: &ScanOptions) -> ScanReport {
     }
 
     let mut builder = WalkBuilder::new(root);
+    let whole_root = subtree.is_none();
     builder
         .follow_links(false)
         // The old scanner indexed dot-files and dot-directories (bar SKIP_DIRS).
@@ -151,8 +159,13 @@ pub fn scan_report(root: &Path, opts: &ScanOptions) -> ScanReport {
         .require_git(false)
         .ignore(opts.respect_ignore)
         .git_ignore(opts.respect_ignore)
-        .filter_entry(|e| {
-            !e.file_type().is_some_and(|t| t.is_dir()) || !is_skip_dir_name(e.file_name())
+        .filter_entry(move |e| {
+            let path = e.path();
+            let is_dir = e.file_type().is_some_and(|t| t.is_dir());
+            (!is_dir || !is_skip_dir_name(e.file_name()))
+                && subtree.as_ref().is_none_or(|base| {
+                    path.starts_with(base) || (is_dir && base.starts_with(path))
+                })
         });
     if opts.respect_ignore {
         builder.add_custom_ignore_filename(KEENIGNORE);
@@ -174,6 +187,7 @@ pub fn scan_report(root: &Path, opts: &ScanOptions) -> ScanReport {
     enum Found {
         File(ScannedFile),
         Warning(String),
+        WalkError(String),
     }
     let (tx, rx) = mpsc::channel();
     builder.build_parallel().run(|| {
@@ -186,7 +200,7 @@ pub fn scan_report(root: &Path, opts: &ScanOptions) -> ScanReport {
                     e.error().map(|w| Found::Warning(w.to_string())),
                     accept(root, opts, &e).map(Found::File),
                 ],
-                Err(e) => [Some(Found::Warning(e.to_string())), None],
+                Err(e) => [Some(Found::WalkError(e.to_string())), None],
             };
             for f in found.into_iter().flatten() {
                 if tx.send(f).is_err() {
@@ -202,10 +216,14 @@ pub fn scan_report(root: &Path, opts: &ScanOptions) -> ScanReport {
         match found {
             Found::File(f) => report.files.push(f),
             Found::Warning(w) => report.warnings.push(w),
+            Found::WalkError(w) => {
+                report.walk_error.get_or_insert_with(|| w.clone());
+                report.warnings.push(w);
+            }
         }
     }
 
-    if opts.respect_ignore && has_ignore_file(root) {
+    if whole_root && opts.respect_ignore && has_ignore_file(root) {
         report.ignored = ignored_markdown(root, opts, &report.files);
     }
     if opts.latest_release_only {
@@ -329,21 +347,18 @@ pub fn validate_target_file(
         }
     }
     if opts.latest_release_only {
-        if let Some(idx) = rel.find("/releases/") {
-            let base = &rel[..idx];
-            let tail = &rel[idx + "/releases/".len()..];
-            let version = tail.split('/').next().unwrap_or("");
+        if let Some((base, version)) = release_parts(rel) {
+            // Keep the collection root for relative filters and ancestor ignore
+            // rules. Only the release subtree is needed to select a version.
             let releases_dir = root.join(base).join("releases");
-            let mut sub_opts = opts.clone();
-            sub_opts.include_prefixes.clear();
-            sub_opts.exclude_prefixes.clear();
-            sub_opts.exclude_globs.clear();
-            sub_opts.latest_release_only = false;
-            let best = scan_report(&releases_dir, &sub_opts)
+            let report = scan_report_in(root, opts, Some(releases_dir));
+            if let Some(err) = report.walk_error {
+                bail!("incomplete release scan: {err}");
+            }
+            let best = report
                 .files
-                .into_iter()
-                .filter_map(|f| f.rel.split('/').next().map(|s| s.to_string()))
-                .max_by(|a, b| version_key(a).cmp(&version_key(b)));
+                .iter()
+                .find_map(|f| release_parts(&f.rel).map(|(_, version)| version));
             if let Some(best) = best {
                 if version != best {
                     bail!(
@@ -381,6 +396,15 @@ fn accept(root: &Path, opts: &ScanOptions, entry: &ignore::DirEntry) -> Option<S
     })
 }
 
+/// The release area may be at the collection root or inside a library.
+fn release_parts(rel: &str) -> Option<(&str, &str)> {
+    let (base, rest) = rel.strip_prefix("releases/")
+        .map(|rest| ("", rest))
+        .or_else(|| rel.split_once("/releases/"))?;
+    let (version, _) = rest.split_once('/')?;
+    Some((base, version))
+}
+
 /// Under any `.../releases/<version>/...`, keep only the highest version.
 ///
 /// The three book libraries stage every released version side by side
@@ -393,22 +417,18 @@ fn keep_latest_releases(files: Vec<ScannedFile>) -> Vec<ScannedFile> {
     let mut passthrough = Vec::new();
 
     for f in files {
-        let rel = f.rel.clone();
-        let Some(idx) = rel.find("/releases/") else {
+        let Some((base, version)) = release_parts(&f.rel) else {
             passthrough.push(f);
             continue;
         };
-        let base = rel[..idx].to_string();
-        let tail = &rel[idx + "/releases/".len()..];
-        let version = tail.split('/').next().unwrap_or("").to_string();
-        by_root.entry(base).or_default().push((version, f));
+        by_root.entry(base.to_string()).or_default().push((version.to_string(), f));
     }
 
     for (_, mut entries) in by_root {
         let best = entries
             .iter()
             .map(|(v, _)| v.clone())
-            .max_by(|a, b| version_key(a).cmp(&version_key(b)));
+            .max_by(|a, b| version_key(a).cmp(&version_key(b)).then_with(|| a.cmp(b)));
         let Some(best) = best else { continue };
         for (v, f) in entries.drain(..) {
             if v == best {
@@ -544,14 +564,43 @@ mod tests {
                 ("lib/releases/v2.0.2/book.md", ""),
                 ("lib/releases/v2.0.10/book.md", ""),
                 ("lib/readme.md", ""),
+                ("releases/v1.0.1/book.md", ""),
+                ("releases/v1.0.10/book.md", ""),
+                ("releases/readme.md", ""),
             ],
         );
+        let opts = ScanOptions::default();
         assert_eq!(
-            scan_rels(&root, &ScanOptions::default()),
-            ["lib/readme.md", "lib/releases/v2.0.10/book.md"]
+            scan_rels(&root, &opts),
+            ["lib/readme.md", "lib/releases/v2.0.10/book.md", "releases/readme.md", "releases/v1.0.10/book.md"]
         );
+        let old = "releases/v1.0.1/book.md";
+        let err = validate_target_file(&root, &root.join(old), old, &opts, "wiki").unwrap_err();
+        assert!(err.to_string().contains("older release `v1.0.1`"), "{err}");
+        let current = "releases/v1.0.10/book.md";
+        validate_target_file(&root, &root.join(current), current, &opts, "wiki").unwrap();
         let all = ScanOptions { latest_release_only: false, ..ScanOptions::default() };
-        assert_eq!(scan_rels(&root, &all).len(), 4);
+        assert_eq!(scan_rels(&root, &all).len(), 7);
+    }
+
+    #[test]
+    fn targeted_release_selection_respects_collection_filters() {
+        let old = "releases/v1.2.0/book.md";
+        let new = "releases/v1.10.0/book.md";
+        let root = tree("scoped-release", &[(old, ""), (new, "")]);
+        let cases = [
+            ScanOptions { include_prefixes: vec!["releases/v1.2.0/".into()], ..Default::default() },
+            ScanOptions { exclude_globs: vec!["releases/v1.10.0/".into()], ..Default::default() },
+        ];
+        for opts in cases {
+            assert_eq!(scan_rels(&root, &opts), [old]);
+            validate_target_file(&root, &root.join(old), old, &opts, "wiki").unwrap();
+        }
+
+        fs::write(root.join(".keenignore"), "releases/v1.10.0/\n").unwrap();
+        let opts = ScanOptions::default();
+        assert_eq!(scan_rels(&root, &opts), [old]);
+        validate_target_file(&root, &root.join(old), old, &opts, "wiki").unwrap();
     }
 
     #[test]

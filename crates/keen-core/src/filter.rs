@@ -57,16 +57,20 @@ impl CompiledFilter {
 }
 
 pub fn compile(input: &str, alias: &str) -> Result<Option<CompiledFilter>> {
-    let input = input.trim();
-    if input.is_empty() {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
         return Ok(None);
     }
-    if input.len() > 2048 {
+    if trimmed.len() > 2048 {
         bail!("filter too long (max 2048 chars)");
     }
+    // Retain caller byte offsets while keeping surrounding Unicode whitespace
+    // outside the filter grammar.
+    let start = input.len() - input.trim_start().len();
     let mut p = Parser {
         src: input.as_bytes(),
-        pos: 0,
+        pos: start,
+        significant_end: start + trimmed.len(),
         alias: alias.to_string(),
         args: Vec::new(),
         depth: 0,
@@ -87,6 +91,7 @@ const MAX_FILTER_DEPTH: usize = 64;
 struct Parser<'a> {
     src: &'a [u8],
     pos: usize,
+    significant_end: usize,
     alias: String,
     args: Vec<Value>,
     depth: usize,
@@ -94,8 +99,11 @@ struct Parser<'a> {
 
 impl<'a> Parser<'a> {
     fn skip_ws(&mut self) {
-        while self.pos < self.src.len() && self.src[self.pos].is_ascii_whitespace() {
+        while self.pos < self.significant_end && self.src[self.pos].is_ascii_whitespace() {
             self.pos += 1;
+        }
+        if self.pos == self.significant_end {
+            self.pos = self.src.len();
         }
     }
 
@@ -216,6 +224,18 @@ impl<'a> Parser<'a> {
             }
         }
         let word = self.read_ident()?.to_ascii_lowercase();
+        if word.is_empty() {
+            let start = self.pos;
+            let rest = std::str::from_utf8(&self.src[start..])?;
+            if rest.is_empty() {
+                bail!("expected an operator at byte {start}");
+            }
+            let len = rest.char_indices().skip(1)
+                .find(|&(_, c)| c.is_whitespace() || c.is_alphanumeric() || matches!(c, '\'' | '"'))
+                .map_or(rest.len(), |(i, _)| i);
+            self.pos += len;
+            bail!("unknown operator `{}`", &rest[..len]);
+        }
         match word.as_str() {
             "contains" => Ok("LIKE_CONTAINS"),
             "startswith" => Ok("LIKE_PREFIX"),
@@ -257,7 +277,7 @@ impl<'a> Parser<'a> {
             return Ok(v);
         }
         let start = self.pos;
-        while self.pos < self.src.len() {
+        while self.pos < self.significant_end {
             let c = self.src[self.pos] as char;
             if c.is_ascii_whitespace() || c == '&' || c == '|' || c == ')' {
                 break;
@@ -357,6 +377,13 @@ impl<'a> Parser<'a> {
         };
         self.args.push(Value::Text(bound));
         let n = self.args.len();
+        if let ("!=", Target::Extra(key)) = (sql_op, &t) {
+            // Another unequal value cannot hide a match in this multi-valued
+            // field. Still require a comparable value, like scalar inequality.
+            let unequal = self.predicate(Target::Extra(*key), |v| format!("{v} != ?{n}"));
+            let equal = self.predicate(Target::Extra(*key), |v| format!("{v} = ?{n}"));
+            return Ok(format!("({unequal} AND NOT {equal})"));
+        }
         let escape = if sql_op == "LIKE" { " ESCAPE '\\'" } else { "" };
         Ok(self.predicate(t, |v| format!("{v} {sql_op} ?{n}{escape}")))
     }
@@ -498,6 +525,29 @@ mod tests {
     }
 
     #[test]
+    fn extra_field_inequality_requires_a_value_and_rejects_any_equal_value() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let f = compile("aliases != 'Nordlicht'", "c").unwrap().unwrap();
+        let sql = format!("SELECT {} FROM (SELECT ?1 AS meta_json) c", f.sql_at(1));
+        let mut stmt = conn.prepare(&sql).unwrap();
+        for (extra, expected) in [
+            (r#"[["aliases", "Nordlicht"], ["aliases", "Lights"]]"#, false),
+            (r#"[["aliases", "Lights"], ["aliases", "Aurora"]]"#, true),
+            (r#"[["aliases", "Nordlicht"]]"#, false),
+            (r#"[["other", "Lights"]]"#, false),
+            (r#"[["aliases", null]]"#, false),
+            (r#"[["aliases", null], ["aliases", "Lights"]]"#, true),
+        ] {
+            let mut args = vec![Value::Text(format!(r#"{{"extra": {extra}}}"#))];
+            args.extend_from_slice(&f.args);
+            let actual: bool = stmt
+                .query_row(rusqlite::params_from_iter(&args), |r| r.get(0))
+                .unwrap();
+            assert_eq!(actual, expected, "{extra}");
+        }
+    }
+
+    #[test]
     fn title_comes_from_docs_not_a_missing_chunks_column() {
         let s = sql_of("title contains '现金'");
         assert!(s.contains("FROM docs d"), "{s}");
@@ -508,6 +558,30 @@ mod tests {
     fn multibyte_field_names_survive() {
         let c = compile("作者 == '张三'", "c").unwrap().unwrap();
         assert!(c.args.iter().any(|a| matches!(a, Value::Text(t) if t == "作者")), "{:?}", c.args);
+    }
+
+    #[test]
+    fn malformed_operators_name_the_symbol_or_missing_position() {
+        for (expression, expected) in [
+            ("status ~ 'active'", "unknown operator `~`"),
+            ("status='active'", "unknown operator `=`"),
+            ("status =~active", "unknown operator `=~`"),
+            ("作者 ≈ 张三", "unknown operator `≈`"),
+            ("status  ", "expected an operator at byte 8"),
+            ("\u{3000}status  ", "expected an operator at byte 11"),
+        ] {
+            let err = compile(expression, "c").unwrap_err();
+            assert!(err.to_string().contains(expected), "{expression:?}: {err:#}");
+        }
+    }
+
+    #[test]
+    fn surrounding_unicode_whitespace_stays_outside_filter_values() {
+        let bare = compile("status == stable", "c").unwrap().unwrap();
+        let padded = compile("\u{3000}status == stable\u{3000}", "c").unwrap().unwrap();
+        assert_eq!(padded.sql, bare.sql);
+        assert_eq!(padded.args, bare.args);
+        assert!(compile("\u{3000}", "c").unwrap().is_none());
     }
 
     /// End to end against a real collection: every field family must narrow

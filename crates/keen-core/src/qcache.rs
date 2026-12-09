@@ -122,10 +122,18 @@ impl QueryCache {
             )
             .ok();
         let (blob, stored_dims, last_used) = row?;
-        // A dimension mismatch means the entry belongs to another profile that
-        // somehow produced the same key; ignore rather than misread.
-        if stored_dims as usize != dims {
-            let _ = self.conn.execute("DELETE FROM query_cache WHERE k = ?1", [key]);
+        let vector = crate::vector::blob_to_f32(&blob);
+        // The cache can contain a malformed reply written by an older keen.
+        // Match the blob so this delete can't discard a concurrent repair.
+        if stored_dims as usize != dims
+            || !blob.len().is_multiple_of(size_of::<f32>())
+            || (dims != 0 && vector.len() != dims)
+            || !crate::provider::valid_embedding(&vector)
+        {
+            let _ = self.conn.execute(
+                "DELETE FROM query_cache WHERE k = ?1 AND dims = ?2 AND v = ?3",
+                params![key, stored_dims, blob],
+            );
             return None;
         }
         if let Ok((count, max_tick)) = self.conn.query_row(
@@ -137,36 +145,25 @@ impl QueryCache {
             let min_age = (self.max_entries / 4).max(1) as i64;
             if count as usize >= self.max_entries / 2 && age >= min_age {
                 let _ = self.conn.execute(
-                    "UPDATE query_cache SET hits = hits + 1, last_used = ?2 WHERE k = ?1",
-                    params![key, max_tick + 1],
+                    "UPDATE query_cache SET hits = hits + 1,
+                     last_used = (SELECT COALESCE(MAX(last_used), 0) + 1 FROM query_cache) WHERE k = ?1",
+                    [key],
                 );
             }
         }
-        Some(crate::vector::blob_to_f32(&blob))
+        Some(vector)
     }
 
     pub fn put(&self, key: &str, dims: usize, vector: &[f32]) -> Result<()> {
-        let tick = self.next_tick()?;
+        // Advance the LRU tick inside the write so concurrent users can't tie.
         self.conn.execute(
             "INSERT INTO query_cache(k, v, dims, hits, created_at, last_used)
-             VALUES(?1, ?2, ?3, 0, ?4, ?5)
+             VALUES(?1, ?2, ?3, 0, ?4, (SELECT COALESCE(MAX(last_used), 0) + 1 FROM query_cache))
              ON CONFLICT(k) DO UPDATE SET v = excluded.v, dims = excluded.dims, last_used = excluded.last_used",
-            params![key, crate::vector::f32_blob(vector), dims as i64, now_secs(), tick],
+            params![key, crate::vector::f32_blob(vector), dims as i64, now_secs()],
         )?;
         self.evict_if_needed()?;
         Ok(())
-    }
-
-    /// A strictly increasing counter for LRU ordering.
-    ///
-    /// Wall-clock seconds are not enough: a batch of writes inside one second
-    /// produces ties, and ties make eviction arbitrary — which means a "warm"
-    /// entry can be dropped while a cold one survives.
-    fn next_tick(&self) -> Result<i64> {
-        let max: i64 = self
-            .conn
-            .query_row("SELECT COALESCE(MAX(last_used), 0) FROM query_cache", [], |r| r.get(0))?;
-        Ok(max + 1)
     }
 
     /// Drop least-recently-used rows until the table is within budget.
@@ -220,11 +217,35 @@ mod tests {
     fn roundtrip_hit_and_miss() {
         let p = tmp("rt");
         let c = QueryCache::open(&p, 16).unwrap();
-        let k = key("openai-compatible", "http://x/v1/embeddings", "m", 8, None, "现金流");
-        assert!(c.get(&k, 8).is_none(), "cold cache must miss");
-        c.put(&k, 8, &[0.1, 0.2, 0.3]).unwrap();
-        assert_eq!(c.get(&k, 8).unwrap(), vec![0.1f32, 0.2, 0.3]);
-        assert_eq!(c.len(), 1);
+        for dims in [0, 3] {
+            let k = key("openai-compatible", "http://x/v1/embeddings", "m", dims, None, "现金流");
+            assert!(c.get(&k, dims).is_none(), "cold cache must miss");
+            c.put(&k, dims, &[0.1, 0.2, 0.3]).unwrap();
+            assert_eq!(c.get(&k, dims).unwrap(), vec![0.1f32, 0.2, 0.3]);
+        }
+        assert_eq!(c.len(), 2);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn provider_numeric_invalidates_malformed_cached_vectors() {
+        let p = tmp("malformed");
+        let c = QueryCache::open(&p, 16).unwrap();
+        for mut blob in [
+            crate::vector::f32_blob(&[1.0; 7]),
+            crate::vector::f32_blob(&[0.0; 8]),
+            crate::vector::f32_blob(&[f32::INFINITY; 8]),
+            crate::vector::f32_blob(&[1.0e20; 8]),
+        ] {
+            c.put("q", 8, &[1.0; 8]).unwrap();
+            c.conn.execute("UPDATE query_cache SET v = ?1 WHERE k = 'q'", [&blob]).unwrap();
+            assert!(c.get("q", 8).is_none(), "invalid entry was reused");
+            assert!(c.is_empty(), "invalid entry was retained");
+            blob.push(1);
+            c.put("q", 0, &[1.0; 8]).unwrap();
+            c.conn.execute("UPDATE query_cache SET v = ?1 WHERE k = 'q'", [&blob]).unwrap();
+            assert!(c.get("q", 0).is_none(), "partial float was reused with unknown dimensions");
+        }
         let _ = std::fs::remove_file(&p);
     }
 

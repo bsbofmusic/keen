@@ -2,8 +2,8 @@
 
 A pure-Rust, single-binary, **read-only** hybrid retrieval blade over a local
 Markdown vault: SQLite FTS5 BM25F for exact wording, sqlite-vec for meaning, an
-optional reranker, fused into one comparable score. No server, no daemon, no
-SQLite file per collection, read-only to everything but `index`.
+optional reranker, fused into one comparable score. There is no server or daemon.
+Each collection has one SQLite file for its derived index.
 
 ## Why the Chinese fix matters
 
@@ -61,7 +61,7 @@ interpreter, no shared libraries), built and smoke-tested on Ubuntu, Debian,
 Rocky and Alpine by `.github/workflows/release.yml`:
 
 ```bash
-v=v0.4.4; base=https://github.com/bsbofmusic/keen/releases/download/$v
+v=v0.4.5; base=https://github.com/bsbofmusic/keen/releases/download/$v
 curl -fsSLO $base/keen-linux-x86_64 -fsSLO $base/keen-linux-x86_64.sha256
 sha256sum -c keen-linux-x86_64.sha256 && install -m 0755 keen-linux-x86_64 ~/.local/bin/keen
 ```
@@ -172,9 +172,10 @@ not the whole read budget; a query never waits longer than
 
 ## CLI
 
-Seven verbs, all JSON on stdout, all flags `--kebab-case`.
+Nine verbs, all JSON on stdout, all flags `--kebab-case`.
 
 ```bash
+keen init   --path ~/notes                # write an initial offline config
 keen index  --collection wiki            # full incremental pass
 keen index  --collection wiki --path concepts/现金流.md [--force]  # targeted single-file refresh / forced rebuild
 keen search --query "现金流 时间序列" --limit 5 --explain
@@ -189,6 +190,7 @@ keen get    --path concepts/现金流.md --from-line 30 --max-lines 40   # exact
 keen status                              # effective switches + per-collection counts
 keen doctor --smoke-query "已知短语"
 keen miss   --query "…" --path concepts/现金流.md   # why did this note not come back?
+keen prune                               # list orphaned index files
 keen mcp                                 # stdio MCP server
 ```
 
@@ -293,7 +295,7 @@ after.
 
 ## MCP
 
-stdio, five tools, every one `readOnlyHint: true`. Gateway route `/mcp/keen`.
+Stdio, five tools, every one `readOnlyHint: true`.
 
 | tool | purpose |
 |---|---|
@@ -310,7 +312,7 @@ second text item holding only `notes: …`, so a client that rendered the last
 content block showed the notes and looked as if the hits had been lost.
 Tool-level failures set `isError: true` with `{"ok": false, "error": …}`: an
 unknown collection, a path that is not indexed, a missing `collection` on
-`keen_metadata`, and any argument of the wrong type or outside the schema range
+`keen_metadata`, and any unknown argument or value outside its schema
 (`invalid params: …`). Protocol errors stay JSON-RPC errors: unknown tool
 `-32602`, a non-object or batch request `-32600`. A line that is not valid JSON
 cannot carry an id, so `rmcp` drops it without a reply (v0.1.2 answered
@@ -403,7 +405,7 @@ text, so the first `index` run after switching re-embeds that collection. Measur
 on this corpus: `markdown` reuses only 7–17 % of stored chunk hashes; the whole
 457k-chunk corpus would cost ~94 M characters (~66 M tokens, ~37k embedding calls
 at batch 10), and `wiki` + `brain` alone ~1.3 M characters (~575 calls). The
-`max_pending` guard (below) stops the pass and reports the backlog before anything
+`embed_limit` guard (below) stops the pass and reports the backlog before anything
 is sent, so the spend is always visible first. There is no evidence yet that
 `markdown` retrieves better; treat it as an experiment to A/B test, not an upgrade.
 

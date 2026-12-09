@@ -1,12 +1,14 @@
 //! `keen` command line interface.
 //!
-//! Seven verbs, and no others:
-//!   index   build/refresh the derived index (the only writer)
+//! Nine verbs:
+//!   init    create the initial config
+//!   index   build/refresh the derived index
 //!   search  query
 //!   get     fetch chunk text by id or by path
 //!   status  per-collection snapshot
 //!   doctor  health probe + optional smoke query
 //!   miss    explain why a note is not returned for a query
+//!   prune   list or remove orphaned indexes
 //!   mcp     stdio MCP server
 //!
 //! plus `version` / `--version` / `-V` and `help` / `--help` / `-h`.
@@ -64,7 +66,7 @@ struct Cli {
 enum Command {
     /// Generate a ready-to-run full-blood config file for a Markdown directory
     Init(InitArgs),
-    /// Build or refresh the derived index (the only command that writes)
+    /// Build or refresh the derived index
     Index(IndexArgs),
     /// Search the indexed collections
     Search(SearchArgs),
@@ -262,7 +264,7 @@ struct GetArgs {
 
 #[derive(Args, Debug)]
 struct DoctorArgs {
-    /// Also run this query and require at least one hit
+    /// Also run this query without the cache or background refresh, requiring at least one hit
     #[arg(long, value_name = "TEXT", allow_hyphen_values = true, value_parser = text_value)]
     smoke_query: Option<String>,
     #[command(flatten)]
@@ -723,9 +725,7 @@ fn cmd_index(args: IndexArgs) -> Result<()> {
         return Ok(());
     }
 
-    // A run that could not index some documents is not a success: `ok: true`
-    // with `errors > 0` is a trap for `jq .ok` automations, which would miss
-    // `failed_documents` entirely. Partial results are still printed in full.
+    // Print partial results in full, then point stderr to the relevant details.
     let errors: usize = reports.iter().map(|r| r["errors"].as_u64().unwrap_or(0) as usize).sum();
     let ok = errors == 0;
     // The detached child has no console: its report would land in the parent's
@@ -737,7 +737,17 @@ fn cmd_index(args: IndexArgs) -> Result<()> {
         "reports": reports,
     }));
     if !ok {
-        bail!("index: {errors} document(s) could not be indexed; see reports[].failed_documents");
+        let failed_documents: usize = reports.iter()
+            .filter_map(|r| r["failed_documents"].as_array())
+            .map(Vec::len)
+            .sum();
+        if failed_documents == 0 {
+            bail!("index: {errors} error(s); see reports[].first_error and reports[].embed_skipped");
+        }
+        if errors > failed_documents {
+            bail!("index: {errors} error(s), including {failed_documents} failed document(s); see reports[].failed_documents, reports[].first_error and reports[].embed_skipped");
+        }
+        bail!("index: {failed_documents} document(s) could not be indexed; see reports[].failed_documents");
     }
     Ok(())
 }
@@ -849,7 +859,7 @@ fn sanitize_collection_name(raw: Option<&str>, dir: &std::path::Path) -> Result<
         {
             bail!("collection name `{explicit}` must be non-empty ASCII letters, digits, `-` or `_`");
         }
-        if trimmed == "all" {
+        if trimmed.eq_ignore_ascii_case("all") {
             bail!("collection name `all` is reserved; choose another name with --name");
         }
         return Ok(trimmed.to_string());
@@ -863,7 +873,7 @@ fn sanitize_collection_name(raw: Option<&str>, dir: &std::path::Path) -> Result<
         .collect::<String>()
         .trim_matches('-')
         .to_string();
-    Ok(if derived.is_empty() || derived == "all" {
+    Ok(if derived.is_empty() || derived.eq_ignore_ascii_case("all") {
         "notes".to_string()
     } else {
         derived
@@ -1012,34 +1022,42 @@ fn cmd_doctor(args: DoctorArgs) -> Result<()> {
 
     let mut smoke = Value::Null;
     if let Some(q) = args.smoke_query.as_deref() {
-        let engine = Engine::new(&cfg, index_dir.clone());
-        match engine.search(&SearchRequest {
+        let engine = Engine::new(&cfg, index_dir);
+        match engine.smoke_search(&SearchRequest {
             query: q,
             collections: Vec::new(),
             limit: 3,
             min_score: 0.0,
             filter: None,
             context_chunks: 0,
-            rerank: Some(false),
+            rerank: None,
             explain: false,
             lex_hints: Vec::new(),
-            // A smoke test is about the provider round trip, so it uses the
-            // configured mode and master switch rather than pinning them.
             mode: Default::default(),
             full_blood: None,
         }) {
             Ok(r) => {
+                let provider_errors: Vec<_> = r.notes.iter().filter(|note| {
+                    note.starts_with("vector_unavailable:") || note.starts_with("rerank_unavailable:")
+                }).map(String::as_str).collect();
+                let hits = r.hits.len();
+                let mut detail = format!("{hits} hits in {} ms", r.took_ms);
+                if !provider_errors.is_empty() {
+                    detail.push_str(": ");
+                    detail.push_str(&provider_errors.join(", "));
+                }
                 smoke = json!({
                     "query": q,
-                    "hits": r.hits.len(),
+                    "hits": hits,
                     "top_path": r.hits.first().map(|h| h.path.clone()),
                     "took_ms": r.took_ms,
                     "notes": r.notes,
                 });
                 checks.push(json!({
                     "component": "smoke",
-                    "ok": !r.hits.is_empty(),
-                    "detail": format!("{} hits in {} ms", r.hits.len(), r.took_ms),
+                    "ok": hits > 0,
+                    "degraded": hits > 0 && !provider_errors.is_empty(),
+                    "detail": detail,
                 }));
             }
             Err(err) => {
@@ -1523,12 +1541,12 @@ mod offline_tests {
         use std::path::Path;
         // Auto-derived `all` (including after sanitization) falls back to `notes`.
         assert_eq!(sanitize_collection_name(None, Path::new("/tmp/all")).unwrap(), "notes");
-        assert_eq!(sanitize_collection_name(None, Path::new("/tmp/---all---")).unwrap(), "notes");
+        assert_eq!(sanitize_collection_name(None, Path::new("/tmp/---ALL---")).unwrap(), "notes");
         assert_eq!(sanitize_collection_name(None, Path::new("/tmp/my notes")).unwrap(), "my-notes");
         assert_eq!(sanitize_collection_name(None, Path::new("/tmp/笔记")).unwrap(), "notes");
         assert_eq!(sanitize_collection_name(None, Path::new("/tmp/wiki_v2")).unwrap(), "wiki_v2");
         // Explicit `--name all` is rejected loudly.
-        for reserved in ["all", " all "] {
+        for reserved in ["all", " All ", "aLL"] {
             let err = format!("{:#}", sanitize_collection_name(Some(reserved), Path::new("/tmp/vault")).unwrap_err());
             assert!(err.contains("reserved"), "{reserved:?}: {err}");
         }

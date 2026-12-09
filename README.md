@@ -209,6 +209,14 @@ For full config reference, CJK tokenizer math, and architecture invariants, see 
 
 ## Changelog
 
+### v0.4.5
+
+- **Keep text around large inline images searchable.** Window chunking no longer drops text before a long line. Both chunking modes replace long inline base64 image payloads with `[omitted]` in the index and preserve source line numbers. Existing indexes are still compatible. To apply the fix to a note that was already indexed, run `keen index --collection <name> --path <relative-path> --force` for that note.
+- **Match quoted text as written.** Both retrieval arms check quoted phrases and quoted exclusions against the stored text. For example, `"C++"` no longer matches a note containing only `C`. A punctuation-only phrase needs an indexed word elsewhere in the query.
+- **Handle incomplete or invalid provider replies.** Keen rejects duplicate embedding positions, unusable vectors after dimension truncation, and incomplete or non-finite rerank scores. Search uses the available retrieval results. Malformed cached embeddings are replaced on the next successful request. `keen doctor --smoke-query` uses the effective retrieval settings, probes providers without the cache, and reports `degraded` when a provider fails but hits remain.
+- **Keep refreshes accurate.** Same-size edits within one second are detected, incomplete directory walks preserve the existing index, and root-level `releases/` follows the configured latest-version policy. The first refresh of an older index checks note hashes to fill the new timestamp field. Unchanged notes keep their chunks and embeddings.
+- **Tighten tool and filter behavior.** All five MCP tools reject unknown arguments. A multivalued metadata field matches `!=` only if it has a value and none equal the operand. `keen miss` names the exclusion that dropped the candidate, `keen get` bounds source reads, and filter errors identify the invalid operator. Setting only the rerank margin retains the default bypass, and `keen init` reserves `all` in any case.
+
 ### v0.4.4
 
 Public-repo hygiene, modular search pipeline decomposition, and stderr-free `keen-core`.

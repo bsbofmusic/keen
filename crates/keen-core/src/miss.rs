@@ -3,9 +3,8 @@
 //! "Why didn't it find my note?" has many possible answers, and guessing
 //! wastes hours. Every verdict here is read off [`Engine::search`] itself, so
 //! the report cannot disagree with what a search returns: this module has no
-//! candidate generation or scoring of its own. Only the two questions search
-//! cannot answer are asked with SQL: is the file indexed at all, and does the
-//! metadata filter admit it.
+//! candidate generation or scoring of its own. SQL checks index presence and
+//! metadata filters and reads the indexed fields used to name a matching exclusion.
 //!
 //! Three searches answer the rest, in pipeline order:
 //!
@@ -18,15 +17,20 @@
 //! - the *uncut* run is the real one with AutoCut off, run only when the file
 //!   cleared the floor but was not returned, to tell AutoCut apart from
 //!   pruning and the limit.
+//!
+//! If exclusions are present and the file is missing from the pool, repeat the
+//! pool run with just those clauses removed.
 
 use crate::config::Config;
 use crate::filter::{self, CompiledFilter};
 use crate::model::{Hit, SearchResponse};
+use crate::query::Operators;
 use crate::schema;
-use crate::search::{Engine, SearchRequest};
+use crate::search::{extract_tags_text, Engine, SearchRequest};
+use crate::tokenize::TokenizeOptions;
 use anyhow::{Context, Result};
 use rusqlite::types::Value;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 use std::collections::HashSet;
 use std::path::Path;
@@ -80,10 +84,10 @@ pub fn analyze(cfg: &Config, index_dir: &Path, req: &MissRequest<'_>) -> Result<
     let names = engine.resolve_collections(&req.collections)?;
     let compiled = filter::compile(req.filter.as_deref().unwrap_or(""), "c")?;
     let real_sw = crate::switches::Switches::resolve(cfg, None, crate::switches::Mode::Hybrid);
-    if real_sw.query_operators {
-        // Validate operator syntax up front so malformed queries fail the same
-        // way as `search` even when the target path is absent or filtered out.
-        crate::query::Operators::parse(req.query)?;
+    // Diagnose and validate operators only when the real search interprets them.
+    let ops = real_sw.query_operators.then(|| Operators::parse(req.query)).transpose()?;
+    if let Some(ops) = &ops {
+        ops.ensure_quote_anchor()?;
     }
     let mut t = Trace::new(req);
     let target = req.target_path;
@@ -172,8 +176,6 @@ pub fn analyze(cfg: &Config, index_dir: &Path, req: &MissRequest<'_>) -> Result<
             "No filter was given, so every indexed chunk is eligible.".into(),
         );
     }
-    drop(holders);
-
     // Pool run: real scoring, nothing pruned, no limit in effect.
     // Materialize the real effective switches first and drop `full_blood`, so
     // turning pruning/autocut off here actually takes effect while every other
@@ -187,14 +189,21 @@ pub fn analyze(cfg: &Config, index_dir: &Path, req: &MissRequest<'_>) -> Result<
     pool_cfg.search.mmr = false;
     pool_cfg.search.mmr_lambda = 1.0;
     let pool_engine = Engine::new(&pool_cfg, index_dir.to_path_buf());
-    let mut pool = pool_engine.search_no_sync(&search_request(req, &names, POOL_LIMIT, 0.0))?;
-    let fused = pool.routing.as_ref().map_or(0, |r| r.candidates);
-    if fused > POOL_LIMIT && fused > pool.hits.len() {
-        pool = pool_engine.search_no_sync(&search_request(req, &names, fused, 0.0))?;
-    }
+    let search_pool = |ops: Option<&Operators>| {
+        let mut request = search_request(req, &names, POOL_LIMIT, 0.0);
+        let pool = pool_engine.search_no_sync(&request, ops)?;
+        let fused = pool.routing.as_ref().map_or(0, |r| r.candidates);
+        if fused > POOL_LIMIT && fused > pool.hits.len() {
+            request.limit = fused;
+            pool_engine.search_no_sync(&request, ops)
+        } else {
+            Ok(pool)
+        }
+    };
+    let pool = search_pool(ops.as_ref())?;
 
     // Real run: the answer a caller gets.
-    let real = engine.search_no_sync(&search_request(req, &names, cfg.search.limit, cfg.search.min_score))?;
+    let real = engine.search_no_sync(&search_request(req, &names, cfg.search.limit, cfg.search.min_score), ops.as_ref())?;
     // Search names unreadable collections with the same notes as the presence
     // check above; keep one copy.
     for note in &real.notes {
@@ -212,6 +221,33 @@ pub fn analyze(cfg: &Config, index_dir: &Path, req: &MissRequest<'_>) -> Result<
         .filter(|(_, h)| is_target(h, target, &target_ids))
         .map(|(i, h)| (i + 1, h))
         .collect();
+
+    if let Some(ops) = ops.as_ref().filter(|ops| {
+        in_pool.is_empty() && returned.is_none()
+            && !(ops.excluded.is_empty() && ops.excluded_phrases.is_empty())
+    }) {
+        // Preserve the parsed text and phrases exactly. Reassembling the
+        // string could turn a literal hyphen adjoining a quote into an exclusion.
+        let mut positive = ops.clone();
+        positive.excluded.clear();
+        positive.excluded_phrases.clear();
+        let replay = search_pool(Some(&positive))?;
+        let tok_opts = TokenizeOptions { identifier_split: real_sw.identifier_split };
+        for hit in replay.hits.iter().filter(|h| is_target(h, target, &target_ids)) {
+            let Some((_, conn, _)) = holders.iter().find(|(name, _, _)| *name == hit.collection) else {
+                continue;
+            };
+            if let Some((term, quoted)) = matching_exclusion(conn, hit, ops, tok_opts)? {
+                let syntax = if quoted { format!("-\"{term}\"") } else { format!("-{term}") };
+                t.push("query_exclusion", false, None, None, format!(
+                    "A chunk of the file reached the candidate pool with exclusions removed. Exclusion `{syntax}` matches that chunk."
+                ));
+                return Ok(t.conclude(Some("query_exclusion"), returned, real_len));
+            }
+        }
+    }
+    drop(holders);
+
     let keyword_best = in_pool
         .iter()
         .filter_map(|(_, h)| {
@@ -376,7 +412,7 @@ pub fn analyze(cfg: &Config, index_dir: &Path, req: &MissRequest<'_>) -> Result<
         let mut uncut_cfg = materialize_switches(cfg, &real_sw);
         uncut_cfg.search.autocut_enabled = false;
         uncut_run = Engine::new(&uncut_cfg, index_dir.to_path_buf())
-            .search_no_sync(&search_request(req, &names, cfg.search.limit, floor))?;
+            .search_no_sync(&search_request(req, &names, cfg.search.limit, floor), ops.as_ref())?;
         &uncut_run
     } else {
         &real
@@ -562,6 +598,53 @@ fn chunk_ids_for_path(conn: &Connection, path: &str) -> Result<Vec<String>> {
     Ok(ids)
 }
 
+/// Use the same field matching as each arm that recalled this chunk. FTS5
+/// also folds diacritics, so the vector post-filter alone cannot explain every
+/// lexical exclusion.
+fn matching_exclusion<'a>(
+    conn: &Connection,
+    hit: &Hit,
+    ops: &'a Operators,
+    tok_opts: TokenizeOptions,
+) -> Result<Option<(&'a str, bool)>> {
+    let Some(scores) = &hit.score_breakdown else { return Ok(None) };
+    let fields = conn.query_row(
+        "SELECT c.id, c.path, COALESCE(d.title, ''), COALESCE(c.heading, ''), c.text, c.meta_json
+         FROM chunks c LEFT JOIN docs d ON d.path = c.path WHERE c.chunk_id = ?1",
+        [&hit.chunk_id],
+        |r| Ok((r.get::<_, i64>(0)?, [r.get::<_, String>(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?])),
+    ).optional()?;
+    let Some((rowid, [path, title, heading, text, meta_json])) = fields else { return Ok(None) };
+    let tags = extract_tags_text(&meta_json);
+    let fields = [path.as_str(), &title, &heading, &text, &tags];
+    for term in &ops.excluded {
+        if scores.vector_rank.is_some() {
+            let only = Operators { excluded: vec![term.clone()], ..Operators::default() };
+            if !only.accepts_fields(&fields, tok_opts) {
+                return Ok(Some((term, false)));
+            }
+        }
+        if scores.keyword_rank.is_some() {
+            if let Some(expr) = crate::lexical::exclusion_expr(std::slice::from_ref(term), tok_opts) {
+                let matched = conn.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM fts WHERE rowid = ?1 AND fts MATCH ?2)",
+                    (rowid, expr), |r| r.get::<_, bool>(0),
+                )?;
+                if matched {
+                    return Ok(Some((term, false)));
+                }
+            }
+        }
+    }
+    for phrase in &ops.excluded_phrases {
+        let only = Operators { excluded_phrases: vec![phrase.clone()], ..Operators::default() };
+        if !only.accepts_fields(&fields, tok_opts) {
+            return Ok(Some((phrase, true)));
+        }
+    }
+    Ok(None)
+}
+
 /// Chunks of `path` the filter admits. The statement binds the path as `?1`,
 /// so the fragment's placeholders are shifted past it.
 fn count_filter_matches(conn: &Connection, path: &str, f: &CompiledFilter) -> Result<i64> {
@@ -593,7 +676,7 @@ mod tests {
         fs::create_dir_all(&vault).unwrap();
         fs::write(
             vault.join("a.md"),
-            "---\nstatus: stable\n---\n# 现金流\n\n现金流是资金流入与流出的时间序列。\n",
+            "---\nstatus: stable\ntags: [internal-draft, café]\n---\n# 现金流\n\n现金流是资金流入与流出的时间序列。\n",
         )
         .unwrap();
         fs::write(vault.join("b.md"), "# 检索底座\n\n第二大脑的检索底座切换记录。\n").unwrap();
@@ -762,6 +845,40 @@ include_by_default = true
         )
         .unwrap_err();
         assert!(format!("{err:#}").contains("nosuch"), "{err:#}");
+    }
+
+    #[test]
+    fn exclusion_trace_replays_the_positive_query_and_names_the_blocking_term() {
+        let (root, idx, vault) = build("exclusion");
+        let mut cfg = config(&vault, "");
+        let ask = |cfg: &Config, query: &str, path: &str| {
+            analyze(cfg, &idx, &MissRequest {
+                query, target_path: path, collections: vec![], filter: None,
+            }).unwrap()
+        };
+        for (query, term) in [
+            ("现金流 -irrelevant -draft", "-draft"),
+            ("现金流 -cafe", "-cafe"),
+            (r#"现金流 -"café""#, "-\"café\""),
+            (r#""现金流"-时间序列 -"资金流入 与 流出""#, "-\"资金流入 与 流出\""),
+        ] {
+            let r = ask(&cfg, query, "a.md");
+            assert!(!r.found, "{r:#?}");
+            assert_eq!(r.dropped_at.as_deref(), Some("query_exclusion"), "{r:#?}");
+            let exclusion = stage(&r, "query_exclusion");
+            assert!(!exclusion.survived && exclusion.detail.contains(term), "{r:#?}");
+            assert!(!exclusion.detail.contains("irrelevant"), "{r:#?}");
+        }
+        let accent = ask(&cfg, r#"现金流 -"cafe""#, "a.md");
+        assert!(accent.found, "{accent:#?}");
+        let r = ask(&cfg, r#""不存在的短语" -draft"#, "a.md");
+        assert_eq!(r.dropped_at.as_deref(), Some("rrf_fusion"), "{r:#?}");
+
+        cfg.search.full_blood = false;
+        cfg.search.query_operators = false;
+        let r = ask(&cfg, "现金流 -draft", "a.md");
+        assert!(r.stages.iter().all(|s| s.stage != "query_exclusion"), "{r:#?}");
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

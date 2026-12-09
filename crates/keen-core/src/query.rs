@@ -11,11 +11,9 @@
 //!   product that shares a word with an unrelated project): the keyword arm
 //!   over-fetches those and one exclusion removes the whole cluster.
 //!
-//! Both are applied twice, on purpose: inside the FTS expression (so the index
-//! does the work and the candidate window is not wasted on rows that will be
-//! dropped) *and* as a post-filter on the vector arm's candidates (which never go
-//! through FTS at all). A constraint that only one arm honours would make the
-//! fused answer depend on which arm happened to find the chunk.
+//! FTS narrows the lexical candidates, then both arms verify quotes against the
+//! stored fields. Punctuation and identifier boundaries cannot be recovered
+//! from the normalized FTS tokens.
 //!
 //! Parsing is total: every input either produces [`Operators`] or an error naming
 //! the byte offset. An unterminated quote is an error rather than a silent
@@ -41,6 +39,8 @@ pub struct Operators {
     pub phrases: Vec<String>,
     /// Terms a hit must not contain, lowercased for comparison.
     pub excluded: Vec<String>,
+    /// Quoted exclusions require the same raw match as positive phrases.
+    pub excluded_phrases: Vec<String>,
     /// `true` when the input used operator syntax that could not be applied
     /// because nothing would remain to rank on (a query that is only `-terms`).
     /// The whole input is then literal text, and the caller can say so.
@@ -53,6 +53,7 @@ impl Operators {
         let mut text = String::new();
         let mut phrases: Vec<String> = Vec::new();
         let mut excluded: Vec<String> = Vec::new();
+        let mut excluded_phrases: Vec<String> = Vec::new();
 
         let mut i = 0;
         let mut at_token_start = true;
@@ -93,6 +94,7 @@ impl Operators {
                     // `-foo bar` excludes `foo` and keeps `bar`.
                     i += ch.len_utf8();
                     let mut term = String::new();
+                    let mut quoted = false;
                     while i < query.len() {
                         let inner = query[i..].chars().next().unwrap();
                         if inner.is_whitespace() {
@@ -100,6 +102,7 @@ impl Operators {
                         }
                         if inner == '"' {
                             // `-"exact phrase"`: exclude a whole phrase.
+                            quoted = true;
                             let start = i;
                             i += inner.len_utf8();
                             let mut p = String::new();
@@ -134,9 +137,16 @@ impl Operators {
                         at_token_start = false;
                         continue;
                     }
-                    let lower = term.to_lowercase();
-                    if !excluded.contains(&lower) {
-                        excluded.push(lower);
+                    if quoted {
+                        let folded = fold_quote(term);
+                        if !excluded_phrases.iter().any(|p| fold_quote(p) == folded) {
+                            excluded_phrases.push(term.to_string());
+                        }
+                    } else {
+                        let lower = term.to_lowercase();
+                        if !excluded.contains(&lower) {
+                            excluded.push(lower);
+                        }
                     }
                     at_token_start = true;
                 }
@@ -148,16 +158,16 @@ impl Operators {
             }
         }
 
-        if excluded.len() > MAX_EXCLUSIONS {
+        let exclusions = excluded.len() + excluded_phrases.len();
+        if exclusions > MAX_EXCLUSIONS {
             anyhow::bail!(
-                "at most {MAX_EXCLUSIONS} exclusions are allowed, got {}",
-                excluded.len()
+                "at most {MAX_EXCLUSIONS} exclusions are allowed, got {exclusions}",
             );
         }
 
         let text = collapse_spaces(&text);
         if text.is_empty() && phrases.is_empty() {
-            if excluded.is_empty() {
+            if exclusions == 0 {
                 anyhow::bail!("query is empty");
             }
             // A query that is *only* exclusions (`-draft`) has nothing to rank
@@ -170,12 +180,11 @@ impl Operators {
             // was seen and deliberately not applied.
             return Ok(Operators {
                 text: collapse_spaces(query),
-                phrases: Vec::new(),
-                excluded: Vec::new(),
                 operator_fallback: true,
+                ..Self::default()
             });
         }
-        Ok(Operators { text, phrases, excluded, operator_fallback: false })
+        Ok(Operators { text, phrases, excluded, excluded_phrases, operator_fallback: false })
     }
 
     /// Treat the whole input as literal text: no operator interpretation.
@@ -186,16 +195,27 @@ impl Operators {
     pub fn literal(query: &str) -> Self {
         Operators {
             text: collapse_spaces(query),
-            phrases: Vec::new(),
-            excluded: Vec::new(),
-            operator_fallback: false,
+            ..Self::default()
         }
     }
 
     /// True when the query carries no operator at all, so callers can take the
     /// cheap path.
     pub fn is_plain(&self) -> bool {
-        self.phrases.is_empty() && self.excluded.is_empty()
+        !self.has_quotes() && self.excluded.is_empty()
+    }
+
+    pub(crate) fn has_quotes(&self) -> bool {
+        !self.phrases.is_empty() || !self.excluded_phrases.is_empty()
+    }
+
+    pub(crate) fn ensure_quote_anchor(&self) -> Result<()> {
+        if self.has_quotes()
+            && !std::iter::once(&self.text).chain(&self.phrases).any(|s| has_indexable_text(s))
+        {
+            anyhow::bail!("quoted search needs an indexed word or character; add a search term or use a literal text search");
+        }
+        Ok(())
     }
 
     /// Everything the arms should match on, for snippet term selection.
@@ -212,10 +232,7 @@ impl Operators {
 
     /// Would `text` satisfy this query's operator clauses?
     ///
-    /// Uses the same tokenizer as FTS5 (`crate::tokenize::index_text_with`) so
-    /// the vector arm's post-filter agrees with BM25F on case folding, line-wrapped
-    /// phrases (`"cash flow"` matching `"cash\nflow"`), and ASCII word boundaries
-    /// (`-go` does not reject `"good"`).
+    /// Unquoted exclusions keep their existing token matching.
     pub fn accepts(&self, text: &str) -> bool {
         self.accepts_fields(&[text], crate::tokenize::TokenizeOptions::default())
     }
@@ -230,7 +247,11 @@ impl Operators {
         fields: &[&str],
         opts: crate::tokenize::TokenizeOptions,
     ) -> bool {
-        if self.is_plain() {
+        QuotedClauses::new(self).accepts_fields(fields) && self.accepts_bare(fields, opts)
+    }
+
+    pub(crate) fn accepts_bare(&self, fields: &[&str], opts: crate::tokenize::TokenizeOptions) -> bool {
+        if self.excluded.is_empty() {
             return true;
         }
         let hay_cols: Vec<String> = fields
@@ -254,18 +275,92 @@ impl Operators {
                 return false;
             }
         }
-        for p in &self.phrases {
-            let needle = crate::tokenize::index_text_with(p, opts);
-            if needle.is_empty() {
-                continue;
-            }
-            let pat = format!(" {needle} ");
-            if !hay_cols.iter().any(|h| h.contains(&pat)) {
-                return false;
-            }
-        }
         true
     }
+}
+
+pub(crate) fn has_indexable_text(s: &str) -> bool {
+    if s.bytes().any(|b| b.is_ascii_alphanumeric()) {
+        return true;
+    }
+    // FTS5 unicode61 indexes letters and numbers in Keen's token stream.
+    // Rust's is_alphanumeric also includes some standalone combining marks.
+    static INDEXABLE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    !s.is_ascii()
+        && INDEXABLE.get_or_init(|| regex::Regex::new(r"[\p{L}\p{N}]").unwrap()).is_match(s)
+}
+
+/// Reuses the normalized quote strings across candidates. The stored fields
+/// are checked separately so phrases cannot bridge two columns.
+pub(crate) struct QuotedClauses {
+    required: Vec<String>,
+    forbidden: Vec<String>,
+}
+
+impl QuotedClauses {
+    pub(crate) fn new(ops: &Operators) -> Self {
+        Self {
+            required: ops.phrases.iter().map(|p| fold_quote(p)).collect(),
+            forbidden: ops.excluded_phrases.iter().map(|p| fold_quote(p)).collect(),
+        }
+    }
+
+    pub(crate) fn accepts_fields(&self, fields: &[&str]) -> bool {
+        if self.required.is_empty() && self.forbidden.is_empty() {
+            return true;
+        }
+        let fields: Vec<_> = fields.iter().map(|f| fold_quote(f)).collect();
+        let contains = |p: &String| fields.iter().any(|f| contains_quote(f, p));
+        !self.forbidden.iter().any(contains) && self.required.iter().all(contains)
+    }
+}
+
+fn cjk_char(ch: char) -> bool {
+    !ch.is_ascii() && crate::tokenize::has_cjk(ch.encode_utf8(&mut [0; 4]))
+}
+
+/// Keep punctuation, fold case, and allow whitespace runs to wrap. Whitespace
+/// between CJK characters is optional, matching the existing CJK convention.
+fn fold_quote(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev = ' ';
+    let mut space = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            space = !out.is_empty();
+            continue;
+        }
+        if space && !(cjk_char(prev) && cjk_char(ch)) {
+            out.push(' ');
+        }
+        out.extend(ch.to_lowercase());
+        prev = ch;
+        space = false;
+    }
+    out
+}
+
+fn contains_quote(field: &str, phrase: &str) -> bool {
+    if phrase.is_empty() {
+        return false;
+    }
+    let word_char = |ch: char| ch == '_' || (ch.is_alphanumeric() && !cjk_char(ch));
+    let left = phrase.chars().next().is_some_and(word_char);
+    let right = phrase.chars().next_back().is_some_and(word_char);
+    let mut from = 0;
+    while let Some(offset) = field[from..].find(phrase) {
+        let start = from + offset;
+        let end = start + phrase.len();
+        if !(left && field[..start].chars().next_back().is_some_and(word_char))
+            && !(right && field[end..].chars().next().is_some_and(word_char))
+        {
+            return true;
+        }
+        // The next match may overlap a rejected hit, e.g. `"foo foo"` in
+        // `xfoo foo foo`.
+        from = start + field[start..].chars().next().unwrap().len_utf8();
+    }
+    false
 }
 
 fn collapse_spaces(s: &str) -> String {
@@ -348,7 +443,7 @@ mod tests {
     #[test]
     fn excluding_a_quoted_phrase_works() {
         let o = Operators::parse(r#"部署 -"production only""#).unwrap();
-        assert_eq!(o.excluded, ["production only"]);
+        assert_eq!(o.excluded_phrases, ["production only"]);
         assert!(!o.accepts("部署 production only 指南"));
         assert!(o.accepts("部署 staging 指南"));
     }
@@ -414,6 +509,27 @@ mod tests {
             ),
             "phrases do not cross column boundaries"
         );
+    }
+
+    #[test]
+    fn exact_quotes_preserve_punctuation_and_identifier_boundaries() {
+        for (query, text, accepted) in [
+            (r#""retry backoff strategy""#, "Retry BACKOFF\nstrategy", true),
+            (r#""retry backoff strategy""#, "retryBackoff strategy", false),
+            (r#""retry backoff strategy""#, "retry-backoff strategy", false),
+            (r#""C++""#, "C", false),
+            (r#""C++""#, "a c++ guide", true),
+            (r#""C++""#, "abc++ guide", false),
+            (r#""foo foo""#, "xfoo foo foo", true),
+            (r#"baseline -"C++""#, "baseline C", true),
+            (r#"baseline -"C++""#, "baseline c++", false),
+            (r#"baseline "***""#, "baseline", false),
+            (r#"baseline "***""#, "baseline ***", true),
+            (r#"baseline -"***""#, "baseline ***", false),
+            (r#""资金流入 与 流出""#, "这里统计资金流入与流出的金额", true),
+        ] {
+            assert_eq!(Operators::parse(query).unwrap().accepts(text), accepted, "{query:?} on {text:?}");
+        }
     }
 
     #[test]

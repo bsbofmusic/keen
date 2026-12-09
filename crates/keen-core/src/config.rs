@@ -236,7 +236,7 @@ impl Default for Reranker {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MarginBypass {
-    #[serde(default, deserialize_with = "bool01")]
+    #[serde(default = "d_true", deserialize_with = "bool01")]
     pub enabled: bool,
     /// Skip reranking when top1 - top2 >= margin on the normalized scale.
     #[serde(default = "d_margin")]
@@ -697,6 +697,15 @@ mrl_dimensions = 512
         assert!(c.embed);
         assert!(!cfg.reranker.enabled, "reranker must default off");
         assert!(cfg.reranker.margin_bypass.enabled);
+    }
+
+    #[test]
+    fn configuring_the_margin_leaves_bypass_enabled_by_default() {
+        let cfg: Config = toml::from_str("[reranker.margin_bypass]\nmargin = 0.20\n").unwrap();
+        assert!(cfg.reranker.margin_bypass.enabled);
+        assert_eq!(cfg.reranker.margin_bypass.margin, 0.20);
+        let cfg: Config = toml::from_str("[reranker.margin_bypass]\nenabled = 0\n").unwrap();
+        assert!(!cfg.reranker.margin_bypass.enabled);
     }
 
     #[test]

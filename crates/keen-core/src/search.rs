@@ -164,6 +164,12 @@ pub struct OrphanIndex {
     pub files: Vec<PathBuf>,
 }
 
+enum SearchKind<'a> {
+    Normal,
+    Replay(Option<&'a crate::query::Operators>),
+    Smoke,
+}
+
 pub struct Engine<'a> {
     pub cfg: &'a Config,
     pub index_dir: PathBuf,
@@ -213,19 +219,38 @@ impl<'a> Engine<'a> {
     }
 
     pub fn search(&self, req: &SearchRequest<'_>) -> Result<SearchResponse> {
-        self.search_inner(req, true)
+        self.search_inner(req, SearchKind::Normal)
+    }
+
+    /// Exercise the live providers with the effective retrieval settings.
+    /// The probe skips cache, margin shortcuts, and background refresh.
+    pub fn smoke_search(&self, req: &SearchRequest<'_>) -> Result<SearchResponse> {
+        self.search_inner(req, SearchKind::Smoke)
     }
 
     /// Diagnostic entry point for [`crate::miss`]: replays the exact same
     /// retrieval pipeline without mutating the index via `auto_sync` mid-trace.
-    pub(crate) fn search_no_sync(&self, req: &SearchRequest<'_>) -> Result<SearchResponse> {
-        self.search_inner(req, false)
+    pub(crate) fn search_no_sync(
+        &self,
+        req: &SearchRequest<'_>,
+        ops_override: Option<&crate::query::Operators>,
+    ) -> Result<SearchResponse> {
+        self.search_inner(req, SearchKind::Replay(ops_override))
     }
 
-    fn search_inner(&self, req: &SearchRequest<'_>, allow_auto_sync: bool) -> Result<SearchResponse> {
+    fn search_inner(
+        &self,
+        req: &SearchRequest<'_>,
+        kind: SearchKind<'_>,
+    ) -> Result<SearchResponse> {
+        let (allow_auto_sync, live_probe, ops_override) = match kind {
+            SearchKind::Normal => (true, false, None),
+            SearchKind::Replay(ops) => (false, false, ops),
+            SearchKind::Smoke => (false, true, None),
+        };
         let mut trace = SearchTrace::new();
 
-        let prep = match self.prepare_search(req, &mut trace)? {
+        let prep = match self.prepare_search(req, ops_override, live_probe, &mut trace)? {
             PrepareOutcome::Ready(prep) => prep,
             PrepareOutcome::Empty(resp) => return Ok(resp),
         };
@@ -237,7 +262,7 @@ impl<'a> Engine<'a> {
             return Ok(self.finalize_response(req, prep, Vec::new(), trace, allow_auto_sync));
         };
 
-        self.maybe_rerank(req, &prep, &recalled, &mut scored, &mut trace);
+        self.maybe_rerank(req, &prep, &recalled, &mut scored, live_probe, &mut trace);
         let hits = self.hydrate_and_prune(req, &prep, &recalled, scored, &mut trace);
 
         // Release the read-only collection handles before the gate spawns a
@@ -254,6 +279,8 @@ impl<'a> Engine<'a> {
     fn prepare_search(
         &self,
         req: &SearchRequest<'_>,
+        ops_override: Option<&crate::query::Operators>,
+        live_probe: bool,
         trace: &mut SearchTrace,
     ) -> Result<PrepareOutcome> {
 
@@ -286,7 +313,7 @@ impl<'a> Engine<'a> {
 
         // Resolve every switch once, here. Nothing below reads `cfg.search.*`
         // directly: a switch with two readers is a switch with two meanings.
-        let sw = crate::switches::Switches::resolve(self.cfg, req.full_blood, req.mode);
+        let sw = crate::switches::Switches::resolve_for(self.cfg, req.full_blood, req.mode, live_probe);
         if sw.mode == crate::switches::Mode::Lexical && req.rerank == Some(true) {
             anyhow::bail!("mode `lexical` cannot be combined with rerank = true");
         }
@@ -307,11 +334,14 @@ impl<'a> Engine<'a> {
         // `"exact phrase"` / `-exclusion`. With the switch off the whole query
         // is literal text, including any quote characters, which is what a
         // caller who turned the feature off asked for.
-        let ops = if sw.query_operators {
+        let ops = if let Some(ops) = ops_override {
+            ops.clone()
+        } else if sw.query_operators {
             crate::query::Operators::parse(req.query)?
         } else {
             crate::query::Operators::literal(req.query)
         };
+        ops.ensure_quote_anchor()?;
         if ops.text.trim().is_empty() && ops.phrases.is_empty() {
             trace.notes.push("nothing_to_search_for".into());
             return Ok(PrepareOutcome::Empty(self.empty_routed(
@@ -326,7 +356,7 @@ impl<'a> Engine<'a> {
             trace.notes.push(format!(
                 "query_operators:{} phrases, {} exclusions",
                 ops.phrases.len(),
-                ops.excluded.len()
+                ops.excluded.len() + ops.excluded_phrases.len()
             ));
         }
         if ops.operator_fallback {
@@ -442,6 +472,15 @@ impl<'a> Engine<'a> {
             None
         };
 
+        // The cache stores native vectors. A vector usable in one collection
+        // may have an unusable prefix in another, so check this request's
+        // collection dimensions on both the read and the write path.
+        let fits_collections = |v: &[f32]| {
+            prep.names.iter()
+                .filter_map(|name| self.cfg.collection(name))
+                .filter(|collection| collection.embed)
+                .all(|collection| vector::validate_embedding_prefix(v, self.cfg.dims_for(collection)).is_ok())
+        };
         let mut cache_key: Option<String> = None;
         let mut query_vec: Option<Vec<f32>> = None;
         let mut need_embed = false;
@@ -457,7 +496,9 @@ impl<'a> Engine<'a> {
                 e.instruction_template(),
                 &prep.clean_query,
             );
-            let cached = cache.as_ref().and_then(|c| c.get(&ck, e.native_dims()));
+            let cached = cache.as_ref()
+                .and_then(|c| c.get(&ck, e.native_dims()))
+                .filter(|v| fits_collections(v));
             match cached {
                 Some(v) => {
                     cache_hit = true;
@@ -560,7 +601,8 @@ impl<'a> Engine<'a> {
         if let Some(res) = embed_result {
             match res {
                 Ok(v) => {
-                    if let (Some(c), Some(e), Some(ck)) = (&cache, &embedder, &cache_key) {
+                    let usable_cache = cache.as_ref().filter(|_| fits_collections(&v));
+                    if let (Some(c), Some(e), Some(ck)) = (usable_cache, &embedder, &cache_key) {
                         let _ = c.put(ck, e.native_dims(), &v);
                     }
                     query_vec = Some(v);
@@ -844,6 +886,7 @@ impl<'a> Engine<'a> {
         prep: &PreparedSearch,
         recalled: &RecalledCandidates,
         scored: &mut [Hit],
+        live_probe: bool,
         trace: &mut SearchTrace,
     ) {
         // Margin bypass before spending an API call.
@@ -866,7 +909,7 @@ impl<'a> Engine<'a> {
         if want_rerank && bypass.is_none() {
             match crate::provider::RerankerClient::from_config_forced(self.cfg, true) {
                 Ok(Some(client)) => {
-                    if scored.len() <= 1 && req.min_score <= 0.0 {
+                    if scored.len() <= 1 && req.min_score <= 0.0 && !live_probe {
                         trace.routing.rerank_skipped = true;
                         trace.routing.rerank_skip_reason = Some("single_candidate".into());
                     } else {
@@ -1378,7 +1421,16 @@ impl<'a> Engine<'a> {
         slot.vectorless = !has_vectors;
         slot.dims = dims;
 
+        let lex_query = lexical::LexQuery {
+            ops: ctx.ops,
+            filter: ctx.filter_sql,
+            limit: ARM_K,
+            long_query_fallback: ctx.sw.cjk_long_query_fallback,
+            identifier_split: ctx.sw.identifier_split,
+        };
         if ctx.sw.proximity_boost {
+            // Proximity only boosts candidates already admitted by a retrieval
+            // arm. The normalized FTS exclusion expression serves bare terms.
             let near_ex = lexical::exclusion_expr(&ctx.ops.excluded, ctx.tok_opts);
             if let Ok(near) = crate::proximity::near_hits_with(
                 &conn,
@@ -1395,16 +1447,7 @@ impl<'a> Engine<'a> {
         }
 
         let need_date = ctx.explain || collection.recency_half_life_days.unwrap_or(0.0) > 0.0;
-        let kw_result = lexical::search_ops(
-            &conn,
-            &lexical::LexQuery {
-                ops: ctx.ops,
-                filter: ctx.filter_sql,
-                limit: ARM_K,
-                long_query_fallback: ctx.sw.cjk_long_query_fallback,
-                identifier_split: ctx.sw.identifier_split,
-            },
-        );
+        let kw_result = lexical::search_ops(&conn, &lex_query);
         match kw_result {
             Ok((hits, fallback)) => {
                 if fallback {
@@ -1426,9 +1469,7 @@ impl<'a> Engine<'a> {
             // the caller explicitly wrote `-term` to drop.
             let hint_ops = crate::query::Operators {
                 text: hint.clone(),
-                phrases: ctx.ops.phrases.clone(),
-                excluded: ctx.ops.excluded.clone(),
-                operator_fallback: false,
+                ..ctx.ops.clone()
             };
             let hint_result = lexical::search_ops(
                 &conn,
@@ -1866,6 +1907,7 @@ fn resolve_vector_rows(
     want: usize,
 ) -> Result<Vec<(String, String, f32)>> {
     let check_ops = !ops.is_plain();
+    let quoted = crate::query::QuotedClauses::new(ops);
     let sql = match (filter_sql, check_ops) {
         (Some(f), true) => format!(
             "SELECT c.chunk_id, c.path, COALESCE(d.title, ''), COALESCE(c.heading, ''), c.text, c.meta_json \
@@ -1909,7 +1951,8 @@ fn resolve_vector_rows(
                 let text: String = r.get(4)?;
                 let meta_json: String = r.get(5)?;
                 let tags = extract_tags_text(&meta_json);
-                if !ops.accepts_fields(&[&path, &title, &heading, &text, &tags], tok_opts) {
+                let fields = [&*path, &title, &heading, &text, &tags];
+                if !quoted.accepts_fields(&fields) || !ops.accepts_bare(&fields, tok_opts) {
                     continue;
                 }
             }
@@ -1925,7 +1968,7 @@ fn resolve_vector_rows(
 /// Extract space-joined tags from `chunks.meta_json` so vector-arm operator
 /// checks cover the same five columns (`path`, `title`, `heading`, `body`, `tags`)
 /// that FTS5 indexes.
-fn extract_tags_text(meta_json: &str) -> String {
+pub(crate) fn extract_tags_text(meta_json: &str) -> String {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(meta_json) else {
         return String::new();
     };
@@ -2630,9 +2673,10 @@ include_by_default = true
         .unwrap();
         fs::write(
             vault.join("good.md"),
-            "# Rust\n\nA good rust guide for systems programming.\n",
+            "# Rust\n\nA good rust guide comparing C and systems programming.\n",
         )
         .unwrap();
+        fs::write(vault.join("cpp.md"), "# Rust\n\nA rust and C++ guide.\n").unwrap();
         let idx = root.join("state");
         let db = idx.join("collections/wiki.sqlite");
         let cfg = cfg_for(&url, "mock-embed", &vault);
@@ -2677,6 +2721,12 @@ include_by_default = true
             good.score_breakdown.as_ref().unwrap().vector_rank.is_some(),
             "vector arm must keep whole-word non-matches like `good` under `-go`"
         );
+        let positive = e.search(&req(r#"rust "C++""#)).unwrap();
+        assert_eq!(positive.hits.iter().map(|h| h.path.as_str()).collect::<Vec<_>>(), ["cpp.md"]);
+        assert!(positive.hits[0].score_breakdown.as_ref().unwrap().vector_rank.is_some());
+        let negative = e.search(&req(r#"rust -"C++""#)).unwrap();
+        assert!(negative.hits.iter().all(|h| h.path != "cpp.md"));
+        assert!(negative.hits.iter().any(|h| h.path == "good.md" && h.score_breakdown.as_ref().unwrap().vector_rank.is_some()));
     }
 
     #[test]
@@ -2882,6 +2932,39 @@ include_by_default = true
         let cache = caps.iter().find(|c| c.name == "query_cache").unwrap();
         assert_eq!(cache.state, "degraded", "{cache:?}");
         assert!(caps.iter().any(|c| c.name == "vectors" && c.state == "on"));
+    }
+
+    #[test]
+    fn query_cache_checks_the_selected_collection_dimensions() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let root = std::env::temp_dir().join(format!("keen-mrl-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let bad_prefix = Arc::new(AtomicBool::new(true));
+        let stub_prefix = bad_prefix.clone();
+        let url = crate::testutil::start_stub_response(move |_| {
+            let head = if stub_prefix.load(Ordering::Relaxed) { 0.0 } else { 1.0 };
+            serde_json::json!({ "data": [{ "index": 0, "embedding": [head, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0] }] }).to_string()
+        });
+        let mut cfg = cfg_for(&url, &root, "[search]\nauto_sync = false\n");
+        cfg.collections[0].mrl_dimensions = Some(4);
+        let engine = Engine::new(&cfg, root.join("state"));
+        let cache_hit = |collection: &str| {
+            let response = engine.search(&SearchRequest {
+                collections: vec![collection.into()],
+                ..req("cashflow")
+            }).unwrap();
+            response.notes.iter().any(|note| note == "query_cache_hit")
+        };
+
+        assert!(!cache_hit("a"));
+        assert!(!cache_hit("b"), "a must not cache the unusable prefix");
+        assert!(cache_hit("b"), "the native vector is valid for b");
+        bad_prefix.store(false, Ordering::Relaxed);
+        assert!(!cache_hit("a"), "a must retry rather than use b's cached vector");
+        assert!(cache_hit("a"), "the repaired vector is now reusable for a");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -3223,6 +3306,16 @@ groups = [["K8s", "Kubernetes"]]"#,
         let err = format!("{:#}", e.search(&ask(r#"资金流 "现金流入"#, 5)).unwrap_err());
         assert!(err.contains("unterminated quote"), "{err}");
         assert!(err.contains("byte "), "{err}");
+    }
+
+    #[test]
+    fn an_unanchored_quote_is_diagnosed() {
+        let (idx, cfg) = build("unanchored-quote", "");
+        let e = Engine::new(&cfg, idx);
+        for query in [r#""***" "---""#, "\"\u{0345}\""] {
+            let err = e.search(&ask(query, 5)).unwrap_err();
+            assert!(err.to_string().contains("indexed"), "{query:?}: {err:#}");
+        }
     }
 
     #[test]

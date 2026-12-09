@@ -346,6 +346,7 @@ fn tools_list_is_exactly_the_five_read_only_tools_with_bounded_schemas() {
         assert_eq!(t["annotations"]["readOnlyHint"], true, "{}", t["name"]);
         assert_eq!(t["annotations"]["destructiveHint"], false, "{}", t["name"]);
         assert_eq!(t["inputSchema"]["type"], "object", "{}", t["name"]);
+        assert_eq!(t["inputSchema"]["additionalProperties"], false, "{}", t["name"]);
         assert!(t["description"].as_str().unwrap().contains("Read-only") || t["description"].as_str().unwrap().contains("Never writes"));
     }
     let schema = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap()["inputSchema"].clone();
@@ -402,6 +403,44 @@ fn every_tool_succeeds_with_one_block_and_structured_content() {
     // `null` means "not given", as it always has.
     let r = c.call("keen_search", json!({ "query": "zebra", "limit": null, "rerank": null, "lex": null }));
     assert!(!hit_paths(&payload(&r)).is_empty());
+}
+
+#[test]
+fn status_and_doctor_accept_omitted_or_null_arguments() {
+    let env = Env::new();
+    let mut c = Client::start(&env);
+    for tool in ["keen_status", "keen_doctor"] {
+        for params in [json!({ "name": tool }), json!({ "name": tool, "arguments": null })] {
+            let reply = c.request("tools/call", params);
+            assert!(reply.get("error").is_none(), "{tool}: {reply}");
+            assert_eq!(payload(&reply["result"])["ok"], true, "{tool}");
+        }
+    }
+}
+
+#[test]
+fn help_after_forwarded_arguments_is_successful() {
+    let env = Env::new();
+    let out = env.command().arg("--help").output().unwrap();
+    assert!(out.status.success(), "{:?}", out.status);
+    assert!(out.stderr.is_empty());
+    assert!(String::from_utf8(out.stdout).unwrap().contains("--index-dir"));
+}
+
+#[test]
+fn every_tool_rejects_unknown_arguments_with_a_structured_error() {
+    let env = Env::new();
+    let mut c = Client::start(&env);
+    for (tool, args, unknown) in [
+        ("keen_metadata", json!({ "collection": "wiki", "keys": null }), "keys"),
+        ("keen_get", json!({ "path": "long.md", "line_start": 3 }), "line_start"),
+        ("keen_search", json!({ "query": "zebra", "top_k": 2 }), "top_k"),
+        ("keen_status", json!({ "collection": "wiki" }), "collection"),
+        ("keen_doctor", json!({ "verbose": true }), "verbose"),
+    ] {
+        let error = tool_error(&c.call(tool, args));
+        assert!(error.starts_with("invalid params: ") && error.contains(unknown), "{tool}: {error}");
+    }
 }
 
 #[test]

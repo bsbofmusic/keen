@@ -335,10 +335,64 @@ pub fn chunk_body(body: &str, opts: ChunkOptions) -> Vec<Chunk> {
 
 /// Same as [`chunk_body`] but scopes chunk ids to a document path.
 pub fn chunk_body_for(path: &str, body: &str, opts: ChunkOptions) -> Vec<Chunk> {
+    let folded = fold_inline_base64_images(body);
+    let body = folded.as_ref();
     let index = BodyIndex::new(body);
     match opts.strategy {
         Strategy::Window => window_chunks(path, body, &index, opts),
         Strategy::Markdown => markdown_chunks(path, body, &index, opts),
+    }
+}
+
+/// Replace single-line image payloads before building the chunk index. Every
+/// newline and every byte outside the payload keeps its original line number.
+fn fold_inline_base64_images(body: &str) -> Cow<'_, str> {
+    const PREFIX: &[u8] = b"data:image/";
+    const BASE64: &[u8] = b";base64";
+    let bytes = body.as_bytes();
+    let mut folded = None;
+    let mut copied = 0;
+    for (start, _) in body.match_indices(['d', 'D']) {
+        if start < copied || (start > 0 && (bytes[start - 1].is_ascii_alphanumeric()
+            || matches!(bytes[start - 1], b'_' | b'+' | b'-' | b'.')))
+        {
+            continue;
+        }
+        let rest = &bytes[start..];
+        if !rest.get(..PREFIX.len()).is_some_and(|p| p.eq_ignore_ascii_case(PREFIX)) {
+            continue;
+        }
+        let rest = &rest[PREFIX.len()..];
+        // A colon ends the header scan too, so repeated malformed `data:`
+        // prefixes cannot cause a rescan of the rest of the line for each one.
+        let Some(comma) = rest.iter().position(|&b| {
+            !b.is_ascii_graphic() || matches!(b, b',' | b':' | b'(' | b')' | b'<' | b'>' | b'"' | b'\'')
+        }) else { continue };
+        if rest[comma] != b',' || !rest[..comma].last_chunk::<7>().is_some_and(|s| s.eq_ignore_ascii_case(BASE64)) {
+            continue;
+        }
+        let mime = rest[..comma].split(|&b| b == b';').next().unwrap_or_default();
+        if mime.is_empty() || !mime.iter().all(|b| b.is_ascii_alphanumeric() || b"!#$&^_.+-%".contains(b)) {
+            continue;
+        }
+        let payload_len = rest[comma + 1..].iter().take_while(|&&b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'_' | b'%' | b'-')
+        }).count();
+        if payload_len < 64 {
+            continue;
+        }
+        let payload = start + PREFIX.len() + comma + 1;
+        let out = folded.get_or_insert_with(String::new);
+        out.push_str(&body[copied..payload]);
+        out.push_str("[omitted]");
+        copied = payload + payload_len;
+    }
+    match folded {
+        Some(mut out) => {
+            out.push_str(&body[copied..]);
+            Cow::Owned(out)
+        }
+        None => Cow::Borrowed(body),
     }
 }
 
@@ -397,6 +451,7 @@ fn merge_short(
 fn window_chunks(path: &str, body: &str, index: &BodyIndex<'_>, opts: ChunkOptions) -> Vec<Chunk> {
     let target = opts.target_chars.max(64);
     let overlap = opts.overlap_chars.min(target / 2);
+    let min_chars = opts.min_chars.min(target);
 
     // char_index -> byte offset, plus one past-the-end entry.
     let mut offsets: Vec<usize> = body.char_indices().map(|(b, _)| b).collect();
@@ -419,12 +474,13 @@ fn window_chunks(path: &str, body: &str, index: &BodyIndex<'_>, opts: ChunkOptio
             break;
         }
 
-        // Best break within (start_byte, window_byte], decayed by squared
+        // Best break at least min_chars ahead, decayed by squared
         // distance from the window edge, measured in characters. `breaks` is
         // strictly ascending by byte (every line is non-empty), so the window
         // is a contiguous slice; filtering the whole list per chunk was
         // quadratic. Iteration order is unchanged, so ties resolve the same.
-        let lo = breaks.partition_point(|b| b.byte <= start_byte);
+        let first_break = offsets[start_char + min_chars.max(1)];
+        let lo = breaks.partition_point(|b| b.byte < first_break);
         let hi = breaks.partition_point(|b| b.byte <= window_byte);
         let mut best: Option<(usize, f32)> = None;
         for b in &breaks[lo..hi] {
@@ -436,41 +492,27 @@ fn window_chunks(path: &str, body: &str, index: &BodyIndex<'_>, opts: ChunkOptio
             let norm = dist / target as f32;
             let adjusted = b.score * (1.0 - norm * norm * 0.7);
             if best.map(|(_, s)| adjusted > s).unwrap_or(true) {
-                best = Some((b.byte, adjusted));
+                best = Some((break_char, adjusted));
             }
         }
-        let cut_byte = match best {
-            Some((byte, _)) if byte > start_byte => byte,
-            _ => window_byte,
-        };
-
-        let cut_char = offsets.binary_search(&cut_byte).unwrap_or(window_char);
+        let cut_char = best.map_or(window_char, |(pos, _)| pos);
 
         // Fold a short *tail* into the previous chunk. The guard must look at
         // the remainder, not at the cut itself: a cut that lands early because
         // the next break point is close is normal, and treating it as a runt
         // would swallow the entire rest of the document into one chunk.
         let remaining = nchars - cut_char;
-        if remaining > 0 && remaining < opts.min_chars {
+        if remaining > 0 && remaining < min_chars {
             emit(body, index, path, start_byte, body.len(), seq, &mut chunks);
             break;
         }
-        if cut_char.saturating_sub(start_char) < opts.min_chars {
-            // Nothing worth emitting yet; advance and keep accumulating.
-            start_char = cut_char.max(start_char + 1);
-            continue;
-        }
-
-        emit(body, index, path, start_byte, cut_byte, seq, &mut chunks);
+        emit(body, index, path, start_byte, offsets[cut_char], seq, &mut chunks);
         seq += 1;
 
         let next_char = cut_char.saturating_sub(overlap).max(start_char + 1);
         start_char = next_char;
     }
 
-    if chunks.is_empty() && !body.trim().is_empty() {
-        emit(body, index, path, 0, body.len(), 0, &mut chunks);
-    }
     chunks
 }
 
@@ -644,6 +686,48 @@ mod oversized_regression {
     use super::*;
 
     #[test]
+    fn windows_cover_short_prefixes_and_long_lines_without_gaps() {
+        let body = format!("# 标题\nbefore\n{}\nafter", "长行😀".repeat(300));
+        let compact = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        for min_chars in [0, MIN_CHARS, 1000] {
+            let opts = ChunkOptions { target_chars: 80, overlap_chars: 0, min_chars, ..ChunkOptions::default() };
+            let chunks = chunk_body(&body, opts);
+            assert!(chunks.len() > 10, "min_chars={min_chars}, got {} chunks", chunks.len());
+            let reconstructed: String = chunks.iter().map(|c| compact(&c.text)).collect();
+            assert!(reconstructed == compact(&body), "text coverage differs at min_chars={min_chars}");
+        }
+    }
+
+    #[test]
+    fn inline_images_omit_only_the_long_payload_for_both_strategies() {
+        let payload = "Ab0+/=_%-".repeat(8);
+        let body = format!(
+            "# 标题\r\n图 ![示意](DaTa:ImAgE/svG+xml;charset=utf-8;BaSe64,{payload}) 后\r\n<img src=\"data:image/png;base64,{payload}\">\r\n结尾"
+        );
+        let expected = "# 标题\r\n图 ![示意](DaTa:ImAgE/svG+xml;charset=utf-8;BaSe64,[omitted]) 后\r\n<img src=\"data:image/png;base64,[omitted]\">\r\n结尾";
+        for strategy in [Strategy::Window, Strategy::Markdown] {
+            let opts = ChunkOptions { strategy, ..ChunkOptions::default() };
+            let chunks = chunk_body(&body, opts);
+            assert_eq!(chunks.len(), 1, "{strategy:?}");
+            assert_eq!(chunks[0].text, expected, "{strategy:?}");
+            assert_eq!((chunks[0].line_start, chunks[0].line_end), (1, 4));
+        }
+    }
+
+    #[test]
+    fn non_image_and_incomplete_data_uris_stay_verbatim() {
+        let payload = "A".repeat(64);
+        let body = format!(
+            "data:text/plain;base64,{payload}\nmetadata:image/png;base64,{payload}\n\
+             data:image/;base64,{payload}\ndata:image/png;notbase64,{payload}\n\
+             data:image/png;\nbase64,{payload}\ndata:image/png;base64,{}\r\n{payload}",
+            "A".repeat(63)
+        );
+        let chunks = chunk_body(&body, ChunkOptions { target_chars: 1024, ..ChunkOptions::default() });
+        assert_eq!(chunks[0].text, body);
+    }
+
+    #[test]
     fn a_document_without_blank_lines_still_splits() {
         // A single enormous "line" (e.g. a generated log with no newlines) must
         // still be cut; otherwise one chunk swallows the whole file and trips
@@ -728,21 +812,17 @@ mod chunk_id_uniqueness {
 
 #[cfg(test)]
 mod linear_index_oracle {
-    //! The chunker is checked against `chunk_body_for_ref`, the implementation
-    //! that built every stored index (quadratic rescans, any line that starts
-    //! with `#` is a heading), kept verbatim apart from taking the heading
+    //! The window chunker is checked against a reference that scans every
+    //! break and rescans the body for line numbers. It takes the heading
     //! lookup as a parameter.
     //!
-    //! Chunk boundaries, text, ids, hashes and line numbers must never drift:
-    //! stored rows depend on them and every vector is keyed by the text hash,
-    //! so a drift means paying the embedding API again. Headings are the one
-    //! thing that is meant to change (CommonMark instead of "starts with `#`"),
-    //! so they are checked against a ground truth the generator records, not
-    //! against the old heuristic.
+    //! Both window implementations reject cuts below the minimum. Boundaries,
+    //! text, ids, hashes and line numbers must agree. CommonMark headings are
+    //! compared to the generator's ground truth where the old heuristic errs.
     use super::*;
     use std::time::{Duration, Instant};
 
-    // ---- Reference implementation (quadratic; verbatim pre-index code) ----
+    // ---- Reference implementation (quadratic checks and scans) ----
 
     fn heading_at_ref(body: &str, pos: usize) -> Option<String> {
         let mut stack: Vec<(usize, String)> = Vec::new();
@@ -831,6 +911,7 @@ mod linear_index_oracle {
     ) -> Vec<Chunk> {
         let target = opts.target_chars.max(64);
         let overlap = opts.overlap_chars.min(target / 2);
+        let min_chars = opts.min_chars.min(target);
         let mut offsets: Vec<usize> = body.char_indices().map(|(b, _)| b).collect();
         offsets.push(body.len());
         let nchars = offsets.len() - 1;
@@ -852,6 +933,9 @@ mod linear_index_oracle {
                     Ok(i) => i,
                     Err(_) => continue,
                 };
+                if break_char - start_char < min_chars {
+                    continue;
+                }
                 let dist = (window_char - break_char) as f32;
                 let norm = dist / target as f32;
                 let adjusted = b.score * (1.0 - norm * norm * 0.7);
@@ -865,26 +949,19 @@ mod linear_index_oracle {
             };
             let cut_char = offsets.binary_search(&cut_byte).unwrap_or(window_char);
             let remaining = nchars - cut_char;
-            if remaining > 0 && remaining < opts.min_chars {
+            if remaining > 0 && remaining < min_chars {
                 emit_ref(body, path, (start_byte, body.len()), seq, heading_of, &mut chunks);
                 break;
-            }
-            if cut_char.saturating_sub(start_char) < opts.min_chars {
-                start_char = cut_char.max(start_char + 1);
-                continue;
             }
             emit_ref(body, path, (start_byte, cut_byte), seq, heading_of, &mut chunks);
             seq += 1;
             let next_char = cut_char.saturating_sub(overlap).max(start_char + 1);
             start_char = next_char;
         }
-        if chunks.is_empty() && !body.trim().is_empty() {
-            emit_ref(body, path, (0, body.len()), 0, heading_of, &mut chunks);
-        }
         chunks
     }
 
-    /// The chunker exactly as it was: headings from the "starts with `#`" scan.
+    /// The reference windows with the historical "starts with `#`" headings.
     fn chunk_body_for_old(path: &str, body: &str, opts: ChunkOptions) -> Vec<Chunk> {
         chunk_body_for_ref(path, body, opts, &|pos| heading_at_ref(body, pos))
     }
@@ -1419,7 +1496,7 @@ mod linear_index_oracle {
                 min_chars: 30,
                 ..ChunkOptions::default()
             },
-            // min > target: every window is too short, so it keeps accumulating.
+            // min > target: clamp to the window size.
             ChunkOptions {
                 target_chars: 200,
                 overlap_chars: 20,

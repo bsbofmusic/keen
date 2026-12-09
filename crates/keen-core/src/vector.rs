@@ -40,8 +40,23 @@ pub fn stored_expr_for(quant: &str, source: &str) -> String {
     }
 }
 
+/// Validate the prefix sqlite-vec will normalize for this collection.
+pub(crate) fn validate_embedding_prefix(vector: &[f32], dims: usize) -> Result<()> {
+    let Some(prefix) = vector.get(..dims) else {
+        bail!("embedding length {} is shorter than storage dimension {dims}", vector.len());
+    };
+    if !crate::provider::valid_embedding(prefix) {
+        bail!("invalid embedding prefix for storage dimension {dims}: expected a finite, nonzero f32 L2 norm");
+    }
+    Ok(())
+}
+
 /// Insert or replace a vector for `rowid`.
 pub fn put(conn: &Connection, rowid: i64, blob: &[u8], dims: usize, quant: &str) -> Result<()> {
+    if !blob.len().is_multiple_of(size_of::<f32>()) {
+        bail!("embedding blob must contain whole f32 values");
+    }
+    validate_embedding_prefix(&blob_to_f32(blob), dims)?;
     let expr = encode_expr(dims, quant);
     let sql = format!("INSERT OR REPLACE INTO vec(rowid, embedding) VALUES(?1, {expr})");
     let blob_ph = sql.replace("{BLOB}", "2");
@@ -59,6 +74,7 @@ pub fn knn(
     quant: &str,
     k: usize,
 ) -> Result<Vec<(i64, f32)>> {
+    validate_embedding_prefix(query, dims)?;
     let blob = f32_blob(query);
     let expr = encode_expr(dims, quant);
     let sql = format!(
@@ -96,6 +112,7 @@ pub fn write_embeddings(
     {
         let mut stmt = tx.prepare(&sql)?;
         for (rowid, v) in items {
+            validate_embedding_prefix(v, dims)?;
             stmt.execute(rusqlite::params![rowid, f32_blob(v)])?;
             n += 1;
         }
@@ -277,14 +294,28 @@ pub fn any_stored(conn: &Connection) -> bool {
     conn.query_row("SELECT 1 FROM vec LIMIT 1", [], |_| Ok(())).is_ok()
 }
 
-/// A stored vector with this content hash (`vectors.vhash`): its row id.
+/// Row ids with this content hash (`vectors.vhash`) and a stored vector.
 pub const REUSABLE_VECTOR_SQL: &str = "SELECT v.rowid FROM vectors v
-      WHERE v.vhash = ?1 AND EXISTS (SELECT 1 FROM vec e WHERE e.rowid = v.rowid)
-      LIMIT 1";
+      WHERE v.vhash = ?1 AND EXISTS (SELECT 1 FROM vec e WHERE e.rowid = v.rowid)";
 
-pub fn find_reusable(conn: &Connection, vhash: &str) -> Result<Option<i64>> {
-    use rusqlite::OptionalExtension;
-    Ok(conn.query_row(REUSABLE_VECTOR_SQL, [vhash], |r| r.get(0)).optional()?)
+/// Read the first usable blob for this hash. An invalid legacy row may share
+/// the hash of a valid vector produced by a later embedding pass.
+pub(crate) fn find_reusable(
+    conn: &Connection,
+    vhash: &str,
+    dims: usize,
+    quant: &str,
+) -> Result<Option<Vec<u8>>> {
+    let mut stmt = conn.prepare_cached(REUSABLE_VECTOR_SQL)?;
+    let mut rows = stmt.query([vhash])?;
+    while let Some(row) = rows.next()? {
+        if let Some(blob) = read_blob(conn, row.get(0)?)? {
+            if reusable_blob(&blob, dims, quant) {
+                return Ok(Some(blob));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// The stored (already encoded) bytes of one vector.
@@ -295,17 +326,34 @@ pub fn read_blob(conn: &Connection, rowid: i64) -> Result<Option<Vec<u8>>> {
         .optional()?)
 }
 
-/// `(vhash, bytes)` of the vector stored for one chunk, if any.
-pub fn stored_for_chunk(conn: &Connection, chunk_id: &str) -> Result<Option<(String, Vec<u8>)>> {
+/// `(vhash, bytes)` of a usable stored vector for one chunk, if any.
+pub(crate) fn stored_for_chunk(
+    conn: &Connection,
+    chunk_id: &str,
+    dims: usize,
+    quant: &str,
+) -> Result<Option<(String, Vec<u8>)>> {
     use rusqlite::OptionalExtension;
-    Ok(conn
+    let stored: Option<(String, Vec<u8>)> = conn
         .query_row(
             "SELECT v.vhash, e.embedding FROM vectors v JOIN vec e ON e.rowid = v.rowid
               WHERE v.chunk_id = ?1",
             [chunk_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .optional()?)
+        .optional()?;
+    Ok(stored.filter(|(_, blob)| reusable_blob(blob, dims, quant)))
+}
+
+fn reusable_blob(blob: &[u8], dims: usize, quant: &str) -> bool {
+    match quant {
+        "f32" => {
+            dims.checked_mul(size_of::<f32>()) == Some(blob.len())
+                && crate::provider::valid_embedding(&blob_to_f32(blob))
+        }
+        "int8" => blob.len() == dims && blob.iter().any(|&byte| byte != 0),
+        _ => false,
+    }
 }
 
 /// Write an already-encoded vector (bytes as read back by [`read_blob`]) into
@@ -433,6 +481,51 @@ mod tests {
         assert_eq!(hits.len(), 3);
         assert!(hits[0].1 < 1e-5 && hits[1].1 < 1e-5, "{hits:?}");
         let _ = std::fs::remove_file(&p);
+    }
+
+    const ZERO_PREFIX: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+
+    #[test]
+    fn batch_write_rejects_degenerate_mrl_prefix_and_rolls_back() {
+        let p = tmpdb("batch-zero-prefix");
+        let conn = open_rw(&p, 4, "f32").unwrap();
+        let valid = vec![1.0, 0.0, 0.0, 0.0];
+        let retained = truncate_normalized(&ZERO_PREFIX, 4);
+
+        let result = write_embeddings(&conn, 4, "f32", &[(1, valid), (2, retained)]);
+        assert!(result.is_err(), "invalid prefix was accepted: {result:?}");
+        assert_eq!(count_vectors(&conn).unwrap(), 0, "failed batch must leave no vector rows");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn put_rejects_degenerate_mrl_prefix() {
+        let p = tmpdb("put-zero-prefix");
+        let conn = open_rw(&p, 4, "f32").unwrap();
+
+        let result = put(&conn, 1, &f32_blob(&ZERO_PREFIX), 4, "f32");
+        assert!(result.is_err(), "invalid prefix was accepted: {result:?}");
+        assert_eq!(count_vectors(&conn).unwrap(), 0);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn knn_rejects_degenerate_mrl_query_at_the_collection_dimension() {
+        let p = tmpdb("knn-zero-prefix");
+        let conn = open_rw(&p, 4, "f32").unwrap();
+        put(&conn, 1, &f32_blob(&[1.0, 0.0, 0.0, 0.0]), 4, "f32").unwrap();
+
+        let err = knn(&conn, &ZERO_PREFIX, 4, "f32", 1).unwrap_err();
+        assert!(err.to_string().contains("invalid embedding prefix"), "{err:#}");
+
+        let native = tmpdb("knn-native-prefix");
+        let native_conn = open_rw(&native, 8, "f32").unwrap();
+        put(&native_conn, 1, &f32_blob(&ZERO_PREFIX), 8, "f32").unwrap();
+        let hits = knn(&native_conn, &ZERO_PREFIX, 8, "f32", 1).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].1.abs() < 1e-5, "expected an exact match: {hits:?}");
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(&native);
     }
 
     #[test]

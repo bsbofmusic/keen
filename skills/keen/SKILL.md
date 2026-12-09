@@ -1,6 +1,6 @@
 ---
 name: keen
-description: "Route semantic and hybrid recall over the local Markdown vault to the `keen` binary (BM25F + optional vector + optional rerank): when to use it, when to send the request to rg / iwe / sessions instead, and how to switch it between cloud, local and offline."
+description: "Use keen for semantic and hybrid recall over a local Markdown vault (BM25F with optional vectors and reranking). Covers when to choose exact search, graph tools, or session archives, and how to run keen with cloud, local, or offline providers."
 ---
 
 # keen
@@ -44,7 +44,8 @@ Use `keen_search` (MCP) or `keen search --query …` (CLI). Useful arguments:
 Invalid input fails loudly: unknown collection, wrong-type or out-of-range
 argument (`limit` 1–50, `context_chunks` 0–3, `min_score` 0–1, ids ≤ 50),
 malformed filter or unindexed path returns `isError: true` with
-`{"ok": false, "error": …}` (CLI: runtime errors exit 1, usage errors exit 2).
+`{"ok": false, "error": …}`. CLI runtime errors and errors in forwarded
+`keen mcp` arguments exit 1. Top-level argument parsing errors exit 2.
 `keen prune` lists index files no configured collection owns (`--apply` deletes
 them), never touches the vault, and cleans up after a collection you removed.
 Fix a failed call; do not retry it unchanged.
@@ -53,17 +54,16 @@ Fix a failed call; do not retry it unchanged.
 
 | intent | route | why not keen |
 |---|---|---|
-| exact string, path, code identifier, symbol | `rg`, or `iwe_find --lexical QUERY` (route `/mcp/memory`) | you already know the bytes; grep is exact and instant |
-| graph / structure / "who links here" / backlinks / orphans | `/mcp/memory` → `iwe_retrieve`, `iwe_find`, `iwe_tree` | keen uses in-degree only as a bounded +0.05 ranking tiebreaker, not for graph traversal |
-| verbatim past conversation or tool output | `/mcp/sessions` → `search_content` (also `search_sessions`, `get_messages`) | keen indexes vault notes, not the session archive |
+| exact string, path, code identifier, symbol | `rg` | you already know the bytes |
+| graph / structure / "who links here" / backlinks / orphans | the vault's link or graph tools | keen uses in-degree only as a bounded +0.05 ranking tiebreaker |
+| verbatim past conversation or tool output | search the session archive directly | keen searches indexed Markdown notes |
 | which frontmatter fields exist / value distribution | `keen_metadata` (`collection:` required, optional `key`) | discovery, not retrieval |
-| you need an exact quotation | `/mcp/sessions` `search_content` or `keen_get` on a known chunk | a snippet is a window, not a citation |
+| you need an exact quotation | the original session archive or a `keen_get` source-line window | verify the wording directly at the source |
 
-`raw/transcripts` is deliberately excluded: it belongs to `/mcp/sessions`, and
-indexing it twice only creates two competing answers. The exclusion lives in
-`raw`'s `exclude_prefixes`, not a `.gitignore`: keen honours ignore files
-*inside* a collection root (`.gitignore`, `.ignore`, `.keenignore`), never a
-parent's, so a parent `/archive/` rule cannot hide a nested collection.
+Use a collection's `exclude_prefixes` for folders already covered by a separate
+archive. Keen reads `.gitignore`, `.ignore`, and `.keenignore` inside the
+collection root. Ignore rules in a parent directory cannot hide a nested
+collection.
 
 ## Switches: what is on
 
@@ -183,7 +183,7 @@ explicit decision and an A/B on an index copy.
 ## Acceptance and troubleshooting
 
 ```bash
-keen doctor --smoke-query "已知短语"     # end-to-end: key, provider, collections, live query;
+keen doctor --smoke-query "已知短语"     # end-to-end: key, provider, collections, uncached query;
                                         # status ok|degraded|failing, exit 1 only when failing
 keen status                              # effective switches + docs/chunks/vectors/vectors_pending per collection
 keen search --query "…" --explain        # score_breakdown + routing per query
@@ -204,12 +204,11 @@ Read `notes[]` before trusting a thin or empty result:
 | `vector_sparse:<n> hits` | vector arm returned almost nothing | usually means the index was built without embeddings |
 | `vectors_pending > 0` in `keen status` | that many chunks hold no stored vector yet (fresh text, or an interrupted embed pass); every chunk owns its own vector row, so this is never deduplication | `keen index --collection <coll>` closes the gap; unchanged chunks never re-embed |
 | `vectors_pending=<n> (vector recall degraded)` in `keen doctor` | same gap from the health check: BM25F still answers, but those chunks can never return from the vector arm. Sets `"degraded": true` and `status: "degraded"` (`ok` stays true, exit 0 — a deliberate backlog is not a breakage, but `degraded` is never `ok`). Collections that cannot embed by design (offline, `embed = false`) are never flagged | `keen index --collection <coll>`; if a spend guard skipped the pass, raise `--embed-limit` |
-| `index` prints `"ok": false, "partial": true` | at least one document could not be read (non-UTF-8, unreadable, over 64 MiB); the healthy ones are still indexed | read `reports[].failed_documents`; `jq .ok` is now safe to branch on |
+| `index` prints `"ok": false, "partial": true` | the pass reports a document, provider, or other indexing error alongside any successful work | read `reports[].first_error`, `reports[].failed_documents`, and `reports[].pending_chunks` |
 | `autocut:<n>` | the score curve fell off a cliff and `n` tail hits were dropped | expected; lower `limit` or raise `autocut_ratio` only if recall suffers |
 | `rerank_disabled_by_request` | the caller forced `rerank: false` | informational, not an error |
 | `query_cache_unavailable: …` | the cache database could not be opened; every query is embedded afresh | check the file under `<index_dir>/query_cache.db` |
-| `lex_hint_unavailable:<coll>` | one `lex` sub-query failed in that collection | the main query still answered |
-| `query_cache_hit` | the query embedding came from the LRU cache | informational; a stale cache entry is impossible (key includes endpoint, model, dims and instruction) |
+| `query_cache_hit` | the query embedding came from the LRU cache | informational. The key includes endpoint, model, dims and instruction |
 | `index_refresh:<coll>:requested` | the O(1) gate found the collection outside its cooldown and detached one `keen index --background` for it; the hits above come from the index as it was | retry the search shortly; the refresh is already running |
 | `index_refresh:<coll>:running` / `index_refresh:<coll>:running:eta~<n>s` | another refresh holds the collection's sync lock (the ETA comes from the last run's `sync_last_secs`); no second child was started | retry after the estimate; nothing to do |
 | `index_refresh:<coll>:skipped:<reason>` | `not_built` (run `keen index` once), `vault_missing` (the collection path is gone), `backoff` (the last run stopped early: `error`, `embed_limit` or `embed_deferred`), `lock_error`, `spawn_failed`, `unsupported_platform` (non-Unix: no detached refresh) | for `backoff`/`spawn_failed` inspect `keen doctor` `diagnostics` and run `keen index --collection <coll>` |
@@ -235,6 +234,5 @@ bug to report, not a setting to tune.
 - **Never writes to the vault.** It reads Markdown and writes only its own index.
 - **The index is derived.** `rm -rf ~/.local/state/keen && keen index` is always a
   safe recovery; deleting it loses nothing but time.
-- **Do not ask keen for verbatim quotes.** It returns snippets and line ranges;
-  for exact words use `/mcp/sessions` `search_content` or `keen_get` on a chunk id
-  you already have.
+- **Verify quotations at the source.** Use the original archive or use
+  `keen_get` with the note path and line range to read the exact source lines.

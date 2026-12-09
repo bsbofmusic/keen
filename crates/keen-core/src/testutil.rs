@@ -14,10 +14,29 @@ pub fn fake_vector(text: &str) -> Vec<f32> {
 /// A local OpenAI-compatible `/v1/embeddings` stub on an ephemeral loopback
 /// port. Returns the base URL and a log of every input it was asked to embed.
 pub fn start_stub() -> (String, Arc<Mutex<Vec<String>>>) {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/v1", listener.local_addr().unwrap());
     let log = Arc::new(Mutex::new(Vec::new()));
     let seen = log.clone();
+    let url = start_stub_response(move |req| {
+        let texts: Vec<String> = req["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t.as_str().unwrap().to_string())
+            .collect();
+        seen.lock().unwrap().extend(texts.iter().cloned());
+        let data: Vec<serde_json::Value> = texts
+            .iter()
+            .enumerate()
+            .map(|(i, t)| serde_json::json!({ "index": i, "embedding": fake_vector(t) }))
+            .collect();
+        serde_json::json!({ "data": data }).to_string()
+    });
+    (url, log)
+}
+
+pub fn start_stub_response(reply: impl Fn(serde_json::Value) -> String + Send + 'static) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
@@ -53,20 +72,7 @@ pub fn start_stub() -> (String, Arc<Mutex<Vec<String>>>) {
                 body.resize(len, 0);
                 reader.read_exact(&mut body).unwrap();
             }
-            let req: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            let texts: Vec<String> = req["input"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|t| t.as_str().unwrap().to_string())
-                .collect();
-            seen.lock().unwrap().extend(texts.iter().cloned());
-            let data: Vec<serde_json::Value> = texts
-                .iter()
-                .enumerate()
-                .map(|(i, t)| serde_json::json!({ "index": i, "embedding": fake_vector(t) }))
-                .collect();
-            let out = serde_json::json!({ "data": data }).to_string();
+            let out = reply(serde_json::from_slice(&body).unwrap());
             let _ = write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -75,6 +81,5 @@ pub fn start_stub() -> (String, Arc<Mutex<Vec<String>>>) {
             );
         }
     });
-    (url, log)
+    url
 }
-

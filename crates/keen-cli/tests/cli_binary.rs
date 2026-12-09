@@ -22,13 +22,13 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 static SEQ: AtomicUsize = AtomicUsize::new(0);
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const VERBS: [&str; 7] = ["index", "search", "get", "status", "doctor", "miss", "mcp"];
+const VERBS: [&str; 9] = ["init", "index", "search", "get", "status", "doctor", "miss", "prune", "mcp"];
 
 /// What one run of the binary produced.
 struct Out {
@@ -428,6 +428,37 @@ fn index_then_search_finds_the_note() {
 }
 
 #[test]
+fn index_folds_inline_image_payload_and_keeps_surrounding_text_searchable() {
+    let payload = "A".repeat(200_000);
+    let body = format!(
+        "---\nstatus: stable\n---\n# Drawing\n\nbase64_before_sentinel\n\n![diagram](data:image/png;base64,{payload})\n\nbase64_after_sentinel\n"
+    );
+    let sb = Sandbox::offline("inline-image", &[("drawing.md", &body)]);
+    sb.index(&[]);
+    let status = sb.verb("status", &[]).assert_code(0).json();
+    assert_eq!(status["collections"][0]["chunks"], 1, "{status}");
+    for query in ["base64_before_sentinel", "base64_after_sentinel"] {
+        let result = sb.verb("search", &["--mode", "lexical", "--query", query]).assert_code(0).json();
+        assert_eq!(hit_paths(&result), ["drawing.md"], "{query}: {result}");
+    }
+    let window = sb.verb("get", &["--path", "drawing.md", "--from-line", "10", "--max-lines", "1"])
+        .assert_code(0).json();
+    assert_eq!(window["chunks"][0]["text"], "base64_after_sentinel");
+    assert_eq!(window["stale"], false);
+}
+
+#[test]
+fn index_keeps_searchable_text_before_an_ordinary_long_line() {
+    let body = format!("# Log\n\nlongline_before_sentinel\n\n{}\nlongline_after_sentinel\n", "A".repeat(200_000));
+    let sb = Sandbox::offline("long-line", &[("log.md", &body)]);
+    sb.index(&[]);
+    for query in ["longline_before_sentinel", "longline_after_sentinel"] {
+        let result = sb.verb("search", &["--mode", "lexical", "--query", query]).assert_code(0).json();
+        assert!(hit_paths(&result).iter().any(|path| path == "log.md"), "{query}: {result}");
+    }
+}
+
+#[test]
 fn lex_hint_recalls_a_note_the_query_alone_misses() {
     let sb = Sandbox::offline("lex", &notes());
     sb.index(&[]);
@@ -534,6 +565,85 @@ fn doctor_exits_1_until_the_collection_is_built() {
 }
 
 #[test]
+fn doctor_smoke_reports_a_provider_outage_with_cold_and_warm_queries() {
+    let stub = Stub::start();
+    let sb = stub_sandbox("doctor-smoke-provider", &stub);
+    sb.index(&[]);
+    sb.verb("search", &["--query", "alpha"]).assert_code(0);
+    let cache_hit = sb.verb("search", &["--query", "alpha", "--explain"]);
+    assert_eq!(cache_hit.json()["routing"]["cache_hit"], true);
+
+    // A warm smoke must validate the provider even when search already has a vector.
+    let before = stub.embedded();
+    let healthy = sb.verb("doctor", &["--smoke-query", "alpha"]);
+    healthy.assert_code(0);
+    assert_eq!(healthy.json()["status"], "ok");
+    assert_eq!(stub.embedded(), before + 1);
+
+    stub.unavailable.store(true, Ordering::Relaxed);
+    run_doctor_ok(&sb);
+    for (query, path) in [("alpha", "alpha.md"), ("bravo", "bravo.md")] {
+        let out = sb.verb("doctor", &["--smoke-query", query]);
+        out.assert_code(0);
+        assert_eq!(out.stderr, "");
+        let report = out.json();
+        assert_eq!(report["status"], "degraded", "{report}");
+        assert_eq!(report["smoke"]["top_path"], path, "{report}");
+        let check = report["checks"].as_array().unwrap().iter()
+            .find(|c| c["component"] == "smoke").unwrap();
+        assert_eq!(check["degraded"], true, "{report}");
+        assert!(check["detail"].as_str().unwrap().contains("HTTP 503"), "{check}");
+    }
+
+    // Full blood normally enables this wired reranker even with enabled=false.
+    let mut config = std::fs::read_to_string(&sb.config).unwrap();
+    config.push_str(&format!("\n[reranker]\nenabled = false\nbase_url = {:?}\nmodel = \"stub-rerank\"\n", stub.url));
+    std::fs::write(&sb.config, config).unwrap();
+    let out = sb.verb("doctor", &["--smoke-query", "ledger"]);
+    out.assert_code(0);
+    let report = out.json();
+    assert_eq!(report["status"], "degraded", "{report}");
+    assert!(report["smoke"]["notes"].as_array().unwrap().iter().any(|note| {
+        note.as_str().unwrap_or_default().starts_with("rerank_unavailable: rerank HTTP 503")
+    }), "{report}");
+}
+
+#[test]
+fn doctor_smoke_retains_full_blood_synonyms() {
+    let stub = Stub::start();
+    stub.unavailable.store(true, Ordering::Relaxed);
+    let sb = Sandbox::build(
+        "doctor-smoke-synonyms",
+        &[("patrol.md", "# Patrol\n\nbluejay nesting record.\n"),
+          ("ledger.md", "# Bird ledger\n\nSeasonal bluejay sightings.\n")],
+        &format!(r#"
+[provider]
+kind = "none"
+[search]
+full_blood = true
+[synonyms]
+enabled = false
+groups = [["corvidprobe", "bluejay"]]
+[reranker]
+enabled = false
+base_url = {:?}
+model = "stub-rerank"
+"#, stub.url),
+    );
+    sb.index(&[]);
+    // Probe both the lexical synonym expansion and the single-candidate shortcut.
+    for query in ["corvidprobe", "patrol"] {
+        let out = sb.verb("doctor", &["--smoke-query", query]);
+        let report = out.assert_code(0).json();
+        assert!(report["smoke"]["hits"].as_u64().unwrap() > 0, "{report}");
+        assert_eq!(report["status"], "degraded", "{report}");
+        assert!(report["smoke"]["notes"].as_array().unwrap().iter().any(|note| {
+            note.as_str().unwrap_or_default().starts_with("rerank_unavailable: rerank HTTP 503")
+        }), "{report}");
+    }
+}
+
+#[test]
 fn doctor_reports_a_vector_backlog_as_degraded_instead_of_green() {
     // K-DOC-04: a collection configured to embed but holding chunks with no
     // stored vector still answers (BM25F), so it used to pass `doctor` as
@@ -636,6 +746,32 @@ fn index_with_a_failing_document_is_not_reported_as_success() {
     assert_eq!(clean["errors"], 0, "{clean}");
 }
 
+#[test]
+fn index_provider_errors_point_to_the_embedding_report() {
+    let stub = Stub::start();
+    let notes: Vec<_> = ["a.md", "b.md", "c.md", "d.md", "e.md", "f.md"]
+        .iter().map(|&path| (path, format!("# {path}\n\nUnique content for {path}."))).collect();
+    let refs: Vec<_> = notes.iter().map(|(path, text)| (*path, text.as_str())).collect();
+    for with_broken_document in [false, true] {
+        let sb = Sandbox::with_stub("index-provider-error", &refs, &stub.url);
+        // Each real response has 8 dimensions. A wrong configured dimension
+        // fails after HTTP success and trips the breaker without retries.
+        let cfg = std::fs::read_to_string(&sb.config).unwrap().replace("native_dims = 8", "native_dims = 7");
+        std::fs::write(&sb.config, cfg).unwrap();
+        if with_broken_document {
+            std::fs::write(sb.root.join("vault/broken.md"), [0xff]).unwrap();
+        }
+        let out = sb.verb("index", &[]);
+        out.assert_code(1);
+        let report = &out.json()["reports"][0];
+        assert_eq!(report["failed_documents"].as_array().unwrap().len(), usize::from(with_broken_document));
+        assert!(report["embed_skipped"].as_str().unwrap().contains("provider failures"), "{report}");
+        let error = out.error();
+        assert!(error.contains("reports[].first_error") && error.contains("reports[].embed_skipped"), "{error}");
+        assert_eq!(error.contains("reports[].failed_documents"), with_broken_document, "{error}");
+    }
+}
+
 // ------------------------------------------------------------- the spend guard
 
 /// A loopback OpenAI-compatible `/embeddings` endpoint that logs every text it
@@ -644,6 +780,7 @@ fn index_with_a_failing_document_is_not_reported_as_success() {
 struct Stub {
     url: String,
     inputs: Arc<Mutex<Vec<String>>>,
+    unavailable: Arc<AtomicBool>,
 }
 
 /// Shared `(arrived, released)` barrier state for [`StubGate`].
@@ -700,15 +837,18 @@ impl Stub {
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
         let inputs = Arc::new(Mutex::new(Vec::new()));
         let seen = inputs.clone();
+        let unavailable = Arc::new(AtomicBool::new(false));
+        let fail = unavailable.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { continue };
                 let seen = seen.clone();
                 let gate = gate.clone();
-                std::thread::spawn(move || serve(stream, &seen, gate));
+                let fail = fail.clone();
+                std::thread::spawn(move || serve(stream, &seen, gate, &fail));
             }
         });
-        Self { url, inputs }
+        Self { url, inputs, unavailable }
     }
 
     fn embedded(&self) -> usize {
@@ -733,6 +873,7 @@ fn serve(
     mut stream: std::net::TcpStream,
     seen: &Mutex<Vec<String>>,
     gate: Option<(&'static str, GateState)>,
+    unavailable: &AtomicBool,
 ) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let (mut len, mut chunked) = (0usize, false);
@@ -765,6 +906,10 @@ fn serve(
     } else {
         body.resize(len, 0);
         reader.read_exact(&mut body).unwrap();
+    }
+    if unavailable.load(Ordering::Relaxed) {
+        let _ = write!(stream, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return;
     }
     let req: Value = serde_json::from_slice(&body).unwrap();
     let texts: Vec<String> = match &req["input"] {
@@ -2071,4 +2216,31 @@ fn index_reports_scan_warnings_in_json_without_polluting_stderr() {
     doc.assert_code(0);
     assert_eq!(doc.json()["ok"], true);
     assert_eq!(doc.json()["status"], "ok");
+}
+
+#[cfg(unix)]
+#[test]
+fn index_preserves_prior_hits_when_the_vault_walk_is_incomplete() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sb = Sandbox::offline("scan-incomplete", &[("sub/note.md", "# Orchidsteel\n\nIndexed body.\n")]);
+    sb.run(&["index"]).assert_code(0);
+    let sub = sb.root.join("vault/sub");
+    let permissions = std::fs::metadata(&sub).unwrap().permissions();
+    std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // A privileged test process can still read chmod 000 directories.
+    let blocked = std::fs::read_dir(&sub).is_err();
+    let refresh = blocked.then(|| sb.run(&["index"]));
+    std::fs::set_permissions(&sub, permissions).unwrap();
+    let Some(refresh) = refresh else { return };
+    refresh.assert_code(1);
+    assert!(refresh.error().contains("incomplete vault scan"), "{}", refresh.stderr);
+
+    let find = || sb.run(&["search", "--mode", "lexical", "--query", "Orchidsteel"]);
+    assert_eq!(find().json()["hits"][0]["path"], "sub/note.md");
+    std::fs::remove_file(sub.join("note.md")).unwrap();
+    let reindexed = sb.run(&["index"]);
+    reindexed.assert_code(0);
+    assert_eq!(reindexed.json()["reports"][0]["removed"], 1);
+    assert!(find().json()["hits"].as_array().unwrap().is_empty());
 }

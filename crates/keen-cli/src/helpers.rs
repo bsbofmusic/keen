@@ -372,16 +372,12 @@ pub fn get_windowed(
         .with_context(|| format!("source file of `{rel}` in collection `{}`", c.name))?;
     // Indexed paths come from a scan of the root, but a symlink swapped in
     // since then must not turn `get` into a reader of arbitrary files.
-    if !file.starts_with(&root) || !file.is_file() {
+    if !file.starts_with(&root) {
         bail!("`{rel}` does not resolve to a file inside collection `{}`", c.name);
     }
-    let size = std::fs::metadata(&file).with_context(|| format!("stat {}", file.display()))?.len();
-    if size > keen_core::writer::MAX_DOC_BYTES {
-        bail!("`{rel}` is {size} bytes, above the {} byte limit", keen_core::writer::MAX_DOC_BYTES);
-    }
-    let bytes = std::fs::read(&file).with_context(|| format!("read {}", file.display()))?;
-    let raw = String::from_utf8(bytes).map_err(|_| anyhow!("`{rel}` is not valid UTF-8"))?;
-    let stale = keen_core::parse::parse_document(rel, &raw, 0, 0).doc_hash != indexed_hash;
+    let (raw, _) = keen_core::writer::read_doc_bounded(&file, keen_core::writer::MAX_DOC_BYTES)
+        .with_context(|| format!("read source file of `{rel}` in collection `{}`", c.name))?;
+    let stale = keen_core::parse::doc_hash_of(&raw) != indexed_hash;
 
     let body = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
     // Split on `\n` only, so a CRLF file keeps its `\r`; a final newline does
@@ -829,6 +825,23 @@ mod tests {
         let v = get_windowed(&f.cfg, &f.index_dir, vec![], Some("a.md"), Some(1), Some(2), &[]).unwrap();
         assert_eq!(v["chunks"][0]["text"], "one\r\ntwo\r");
         assert_eq!(v["window"]["total_lines"], 3);
+    }
+
+    #[test]
+    fn a_window_refuses_oversized_or_non_regular_replacements() {
+        let f = fixture("window-bounded", &[("a.md", "one\ntwo\n")], false);
+        index(&f);
+        let path = f.vault.join("a.md");
+        let get = || get_windowed(&f.cfg, &f.index_dir, vec![], Some("a.md"), None, Some(1), &[]);
+        std::fs::File::create(&path).unwrap().set_len(keen_core::writer::MAX_DOC_BYTES + 1).unwrap();
+        let err = get().unwrap_err();
+        assert!(format!("{err:#}").contains("byte limit"), "{err:#}");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let err = format!("{:#}", get().unwrap_err());
+        assert!(err.contains("read source file"), "{err}");
+        #[cfg(unix)]
+        assert!(err.contains("regular file"), "{err}");
     }
 
     #[test]

@@ -141,6 +141,9 @@ fn bg_spawn_disabled() -> bool {
 
 #[cfg(unix)]
 fn pid_alive(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
     // SAFETY: `kill(pid, 0)` delivers no signal; it only reports whether the
     // process exists (0), or exists under another user (EPERM), or is gone
     // (ESRCH). It touches no memory owned by this process.
@@ -744,6 +747,15 @@ mod tests {
         // pid 1 exists but is not ours; a pid that cannot exist is dead.
         write(&f, &stamp_spawning(now_millis(), u32::MAX - 1));
         assert!(matches!(decide_now(&f, &sw), Decision::Request));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_pid_values_that_do_not_name_one_process() {
+        for pid in [0, i32::MAX as u32 + 1, u32::MAX] {
+            assert!(!pid_alive(pid), "invalid pid {pid}");
+        }
+        assert!(pid_alive(std::process::id()));
     }
 
     #[test]
