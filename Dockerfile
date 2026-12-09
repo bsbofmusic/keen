@@ -1,7 +1,7 @@
 # Minimal container for running keen as a read-only stdio MCP server (Glama / Docker compatible).
 FROM alpine:3.21
 
-ARG KEEN_VERSION=v0.3.2
+ARG KEEN_VERSION=v0.3.3
 
 RUN apk add --no-cache ca-certificates curl \
     && curl -fsSL "https://github.com/bsbofmusic/keen/releases/download/${KEEN_VERSION}/keen-linux-x86_64" -o /usr/local/bin/keen \

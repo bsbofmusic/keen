@@ -41,7 +41,7 @@ You don't need an API key or GPU to start. Pick the mode that fits your moment, 
 
 ## 100% Public-Crate Foundation (Zero Reinvented Wheels)
 
-`keen` follows a strict **"public crates for the chassis, thin Rust glue for the retrieval brain"** philosophy. Every foundational layer is delegated to a battle-tested upstream Rust crate (**100% of infrastructure slots, >95% of the 14 MB binary, 270 crates in `Cargo.lock`**), keeping long-term maintenance tax near zero:
+`keen` follows a strict **"public crates for the chassis, thin Rust glue for the retrieval brain"** philosophy. Every foundational layer is delegated to a battle-tested upstream Rust crate (**100% of infrastructure slots, >95% of the 14 MB binary, 275 crates in `Cargo.lock`**), keeping long-term maintenance tax near zero:
 
 | Layer | Upstream Public Crate | Why We Use It (Plain English) |
 | :--- | :--- | :--- |
@@ -92,7 +92,7 @@ Upstream dependencies are tracked automatically via **weekly Dependabot PRs** (`
 <details>
 <summary><b>Click to view all 34 Built-In Retrieval & Safety Mechanisms</b></summary>
 
-1. **Weighted BM25F** (`path`/`title`/`heading`/`body`/`tags`)
+1. **Weighted BM25F** (`path`/`title`/`heading`/`body`/`tags`, FTS5 deferred `JOIN` + bounded parallel search)
 2. **CJK Per-Char Tokenization** (fixes SQLite FTS5's 2-character Chinese zero-hit blind spot)
 3. **CJK Long-Query Rarest-First Fallback** (cuts unspaced sentence BM25 from ~2.5 s to ~150 ms)
 4. **Identifier Splitting** (`margin_bypass` matches both `bypass` and `margin_bypass`)
@@ -110,22 +110,22 @@ Upstream dependencies are tracked automatically via **weekly Dependabot PRs** (`
 16. **Throttled In-Process `auto_sync`** (full-stage time budget + `mtime`-storm tolerance + soft lag reminders, 0 MB idle RAM)
 17. **Backlink Graph Boost** (`[[wikilinks]]` + `sources` in-degree, `+0.05` cap, zero re-embedding)
 18. **Business-Date Recency Decay** (prefers frontmatter `date`/`started_at`/`created` over `mtime`)
-19. **Vector Search (`sqlite-vec`)** (single-file ACID, isolated behind a swappable adapter)
+19. **Vector Search (`sqlite-vec`)** (single-file ACID, embed/BM25F overlap & parallel KNN behind a swappable adapter)
 20. **Matryoshka (MRL) Dimension Truncation** (configurable per collection)
 21. **Scalar Quantization** (`int8` 4x smaller or `f32`)
 22. **Query Instruction Prefix** (opt-in for Qwen3 / instruction-tuned embedding models)
-23. **Query Embedding LRU Cache** (keyed on endpoint + model + dims + instruction)
+23. **Query Embedding LRU Cache** (keyed on endpoint + model + dims + instruction, throttled LRU writes)
 24. **RRF Candidate Merge** (rank-based candidate pooling with top-rank bonuses)
 25. **Intent-Weighted Convex Fusion** (blends normalized BM25 and cosine similarity honestly)
 26. **Proximity Boost** (`FTS5 NEAR` bonus up to `+0.06`, never drops hits)
-27. **Optional Cross-Encoder Rerank** (0.4 fused + 0.6 rerank over top candidates)
+27. **Optional Cross-Encoder Rerank** (0.4 fused + 0.6 rerank via shared keep-alive HTTP pool; skips single-candidate sets)
 28. **Reranker Margin Bypass** (skips rerank HTTP round-trip when top-1 is already decisive)
 29. **MMR Diversity Re-Ordering** (prevents near-duplicate passages from crowding the window)
 30. **Per-Document Quota** (default max 2 chunks per file)
 31. **Adjacent Chunk Dedup** (removes touching line ranges from the same document)
 32. **AutoCut Cliff Detection** (trims padded tail results automatically)
 33. **Off-Topic Signal & Lexical Grounding** (anti-hallucination safety net for AI agents)
-34. **Diagnostic Suite** (`keen status`, `keen doctor` with bounded `keen.log` diagnostics & lag reporting, `keen miss`, `keen prune`)
+34. **Diagnostic Suite** (O(1) `keen status` stats cache, `keen doctor` with bounded `keen.log` diagnostics, `embed_ms`/`hydrate_ms` routing, `keen miss`, `keen prune`)
 
 </details>
 

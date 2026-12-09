@@ -165,14 +165,15 @@ fn parse_frontmatter(front: &str) -> (Frontmatter, Option<String>) {
 }
 
 /// YAML 1.2 core schema, so `no`/`yes`/`on`/`off` stay text, and every spelling
-/// serde-saphyr can hand back verbatim is kept verbatim (`007`, `1_000`).
+/// serde-saphyr 3.0 can preserve as text is kept verbatim (`007` via
+/// `leading_zero_numbers_as_strings`, `1_000` via `allow_numeric_underscores = false`).
 /// Repeated keys are forwarded rather than rejected: both reach `extra`, and
 /// for a typed key the last one wins, as it always did.
 fn yaml_options() -> Options {
     let mut o = Options::default();
     o.strict_booleans = true;
     o.leading_zero_numbers_as_strings = true;
-    o.underscored_numbers_as_strings = true;
+    o.allow_numeric_underscores = false;
     o.duplicate_keys = DuplicateKeyPolicy::PassThrough;
     o.non_finite_float_policy = NonFiniteFloatPolicy::AsString;
     o.with_snippet = false;
@@ -182,12 +183,12 @@ fn yaml_options() -> Options {
 /// A YAML value reduced to what keen indexes: scalars as text, sequences and
 /// mappings. Aliases and merge keys are already expanded by the parser.
 ///
-/// serde-saphyr hands numbers and booleans to a visitor already converted, so
-/// those are rendered back from their value: decimal integers and
-/// `true`/`false` come out as written, but `0.80` becomes `0.8`, `0x1F` becomes
-/// `31` and `True` becomes `true`. Strings, dates and `007`/`1_000` (kept by
-/// the options below) are verbatim. None of the 19,500 notes in the vault is
-/// affected.
+/// serde-saphyr hands numbers (up to 128-bit integers) and booleans to a
+/// visitor already converted, so those are rendered back from their value:
+/// decimal integers (including `i128`/`u128`) and `true`/`false` come out as
+/// written, but `0.80` becomes `0.8`, `0x1F` becomes `31` and `True` becomes
+/// `true`. Strings, dates and `007`/`1_000` (kept by `yaml_options()` above)
+/// are verbatim. None of the 19,500 notes in the vault is affected.
 #[derive(Debug)]
 enum Node {
     Null,
@@ -232,7 +233,15 @@ impl<'de> Visitor<'de> for NodeVisitor {
         Ok(Node::Scalar(v.to_string()))
     }
 
+    fn visit_i128<E>(self, v: i128) -> Result<Node, E> {
+        Ok(Node::Scalar(v.to_string()))
+    }
+
     fn visit_u64<E>(self, v: u64) -> Result<Node, E> {
+        Ok(Node::Scalar(v.to_string()))
+    }
+
+    fn visit_u128<E>(self, v: u128) -> Result<Node, E> {
         Ok(Node::Scalar(v.to_string()))
     }
 
@@ -607,6 +616,26 @@ mod tests {
         assert_eq!(
             extra(&d),
             [("a", "0.8"), ("b", "1"), ("c", "12"), ("d", "0.80"), ("e", ".inf"), ("f", "31")]
+        );
+    }
+
+    #[test]
+    fn serde_saphyr_3_keeps_underscored_leading_zero_and_128_bit_integers() {
+        let d = fm(concat!(
+            "underscored: 1_000\n",
+            "leading_zero: 007\n",
+            "big_u128: 18446744073709551616\n",
+            "big_i128: -170141183460469231731687303715884105727\n",
+        ));
+        assert_eq!(d.frontmatter_warning, None);
+        assert_eq!(
+            extra(&d),
+            [
+                ("underscored", "1_000"),
+                ("leading_zero", "007"),
+                ("big_u128", "18446744073709551616"),
+                ("big_i128", "-170141183460469231731687303715884105727"),
+            ]
         );
     }
 

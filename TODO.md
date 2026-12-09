@@ -1,7 +1,7 @@
 # TODO
 
 Live progress ledger. "DONE" means the behaviour is exercised by a test or a
-recorded real run, not that the file exists. Snapshot: v0.3.2, 34 mechanisms
+recorded real run, not that the file exists. Snapshot: v0.3.3, 34 mechanisms
 reported by `keen status`, plus `version`, `full_blood`, `switches`,
 `capabilities`, and `orphans` blocks.
 
@@ -76,17 +76,17 @@ column is the intent, not a promise.
 | module | version | responsibility | upstream tracking |
 |---|---|---|---|
 | `rusqlite` | 0.43.0 (was 0.31.0) | SQLite access; `bundled` feature, no system libsqlite3 | track upstream minors. 0.43 changed the `libsqlite3-sys` `sqlite3_auto_extension` callback: `pzErrMsg` is now `*mut *mut c_char`, adjusted in `schema.rs`. Bindgen correction, not an ABI change |
-| `ureq` | 3.5.2 (was 2.12.1) | HTTP for embeddings and rerank | track 3.x. Migration added opt-in environment proxy and system roots; 2.x API is gone (see the README for the four call-site changes) |
+| `ureq` | 3.6.0 | HTTP for embeddings and rerank | track 3.x (`aws-lc-rs` default TLS backend; `Content-Length` reuse & shared keep-alive `Agent` pool; 2.x API is gone — see `docs/ARCHITECTURE.md` for call-site details) |
 | `sqlite-vec` | `=0.1.9` (pinned) | vector index as a SQLite extension | follow upstream `0.1.10+` and IVF-DiskANN; no alpha builds; no hand-rolled ANN index |
-| `serde` | 1.0.229 | derive + config model | current; no migration outstanding |
-| `serde_json` | 1.0.154 | CLI/MCP JSON | current; no migration outstanding |
+| `serde` | 1.0.230 | derive + config model | current; no migration outstanding |
+| `serde_json` | 1.0.157 | CLI/MCP JSON | current; no migration outstanding |
 | `regex` | 1.13.2 | tokenizer, identifier split, date patterns | current; no migration outstanding |
-| `toml` | 0.8.23 | config parsing | current; no migration outstanding |
+| `toml` | 1.2.3+spec-1.1.0 | config parsing | current; no migration outstanding |
 | `chrono` | 0.4.45 | timestamps, recency arithmetic | current; no migration outstanding |
-| `sha2` | 0.10.9 | content addressing and cache keys | current; no migration outstanding |
+| `sha2` | 0.11.3 | content addressing and cache keys | current; eliminates duplicate 0.10 in lockfile |
 | `hex` | 0.4.3 | digest encoding | current; no migration outstanding |
 | `anyhow` | 1.0.105 | error context | current; no migration outstanding |
-| `walkdir` | 2.5.1 | vault enumeration | current; no migration outstanding |
+| `walkdir` | 3.1.0 | vault enumeration (dev-only parity reference) | current; dev-dependency only (runtime uses `ignore`) |
 
 No `clap`: the CLI parses its own `--flags`, which is what makes "unknown flag =
 exit 1 with the accepted list" cheap to enforce.
@@ -135,6 +135,14 @@ exit 1 with the accepted list" cheap to enforce.
 | Full-stage `auto_sync` deadline + `mtime`-storm prioritization + WAL/rerank timeout bounds | DONE | `autosync::tests`, `writer::autosync_budget_tests`, `provider::tests::rerank_bounded_times_out_promptly_on_slow_server`; real VPS migration `mtime` storm verified well below 20 s gateway idle timeout |
 | Pending-vector state consistency (`auto_sync_pending_embed`), backoff anti-livelock, clock-skew self-heal | DONE | `autosync::tests` (deferred embed resume, lexical→hybrid handoff, zero-progress backoff + manual index clear, future `.sync` skew); independent `hlds` adversarial re-audit PASS |
 | Actionable `auto_sync_reminder` notes + bounded `<index_dir>/keen.log` (≤2 MiB, `0600`, symlink-safe) + `doctor` diagnostics | DONE | `diaglog::tests`, `cli_binary` & `mcp_stdio` integration tests (480/480 workspace tests green, 0 warnings, 0 bytes MCP stderr) |
+
+## v0.3.3 (zero-cost speedups, bounded parallel search, latest-stable deps)
+
+| area | status | evidence |
+|---|---|---|
+| P0 zero-cost search & status optimizations (FTS5 deferred `JOIN`, `open_ro` + `prepare_cached`, targeted hydration, `meta` `O(1)` stats cache, keep-alive `SHARED_AGENT`, single-candidate rerank skip, throttled `QueryCache` LRU writes, `embed_ms`/`hydrate_ms` routing) | DONE | `lexical::diversity_tests::deferred_join_matches_legacy_direct_join_with_ties_and_exclusions`, `proximity::tests::near_hits_deferred_join_matches_legacy_and_filtered`, `writer::autosync_budget_tests::collection_stats_uses_cached_meta_and_falls_back_cleanly`, `qcache::tests::open_sets_user_version_and_throttles_hits_below_half_capacity`, `schema::tests::open_ro_sets_query_only`, `search::p0_p1_tests::single_candidate_rerank_skip_honors_min_score`, `search::p0_p1_tests::routing_reports_embed_ms_and_hydrate_ms_within_total_ms`; live 6-DB `keen status` 10.69 s → 83.6 ms cold / 152 ms → 7.0 ms warm |
+| P1 zero-dependency bounded parallel search (`std::thread::scope`, global `min(ncpu, 4)` budget, Phase 1 embed/BM25F overlap, Phase 2 parallel KNN/backlinks, deterministic `names` merge) | DONE | `search::p0_p1_tests::serial_vs_parallel_equivalence_and_worker_budget`, `search::p0_p1_tests::run_work_stealing_propagates_worker_panic`; real 6-DB hybrid -35% to -38%, Phase 1 embed/BM25F overlap hides 309 ms RTT, bit-for-bit deterministic parity verified; independent `hlds` audit + re-audit PASS |
+| Full latest-stable dependency refresh (all 20 direct workspace crates, `sqlite-vec =0.1.9` pinned, `serde-saphyr 3.0.0` `allow_numeric_underscores = false` + `i128`/`u128` visitor) | DONE | `rmcp 3.12.1`, `serde 1.0.230`, `serde_json 1.0.157`, `ureq 3.6.0`, `sha2 0.11.3`, `toml 1.2.3+spec-1.1.0`, `serde-saphyr 3.0.0`, `walkdir 3.1.0`; `parse::tests::serde_saphyr_3_keeps_underscored_leading_zero_and_128_bit_integers` + `real_vault_frontmatter_parity` + `real_vault_scan_parity` green |
 
 ## Known gaps
 

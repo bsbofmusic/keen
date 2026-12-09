@@ -61,7 +61,7 @@ interpreter, no shared libraries), built and smoke-tested on Ubuntu, Debian,
 Rocky and Alpine by `.github/workflows/release.yml`:
 
 ```bash
-v=v0.3.2; base=https://github.com/bsbofmusic/keen/releases/download/$v
+v=v0.3.3; base=https://github.com/bsbofmusic/keen/releases/download/$v
 curl -fsSLO $base/keen-linux-x86_64 -fsSLO $base/keen-linux-x86_64.sha256
 sha256sum -c keen-linux-x86_64.sha256 && install -m 0755 keen-linux-x86_64 ~/.local/bin/keen
 ```
@@ -119,6 +119,7 @@ query_operators = true                # "exact phrase" and -exclusion across bot
 auto_sync = true                      # throttled pre-query incremental catch-up (zero daemon)
 auto_sync_cooldown_secs = 60          # per-collection cooldown between completed syncs
 auto_sync_budget_ms = 3000            # shared wall-clock budget per search before auto_sync:partial
+parallel = true                       # bounded zero-dep parallel search + embed/BM25F overlap
 [index]
 embed_limit = 0                       # 0 = unlimited (protected by vhash idempotency + 3-failure breaker); set >0 to cap
 [synonyms]
@@ -242,7 +243,7 @@ an embedding — fresh text or an interrupted embed pass — and `keen index
 read shows `error` instead of disappearing from `status` and `doctor`.
 
 `--explain` adds `score_breakdown` (bm25_raw, bm25_norm, vec_sim, rrf, bonuses)
-and `routing` (per-arm timings, `alpha`, candidates, rerank skip reason); `keen
+and `routing` (per-arm timings incl. `embed_ms` and `hydrate_ms`, `alpha`, candidates, rerank skip reason); `keen
 miss --query … --path <rel>` replays the pipeline and names the first stage
 that dropped that file.
 
@@ -444,29 +445,29 @@ both Cargo (minor/patch grouped) and GitHub Actions; each PR triggers CI tests
 | crate | version | responsibility | tracking |
 |---|---|---|---|
 | `rusqlite` | 0.43.0 (from 0.31.0) | SQLite access; `bundled` feature, so no system libsqlite3 | track upstream minor releases. 0.43 changed the `libsqlite3-sys` `sqlite3_auto_extension` callback signature: `pzErrMsg` is now `*mut *mut c_char`, and `crates/keen-core/src/schema.rs` was adjusted. This is a bindgen correction, not an ABI change — the callback receives the same three pointers |
-| `ureq` | 3.5.2 (from 2.12.1) | HTTP client for embedding and rerank calls | track 3.x. Migration added native environment-proxy support and system roots; the 2.x API is gone (see notes below) |
+| `ureq` | 3.6.0 (from 3.5.2) | HTTP client for embedding and rerank calls | track 3.x. 3.6.0 switches default rustls crypto provider from `ring` to `aws-lc-rs` (with prebuilt `x86_64-unknown-linux-musl` bindings) and adds Content-Length connection reuse (#1246); keen shares a process-wide `ureq::Agent` pool (`SHARED_AGENT`) with per-request timeouts |
 | `sqlite-vec` | `=0.1.9` (pinned) | vector index loaded as a SQLite extension | follow upstream `0.1.10+` and the IVF-DiskANN release; do not adopt alpha builds; do not hand-roll an ANN index. Its embedded SQLite redefines `uint8_t` from the BSD `u_int*_t` names, which musl lacks ([#314](https://github.com/asg017/sqlite-vec/issues/314)), so musl builds force-include `scripts/musl-compat.h`; delete that file when upstream fixes it |
-| `serde` | 1.0.229 | config and JSON derive | current; no migration outstanding |
-| `serde_json` | 1.0.154 | JSON output for the CLI and MCP | current; no migration outstanding |
+| `serde` | 1.0.230 | config and JSON derive | current; no migration outstanding |
+| `serde_json` | 1.0.157 | JSON output for the CLI and MCP | current; no migration outstanding |
 | `regex` | 1.13.2 | tokenizer, identifier and date-pattern matching | current; no migration outstanding |
-| `toml` | 0.8.23 | config parsing | current; no migration outstanding |
+| `toml` | 1.2.3+spec-1.1.0 | config parsing | upgraded from 0.8.23 in v0.3.3; TOML 1.1 spec support |
 | `chrono` | 0.4.45 | timestamps and recency arithmetic | current; no migration outstanding |
-| `sha2` | 0.10.9 | content addressing (`vhash`, chunk ids, cache keys) | current; no migration outstanding |
+| `sha2` | 0.11.3 | content addressing (`vhash`, chunk ids, cache keys) | upgraded from 0.10.9 in v0.3.3, eliminating duplicate `sha2` 0.10 in `Cargo.lock` |
 | `hex` | 0.4.3 | hex encoding of digests | current; no migration outstanding |
 | `anyhow` | 1.0.105 | error context in the CLI and core | current; no migration outstanding |
 | `clap` | 4.6.10 | CLI parsing, generated help and usage errors (derive) | replaced the hand-rolled parser in v0.2.0; keep the derive API |
 | `ignore` | 0.4.35 | vault file enumeration with `.gitignore` / `.ignore` / `.keenignore` semantics | replaced `walkdir` in v0.2.0; `walkdir` is now only a dev-dependency (the parity test keeps the old scanner as a reference) |
-| `serde-saphyr` | 2.2.0 | YAML 1.2 frontmatter parser (`#![forbid(unsafe_code)]`) | replaced the hand-rolled header parser in v0.2.0. `serde_yaml` is unmaintained and `serde_yml` has an advisory; neither may be substituted |
+| `serde-saphyr` | 3.0.0 | YAML 1.2 frontmatter parser (`#![forbid(unsafe_code)]`) | upgraded from 2.2.0 in v0.3.3 (`allow_numeric_underscores = false` + `visit_i128`/`visit_u128`); `serde_yaml` is unmaintained and `serde_yml` has an advisory; neither may be substituted |
 | `pulldown-cmark` | 0.13.6 | CommonMark parsing: heading detection (fences, setext, nesting) and the opt-in structure-aware splitter | v0.2.0; heading detection no longer guesses from `#` prefixes |
 | `text-splitter` | 0.33.6 | `MarkdownSplitter` for `chunking = "markdown"` | v0.2.0, opt-in. Pulls `icu_segmenter`, which costs ~3 MB of binary; `chunking = "window"` (the default) does not use it at runtime |
-| `rmcp` | 3.12.0 | MCP server over stdio with generated JSON Schema | replaced the hand-written JSON-RPC loop in v0.2.0. Features are deliberately minimal (`server`, `macros`, `transport-io`); no `reqwest`/`openssl` may enter the tree, or the static musl release breaks |
+| `rmcp` | 3.12.1 | MCP server over stdio with generated JSON Schema | replaced the hand-written JSON-RPC loop in v0.2.0. Features are deliberately minimal (`server`, `macros`, `transport-io`); no `reqwest`/`openssl` may enter the tree, or the static musl release breaks |
 | `tokio` | 1 | runtime underneath `rmcp` (`rt` only, current-thread; blocking work stays on `spawn_blocking`) | keep the feature set minimal |
 | `serde_path_to_error` | 0.1 | names the offending argument in MCP `invalid params` messages | v0.2.0 |
-| `walkdir` | 2.5.1 | dev-dependency only: the pre-`ignore` scanner kept as the reference for the parity test | do not reintroduce it on the runtime path |
+| `walkdir` | 3.1.0 | dev-dependency only: the pre-`ignore` scanner kept as the reference for the parity test | do not reintroduce it on the runtime path |
 
 Two ureq migration details are worth keeping:
 
-- **Proxies come from the environment.** ureq 3.5's default config already
+- **Proxies come from the environment.** ureq 3.x's default config already
   reads `ALL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY`
   (`Proxy::try_from_env()`); keen sets the same value explicitly on the agent it
   builds, which is redundant but keeps the behaviour visible at the call site.
@@ -493,6 +494,39 @@ Every run after that is incremental: only changed files and changed paragraphs
 are redone.
 
 ## Changelog
+
+### v0.3.3
+
+Zero-cost SQLite/HTTP search and status speedups, bounded zero-dependency
+parallel search across collections, and a full refresh of all 20 direct
+workspace crates to their latest stable releases.
+
+- **P0 zero-cost search & status optimizations.** `lexical.rs` and
+  `proximity.rs` now use an FTS5 deferred `JOIN` subquery when unfiltered (rank
+  inside FTS5 first, join `chunks` only for top-`limit` hits). Each search
+  reuses one open read-only `Connection` per collection across phases and
+  hydration, uses `prepare_cached`, targets hydration by collection (`hydrate_text`
+  / `hydrate_by_ids`), and skips `load_chunk_date` unless `--explain` or
+  recency decay requires it. `collection_stats` reads O(1) cached `stat_docs` /
+  `stat_chunks` / `stat_vectors` keys in `meta` with atomic invalidation on
+  writes (and live `COUNT(*)` fallback if missing/partial). `provider.rs`
+  shares a process-wide `ureq::Agent` keep-alive pool (`SHARED_AGENT`) with
+  per-request timeouts. Single-candidate reranking (`scored.len() <= 1`) is
+  skipped when `min_score <= 0.0` (`rerank_skip_reason = "single_candidate"`).
+  `QueryCache` sets `PRAGMA user_version = 1` and throttles LRU `UPDATE` writes
+  below half capacity, `schema::open_ro` sets `PRAGMA query_only=ON`, and
+  `Routing` now surfaces `embed_ms` and `hydrate_ms`.
+- **P1 zero-dependency bounded parallel search.** `[search].parallel = true`
+  (default) runs `std::thread::scope` with a global `ACTIVE_SEARCH_WORKERS`
+  budget capped at `min(ncpu, 4)` and file-size-descending work-stealing across
+  collections: Phase 1 overlaps remote `embed_query` (on cache miss) with
+  local BM25F retrieval, Phase 2 parallelizes vector KNN and backlinks, and
+  results merge deterministically in `names` order.
+- **Latest-stable public-crate refresh.** All 20 direct workspace dependencies
+  are on latest crates.io stable (`rmcp 3.12.1`, `serde 1.0.230`,
+  `serde_json 1.0.157`, `ureq 3.6.0`, `sha2 0.11.3`, `toml 1.2.3+spec-1.1.0`,
+  `serde-saphyr 3.0.0`, `walkdir 3.1.0`), keeping `sqlite-vec =0.1.9` pinned
+  and MSRV at `1.90`.
 
 ### v0.3.2
 
