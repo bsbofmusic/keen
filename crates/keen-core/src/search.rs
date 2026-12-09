@@ -28,7 +28,84 @@ use crate::vector;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+static ACTIVE_SEARCH_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+fn available_cpus() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+}
+
+struct WorkerBudgetGuard<'a> {
+    counter: &'a AtomicUsize,
+    reserved: usize,
+}
+
+impl Drop for WorkerBudgetGuard<'_> {
+    fn drop(&mut self) {
+        if self.reserved > 0 {
+            self.counter.fetch_sub(self.reserved, Ordering::AcqRel);
+        }
+    }
+}
+
+fn acquire_worker_budget(want_helpers: usize) -> (WorkerBudgetGuard<'static>, usize) {
+    acquire_worker_budget_on(&ACTIVE_SEARCH_WORKERS, want_helpers)
+}
+
+fn acquire_worker_budget_on(
+    counter: &AtomicUsize,
+    want_helpers: usize,
+) -> (WorkerBudgetGuard<'_>, usize) {
+    let global_cap = available_cpus().min(4);
+    if global_cap <= 1 {
+        return (WorkerBudgetGuard { counter, reserved: 0 }, 0);
+    }
+    loop {
+        let cur = counter.load(Ordering::Acquire);
+        if cur >= global_cap {
+            return (WorkerBudgetGuard { counter, reserved: 0 }, 0);
+        }
+        let avail = global_cap - cur;
+        let helpers = want_helpers.min(avail.saturating_sub(1));
+        let reserve = 1 + helpers;
+        if counter
+            .compare_exchange_weak(cur, cur + reserve, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return (WorkerBudgetGuard { counter, reserved: reserve }, helpers);
+        }
+    }
+}
+
+fn run_work_stealing<F>(work_order: &[usize], granted_helpers: usize, f: F)
+where
+    F: Fn(usize) + Sync,
+{
+    if granted_helpers == 0 || work_order.len() <= 1 {
+        for &idx in work_order {
+            f(idx);
+        }
+        return;
+    }
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|sc| {
+        for _ in 0..granted_helpers {
+            sc.spawn(|| {
+                while let Some(&idx) = work_order.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    f(idx);
+                }
+            });
+        }
+        while let Some(&idx) = work_order.get(next.fetch_add(1, Ordering::Relaxed)) {
+            f(idx);
+        }
+    });
+}
 
 pub struct SearchRequest<'a> {
     pub query: &'a str,
@@ -286,11 +363,14 @@ impl<'a> Engine<'a> {
             None
         };
 
-        let query_vec = if let Some(e) = &embedder {
+        let mut cache_key: Option<String> = None;
+        let mut query_vec: Option<Vec<f32>> = None;
+        let mut need_embed = false;
+        if let Some(e) = &embedder {
             // The key carries the *effective* instruction state, so toggling
             // `provider.query_instruction.enabled` cannot serve a vector that
             // was produced under the other setting.
-            let cache_key = crate::qcache::key(
+            let ck = crate::qcache::key(
                 e.provider_id(),
                 &e.endpoint(),
                 e.model_id(),
@@ -298,28 +378,142 @@ impl<'a> Engine<'a> {
                 e.instruction_template(),
                 &clean_query,
             );
-            let cached = cache.as_ref().and_then(|c| c.get(&cache_key, e.native_dims()));
+            let cached = cache.as_ref().and_then(|c| c.get(&ck, e.native_dims()));
             match cached {
                 Some(v) => {
                     cache_hit = true;
-                    Some(v)
+                    query_vec = Some(v);
                 }
-                None => match e.embed_query(&clean_query) {
-                    Ok(v) => {
-                        if let Some(c) = &cache {
-                            let _ = c.put(&cache_key, e.native_dims(), &v);
-                        }
-                        Some(v)
-                    }
-                    Err(err) => {
-                        notes.push(format!("vector_unavailable: {err:#}"));
-                        None
-                    }
-                },
+                None => {
+                    need_embed = true;
+                    cache_key = Some(ck);
+                }
             }
-        } else {
-            None
+        }
+
+        let tok_opts = crate::tokenize::TokenizeOptions {
+            identifier_split: sw.identifier_split,
         };
+        let parallel = self.cfg.search.parallel;
+        let mut work_order: Vec<usize> = (0..names.len()).collect();
+        if parallel && names.len() > 1 {
+            let sizes: Vec<u64> = names
+                .iter()
+                .map(|n| std::fs::metadata(self.db_path(n)).map(|m| m.len()).unwrap_or(0))
+                .collect();
+            work_order.sort_by(|&a, &b| sizes[b].cmp(&sizes[a]).then_with(|| a.cmp(&b)));
+        }
+        let (budget_guard, granted_helpers) = if parallel {
+            let want_helpers = available_cpus().min(names.len()).min(4).saturating_sub(1);
+            acquire_worker_budget(want_helpers)
+        } else {
+            (WorkerBudgetGuard { counter: &ACTIVE_SEARCH_WORKERS, reserved: 0 }, 0)
+        };
+        let slots: Vec<Mutex<CollectionSlot>> =
+            (0..names.len()).map(|_| Mutex::new(CollectionSlot::default())).collect();
+        let phase_ctx = PhaseCtx {
+            names: &names,
+            sw: &sw,
+            ops: &ops,
+            clean_query: &clean_query,
+            hints: &hints,
+            filter_sql: filter_sql.as_ref(),
+            embedder: embedder.as_ref(),
+            tok_opts,
+            explain: req.explain,
+        };
+
+        // Phase 1: overlap query embedding (on cache miss) with local lexical
+        // retrieval across collections.
+        let (embed_result, embed_elapsed, bm25_elapsed) =
+            if parallel && (need_embed || granted_helpers > 0) {
+                std::thread::scope(|sc| {
+                    let embed_handle = if need_embed {
+                        embedder.as_ref().map(|e| {
+                            sc.spawn(|| {
+                                let t_e = Instant::now();
+                                let res = e.embed_query(&clean_query);
+                                (res, t_e.elapsed())
+                            })
+                        })
+                    } else {
+                        None
+                    };
+                    let t_lex = Instant::now();
+                    run_work_stealing(&work_order, granted_helpers, |idx| {
+                        self.run_phase1_slot(idx, &phase_ctx, &slots);
+                    });
+                    let bm25_elapsed = t_lex.elapsed();
+                    let (embed_result, embed_elapsed) = match embed_handle {
+                        Some(h) => match h.join() {
+                            Ok((res, dur)) => (Some(res), dur),
+                            Err(_) => (
+                                Some(Err(anyhow::anyhow!("embedding worker panicked"))),
+                                Duration::ZERO,
+                            ),
+                        },
+                        None => (None, Duration::ZERO),
+                    };
+                    (embed_result, embed_elapsed, bm25_elapsed)
+                })
+            } else {
+                let (embed_result, embed_elapsed) = if need_embed {
+                    if let Some(e) = &embedder {
+                        let t_e = Instant::now();
+                        let res = e.embed_query(&clean_query);
+                        (Some(res), t_e.elapsed())
+                    } else {
+                        (None, Duration::ZERO)
+                    }
+                } else {
+                    (None, Duration::ZERO)
+                };
+                let t_lex = Instant::now();
+                for idx in 0..names.len() {
+                    self.run_phase1_slot(idx, &phase_ctx, &slots);
+                }
+                let bm25_elapsed = t_lex.elapsed();
+                (embed_result, embed_elapsed, bm25_elapsed)
+            };
+
+        let mut embed_err_note: Option<String> = None;
+        if let Some(res) = embed_result {
+            match res {
+                Ok(v) => {
+                    if let (Some(c), Some(e), Some(ck)) = (&cache, &embedder, &cache_key) {
+                        let _ = c.put(ck, e.native_dims(), &v);
+                    }
+                    query_vec = Some(v);
+                }
+                Err(err) => {
+                    embed_err_note = Some(format!("vector_unavailable: {err:#}"));
+                }
+            }
+        }
+
+        // Phase 2: vector KNN + backlink lookups (reusing the open Connection
+        // inside each slot). When `embedder.is_none()`, backlinks already ran
+        // at the end of Phase 1.
+        let vec_elapsed = if embedder.is_some() {
+            let t_v = Instant::now();
+            if parallel {
+                run_work_stealing(&work_order, granted_helpers, |idx| {
+                    self.run_phase2_slot(idx, &phase_ctx, query_vec.as_deref(), &slots);
+                });
+            } else {
+                for idx in 0..names.len() {
+                    self.run_phase2_slot(idx, &phase_ctx, query_vec.as_deref(), &slots);
+                }
+            }
+            t_v.elapsed()
+        } else {
+            Duration::ZERO
+        };
+        drop(budget_guard);
+
+        if let Some(n) = embed_err_note {
+            notes.push(n);
+        }
         if cache_hit {
             notes.push("query_cache_hit".into());
         }
@@ -329,193 +523,75 @@ impl<'a> Engine<'a> {
         // configured alpha for a BM25-only collection claims semantic ranking
         // that never happened; the collection's share is dropped instead.
         let now_secs = chrono::Utc::now().timestamp();
-        let mut bm25_elapsed = std::time::Duration::ZERO;
-        let mut vec_elapsed = std::time::Duration::ZERO;
         // Effective vector weight: the intent alpha, but only if at least one
         // searched collection actually answered from its vector arm.
         let alpha: f32;
         let mut any_vector_evidence = false;
         let mut vectorless: Vec<String> = Vec::new();
         let mut alpha_note: Option<String> = None;
-        for name in &names {
+        let mut open_conns: Vec<Option<rusqlite::Connection>> = Vec::with_capacity(names.len());
+        for (idx, name) in names.iter().enumerate() {
+            let slot = std::mem::take(&mut *slots[idx].lock().unwrap());
             let Some(collection) = self.cfg.collection(name) else {
+                open_conns.push(slot.conn);
                 continue; // unreachable: `resolve_collections` validated every name
             };
-            let db = self.db_path(name);
-            if !db.exists() {
-                notes.push(format!("collection_not_built:{name}"));
-                continue;
-            }
-            let conn = match schema::open_ro(&db) {
-                Ok(c) => c,
-                Err(err) => {
-                    notes.push(format!("collection_unavailable:{name}: {err:#}"));
-                    continue;
-                }
-            };
-            let dims = self.cfg.dims_for(collection);
-
-            // Cheap existence probe, not a count: these tables hold hundreds of
-            // thousands of rows and the answer is only "any at all".
-            let stored_vectors = collection.embed && vector::any_stored(&conn);
-            if collection.embed && !stored_vectors {
-                notes.push(format!("collection_not_embedded:{name}"));
-            }
-
-            // The profile pins the vector space, so it only governs the vector
-            // arm: text search is model-independent and stays valid. On a
-            // mismatch the arm is skipped instead of comparing a query vector
-            // from one model with document vectors from another, which yields
-            // plausible nonsense. Offline (no embedder) there is no vector arm
-            // and therefore nothing to mismatch.
-            let mut profile_ok = true;
-            if let Some(e) = &embedder {
-                let want = schema::profile_hash(
-                    e.provider_id(),
-                    e.model_id(),
-                    dims,
-                    &collection.quantization,
-                );
-                if let Err(err) = schema::check_profile(&conn, &want) {
-                    notes.push(format!("profile_mismatch:{name}: {err:#}"));
-                    profile_ok = false;
-                }
-            }
-            let has_vectors = stored_vectors && profile_ok;
-
-            if !has_vectors {
+            notes.extend(slot.notes);
+            if slot.vectorless {
                 vectorless.push(name.clone());
             }
-
-            let tok_opts = crate::tokenize::TokenizeOptions {
-                identifier_split: sw.identifier_split,
-            };
-            if sw.proximity_boost {
-                let near_ex = lexical::exclusion_expr(&ops.excluded, tok_opts);
-                if let Ok(near) = crate::proximity::near_hits_with(
-                    &conn,
-                    &clean_query,
-                    filter_sql.as_ref(),
-                    ARM_K,
-                    near_ex.as_deref(),
-                    sw.identifier_split,
-                ) {
-                    for (cid, rank) in near {
-                        cands.proximity.insert(cid, crate::proximity::boost(rank));
-                    }
-                }
+            for (cid, b) in slot.proximity {
+                cands.proximity.insert(cid, b);
             }
-
-            let t_kw = Instant::now();
-            let kw_result = lexical::search_ops(
-                &conn,
-                &lexical::LexQuery {
-                    ops: &ops,
-                    filter: filter_sql.as_ref(),
-                    limit: ARM_K,
-                    long_query_fallback: sw.cjk_long_query_fallback,
-                    identifier_split: sw.identifier_split,
-                },
-            );
-            bm25_elapsed += t_kw.elapsed();
-            match kw_result {
-                Ok((hits, fallback)) => {
-                    if fallback {
-                        notes.push(format!("lexical_or_fallback:{name}"));
-                    }
-                    cands.record_lexical_hits(&conn, collection, has_vectors, hits, None);
-                }
-                Err(err) => notes.push(format!("lexical_unavailable:{name}: {err:#}")),
-            }
-
-            for hint in &hints {
-                let t_kw = Instant::now();
-                // Hints expand the base terms, never relax the caller's quoted
-                // phrases or exclusions: a synonym must not smuggle in a term
-                // the caller explicitly wrote `-term` to drop.
-                let hint_ops = crate::query::Operators {
-                    text: (*hint).to_string(),
-                    phrases: ops.phrases.clone(),
-                    excluded: ops.excluded.clone(),
-                    operator_fallback: false,
-                };
-                let hint_result = lexical::search_ops(
-                    &conn,
-                    &lexical::LexQuery {
-                        ops: &hint_ops,
-                        filter: filter_sql.as_ref(),
-                        limit: ARM_K,
-                        long_query_fallback: sw.cjk_long_query_fallback,
-                        identifier_split: sw.identifier_split,
-                    },
+            if let Some(hits) = slot.lex_hits {
+                cands.record_lexical_hits_from_slot(
+                    collection,
+                    slot.has_vectors,
+                    hits,
+                    None,
+                    &slot.dates,
                 );
-                bm25_elapsed += t_kw.elapsed();
-                match hint_result {
-                    Ok((hits, _)) => cands.record_lexical_hits(
-                        &conn,
-                        collection,
-                        has_vectors,
-                        hits,
-                        Some(lexical::FALLBACK_DAMPING),
-                    ),
-                    Err(err) => notes.push(format!("lex_hint_unavailable:{name}: {err:#}")),
-                }
             }
-
-            if let (Some(qv), true) = (&query_vec, has_vectors) {
-                let t_v = Instant::now();
-                let k = if filter_sql.is_some() || !ops.is_plain() {
-                    FILTERED_KNN_K
-                } else {
-                    ARM_K
-                };
-                let vec_result = vector::knn(&conn, qv, dims, &collection.quantization, k)
-                    .and_then(|rows| {
-                        resolve_vector_rows(&conn, rows, filter_sql.as_ref(), &ops, tok_opts, ARM_K)
-                    });
-                vec_elapsed += t_v.elapsed();
-                match vec_result {
-                    Ok(rows) => {
-                        if !rows.is_empty() {
-                            any_vector_evidence = true;
-                        }
-                        for (rank, (cid, distance)) in rows.into_iter().enumerate() {
-                            cands.chunk_vec_capable.insert(cid.clone(), has_vectors);
-                            if let Some(p) = load_chunk_date(&conn, &cid, &mut cands.chunk_date) {
-                                cands
-                                    .chunk_key
-                                    .entry(cid.clone())
-                                    .or_insert_with(|| (name.clone(), p));
-                            }
-                            cands.combined.vector.push((cid.clone(), rank + 1));
-                            cands.vec_sim.insert(cid.clone(), vector::distance_to_sim(distance));
-                            cands
-                                .chunk_half_life
-                                .entry(cid)
-                                .or_insert(collection.recency_half_life_days);
-                        }
-                    }
-                    Err(err) => notes.push(format!("vector_unavailable:{name}: {err:#}")),
-                }
+            for hits in slot.hint_hits {
+                cands.record_lexical_hits_from_slot(
+                    collection,
+                    slot.has_vectors,
+                    hits,
+                    Some(lexical::FALLBACK_DAMPING),
+                    &slot.dates,
+                );
             }
-
-            // In-degree per candidate document, looked up via `idx_links_dst`
-            // only for files that actually entered this collection's candidate
-            // arms (avoids scanning the entire `links` table on every search).
-            if sw.backlink_boost {
-                let cand_paths: Vec<&str> = cands
-                    .chunk_key
-                    .values()
-                    .filter_map(|(coll, p)| if coll == name { Some(p.as_str()) } else { None })
-                    .collect();
-                if !cand_paths.is_empty() {
-                    for (p, d) in crate::backlink::indegrees_for(&conn, cand_paths) {
-                        cands.chunk_backlink.insert((name.clone(), p), crate::backlink::boost(d));
-                    }
-                }
+            if slot.any_vector_evidence {
+                any_vector_evidence = true;
             }
+            for (rank, (cid, path, distance)) in slot.vec_rows.into_iter().enumerate() {
+                cands.chunk_vec_capable.insert(cid.clone(), slot.has_vectors);
+                if let Some(d) = slot.dates.get(&cid) {
+                    cands
+                        .chunk_date
+                        .entry(cid.clone())
+                        .or_insert_with(|| d.clone());
+                }
+                if !path.is_empty() {
+                    cands
+                        .chunk_key
+                        .entry(cid.clone())
+                        .or_insert_with(|| (name.clone(), path));
+                }
+                cands.combined.vector.push((cid.clone(), rank + 1));
+                cands.vec_sim.insert(cid.clone(), vector::distance_to_sim(distance));
+                cands
+                    .chunk_half_life
+                    .entry(cid)
+                    .or_insert(collection.recency_half_life_days);
+            }
+            for (p, b) in slot.backlinks {
+                cands.chunk_backlink.insert((name.clone(), p), b);
+            }
+            open_conns.push(slot.conn);
         }
         routing.bm25_ms = bm25_elapsed.as_millis();
+        routing.embed_ms = embed_elapsed.as_millis();
         routing.vector_ms = if query_vec.is_some() { vec_elapsed.as_millis() } else { 0 };
         routing.cache_hit = cache_hit;
 
@@ -679,6 +755,7 @@ impl<'a> Engine<'a> {
             routing.rerank_skip_reason = Some(reason.clone());
         }
 
+        let mut hydrate_elapsed = Duration::ZERO;
         // A per-request `rerank: false` still wins over `full_blood`: turning a
         // paid call back on because a master switch is set would be exactly the
         // kind of override a caller cannot work around.
@@ -686,49 +763,60 @@ impl<'a> Engine<'a> {
         if want_rerank && bypass.is_none() {
             match crate::provider::RerankerClient::from_config_forced(self.cfg, true) {
                 Ok(Some(client)) => {
-                    let t = Instant::now();
-                    let pool = self.cfg.reranker.candidates.min(scored.len());
-                    // Hydrate text for the reranker only.
-                    let ids: Vec<String> =
-                        scored.iter().take(pool).map(|h| h.chunk_id.clone()).collect();
-                    let hydrated_text = self.hydrate_text(&names, &ids);
-                    let docs: Vec<String> = ids
-                        .iter()
-                        .map(|id| hydrated_text.get(id).cloned().unwrap_or_default())
-                        .collect();
-                    let query_cap =
-                        std::time::Duration::from_secs(self.cfg.provider.query_timeout_secs.max(1));
-                    let mut rerank_timeout = client.timeout().min(query_cap);
-                    let elapsed = started.elapsed();
-                    let soft_wall = std::time::Duration::from_secs(16);
-                    if elapsed < soft_wall {
-                        let headroom = soft_wall
-                            .saturating_sub(elapsed)
-                            .max(std::time::Duration::from_secs(2));
-                        rerank_timeout = rerank_timeout.min(headroom);
+                    if scored.len() <= 1 && req.min_score <= 0.0 {
+                        routing.rerank_skipped = true;
+                        routing.rerank_skip_reason = Some("single_candidate".into());
                     } else {
-                        rerank_timeout = rerank_timeout.min(std::time::Duration::from_secs(2));
-                    }
-                    match client.rerank_bounded(&clean_query, &docs, rerank_timeout) {
-                        Ok(scores) => {
-                            for (h, rs) in scored.iter_mut().zip(scores.iter()) {
-                                let blended = 0.4 * h.score + 0.6 * rs;
-                                h.score = blended.clamp(0.0, 1.0);
-                                if let Some(bd) = h.score_breakdown.as_mut() {
-                                    bd.rerank = *rs;
-                                    bd.rerank_applied = true;
-                                    bd.final_score = h.score;
-                                }
-                            }
-                            scored.sort_by(|a, b| {
-                                b.score
-                                    .partial_cmp(&a.score)
-                                    .unwrap_or(std::cmp::Ordering::Equal)
-                            });
+                        let pool = self.cfg.reranker.candidates.min(scored.len());
+                        // Hydrate text for the reranker only.
+                        let ids: Vec<String> =
+                            scored.iter().take(pool).map(|h| h.chunk_id.clone()).collect();
+                        let t_h = Instant::now();
+                        let hydrated_text =
+                            self.hydrate_text(&names, &open_conns, &cands.chunk_key, &ids);
+                        hydrate_elapsed += t_h.elapsed();
+                        let docs: Vec<String> = ids
+                            .iter()
+                            .map(|id| hydrated_text.get(id).cloned().unwrap_or_default())
+                            .collect();
+                        let query_cap = std::time::Duration::from_secs(
+                            self.cfg.provider.query_timeout_secs.max(1),
+                        );
+                        let mut rerank_timeout = client.timeout().min(query_cap);
+                        let elapsed = started.elapsed();
+                        let soft_wall = std::time::Duration::from_secs(16);
+                        if elapsed < soft_wall {
+                            let headroom = soft_wall
+                                .saturating_sub(elapsed)
+                                .max(std::time::Duration::from_secs(2));
+                            rerank_timeout = rerank_timeout.min(headroom);
+                        } else {
+                            rerank_timeout = rerank_timeout.min(std::time::Duration::from_secs(2));
                         }
-                        Err(err) => notes.push(format!("rerank_unavailable: {err:#}")),
+                        let t_r = Instant::now();
+                        let rerank_res =
+                            client.rerank_bounded(&clean_query, &docs, rerank_timeout);
+                        routing.rerank_ms = t_r.elapsed().as_millis();
+                        match rerank_res {
+                            Ok(scores) => {
+                                for (h, rs) in scored.iter_mut().zip(scores.iter()) {
+                                    let blended = 0.4 * h.score + 0.6 * rs;
+                                    h.score = blended.clamp(0.0, 1.0);
+                                    if let Some(bd) = h.score_breakdown.as_mut() {
+                                        bd.rerank = *rs;
+                                        bd.rerank_applied = true;
+                                        bd.final_score = h.score;
+                                    }
+                                }
+                                scored.sort_by(|a, b| {
+                                    b.score
+                                        .partial_cmp(&a.score)
+                                        .unwrap_or(std::cmp::Ordering::Equal)
+                                });
+                            }
+                            Err(err) => notes.push(format!("rerank_unavailable: {err:#}")),
+                        }
                     }
-                    routing.rerank_ms = t.elapsed().as_millis();
                 }
                 Ok(None) => {}
                 Err(err) => notes.push(format!("rerank_unavailable: {err:#}")),
@@ -746,7 +834,16 @@ impl<'a> Engine<'a> {
             .take(hydrate_budget)
             .map(|h| h.chunk_id.clone())
             .collect();
-        let hydrated = self.hydrate_by_ids(&names, &ids, &snippet_query, 0);
+        let t_h = Instant::now();
+        let hydrated = self.hydrate_by_ids(
+            &names,
+            &open_conns,
+            &cands.chunk_key,
+            &ids,
+            &snippet_query,
+            0,
+        );
+        hydrate_elapsed += t_h.elapsed();
 
         let mut filled: Vec<Hit> = Vec::with_capacity(scored.len());
         for h in scored {
@@ -785,17 +882,62 @@ impl<'a> Engine<'a> {
 
         // Attach neighbour windows only for the survivors (`pruned` is mutated
         // in place so the scores and breakdowns decided above stay untouched).
-        let survivor_ids: Vec<String> = pruned.iter().map(|h| h.chunk_id.clone()).collect();
         let context = if sw.neighbour_readback { req.context_chunks } else { 0 };
-        let with_ctx = self.hydrate_by_ids(&names, &survivor_ids, &snippet_query, context);
-        for h in pruned.iter_mut() {
-            if let Some(ctx) = with_ctx.get(&h.chunk_id) {
-                h.neighbors = ctx.neighbors.clone();
-                if h.snippet.is_empty() {
-                    h.snippet = ctx.snippet.clone();
+        let need_fallback_hydrate = pruned.iter().any(|h| h.path.is_empty());
+        if context > 0 || need_fallback_hydrate {
+            let t_h = Instant::now();
+            if context > 0 {
+                let name_idx: HashMap<&str, usize> = names
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| (n.as_str(), i))
+                    .collect();
+                for h in pruned.iter_mut() {
+                    if !h.path.is_empty() {
+                        if let Some(&idx) = name_idx.get(h.collection.as_str()) {
+                            if let Some(conn) = open_conns.get(idx).and_then(|c| c.as_ref()) {
+                                if let Ok(neighbors) = lexical::load_neighbors(
+                                    conn,
+                                    &h.path,
+                                    h.line_start as i64,
+                                    h.line_end as i64,
+                                    context,
+                                ) {
+                                    h.neighbors = neighbors;
+                                }
+                            }
+                        }
+                    }
                 }
             }
+            if need_fallback_hydrate {
+                let fallback_ids: Vec<String> = pruned
+                    .iter()
+                    .filter(|h| h.path.is_empty())
+                    .map(|h| h.chunk_id.clone())
+                    .collect();
+                let with_ctx = self.hydrate_by_ids(
+                    &names,
+                    &open_conns,
+                    &cands.chunk_key,
+                    &fallback_ids,
+                    &snippet_query,
+                    context,
+                );
+                for h in pruned.iter_mut() {
+                    if h.path.is_empty() {
+                        if let Some(ctx) = with_ctx.get(&h.chunk_id) {
+                            h.neighbors = ctx.neighbors.clone();
+                            if h.snippet.is_empty() {
+                                h.snippet = ctx.snippet.clone();
+                            }
+                        }
+                    }
+                }
+            }
+            hydrate_elapsed += t_h.elapsed();
         }
+        routing.hydrate_ms = hydrate_elapsed.as_millis();
         let hits = pruned;
 
         let took_ms = started.elapsed().as_millis();
@@ -863,12 +1005,14 @@ impl<'a> Engine<'a> {
             crate::diaglog::LogEvent::new("warn", "slow_search")
                 .with_elapsed_ms(took_ms as u64)
                 .with_detail(format!(
-                    "query_len={query_len} mode={} collections={} hits={hits} took_ms={took_ms} auto_sync_ms={auto_sync_ms} bm25_ms={} vector_ms={} rerank_ms={}",
+                    "query_len={query_len} mode={} collections={} hits={hits} took_ms={took_ms} auto_sync_ms={auto_sync_ms} bm25_ms={} embed_ms={} vector_ms={} rerank_ms={} hydrate_ms={}",
                     routing.mode,
                     collections.join(","),
                     routing.bm25_ms,
+                    routing.embed_ms,
                     routing.vector_ms,
                     routing.rerank_ms,
+                    routing.hydrate_ms,
                 )),
         );
     }
@@ -909,24 +1053,68 @@ impl<'a> Engine<'a> {
     }
 
     /// Fetch plain text for a set of chunk ids across all searched collections.
-    fn hydrate_text(&self, names: &[String], ids: &[String]) -> HashMap<String, String> {
+    fn hydrate_text(
+        &self,
+        names: &[String],
+        open_conns: &[Option<rusqlite::Connection>],
+        chunk_key: &HashMap<String, (String, String)>,
+        ids: &[String],
+    ) -> HashMap<String, String> {
         let mut out = HashMap::new();
-        for name in names {
-            let db = self.db_path(name);
-            if !db.exists() {
+        if ids.is_empty() {
+            return out;
+        }
+        let name_idx: HashMap<&str, usize> = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.as_str(), i))
+            .collect();
+        let mut by_coll: Vec<Vec<&str>> = vec![Vec::new(); names.len()];
+        let mut unmapped: Vec<&str> = Vec::new();
+        for id in ids {
+            if let Some((coll, _)) = chunk_key.get(id) {
+                if let Some(&idx) = name_idx.get(coll.as_str()) {
+                    by_coll[idx].push(id.as_str());
+                    continue;
+                }
+            }
+            unmapped.push(id.as_str());
+        }
+        for (idx, coll_ids) in by_coll.iter().enumerate() {
+            if coll_ids.is_empty() {
                 continue;
             }
-            let Ok(conn) = schema::open_ro(&db) else { continue };
-            for id in ids {
+            let Some(conn) = open_conns.get(idx).and_then(|c| c.as_ref()) else {
+                continue;
+            };
+            let Ok(mut stmt) = conn.prepare_cached("SELECT text FROM chunks WHERE chunk_id = ?1")
+            else {
+                continue;
+            };
+            for &id in coll_ids {
                 if out.contains_key(id) {
                     continue;
                 }
-                if let Ok(t) = conn.query_row(
-                    "SELECT text FROM chunks WHERE chunk_id = ?1",
-                    [id],
-                    |r| r.get::<_, String>(0),
-                ) {
-                    out.insert(id.clone(), t);
+                if let Ok(t) = stmt.query_row([id], |r| r.get::<_, String>(0)) {
+                    out.insert(id.to_string(), t);
+                }
+            }
+        }
+        if !unmapped.is_empty() {
+            for conn_opt in open_conns {
+                let Some(conn) = conn_opt.as_ref() else { continue };
+                let Ok(mut stmt) =
+                    conn.prepare_cached("SELECT text FROM chunks WHERE chunk_id = ?1")
+                else {
+                    continue;
+                };
+                for &id in &unmapped {
+                    if out.contains_key(id) {
+                        continue;
+                    }
+                    if let Ok(t) = stmt.query_row([id], |r| r.get::<_, String>(0)) {
+                        out.insert(id.to_string(), t);
+                    }
                 }
             }
         }
@@ -936,25 +1124,246 @@ impl<'a> Engine<'a> {
     fn hydrate_by_ids(
         &self,
         names: &[String],
+        open_conns: &[Option<rusqlite::Connection>],
+        chunk_key: &HashMap<String, (String, String)>,
         ids: &[String],
         query: &str,
         context: usize,
     ) -> HashMap<String, Hit> {
         let mut out = HashMap::new();
-        for name in names {
-            let db = self.db_path(name);
-            if !db.exists() {
+        if ids.is_empty() {
+            return out;
+        }
+        let name_idx: HashMap<&str, usize> = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.as_str(), i))
+            .collect();
+        let mut by_coll: Vec<Vec<String>> = vec![Vec::new(); names.len()];
+        let mut unmapped: Vec<String> = Vec::new();
+        for id in ids {
+            if let Some((coll, _)) = chunk_key.get(id) {
+                if let Some(&idx) = name_idx.get(coll.as_str()) {
+                    by_coll[idx].push(id.clone());
+                    continue;
+                }
+            }
+            unmapped.push(id.clone());
+        }
+        for (idx, coll_ids) in by_coll.iter().enumerate() {
+            if coll_ids.is_empty() {
                 continue;
             }
-            let Ok(conn) = schema::open_ro(&db) else { continue };
-            if let Ok(m) = lexical::hydrate(&conn, ids, query, context) {
+            let Some(conn) = open_conns.get(idx).and_then(|c| c.as_ref()) else {
+                continue;
+            };
+            if let Ok(m) = lexical::hydrate(conn, coll_ids, query, context) {
                 for (k, mut v) in m {
-                    v.collection = name.clone();
+                    v.collection = names[idx].clone();
                     out.entry(k).or_insert(v);
                 }
             }
         }
+        if !unmapped.is_empty() {
+            for (idx, conn_opt) in open_conns.iter().enumerate() {
+                let Some(conn) = conn_opt.as_ref() else { continue };
+                if let Ok(m) = lexical::hydrate(conn, &unmapped, query, context) {
+                    for (k, mut v) in m {
+                        v.collection = names[idx].clone();
+                        out.entry(k).or_insert(v);
+                    }
+                }
+            }
+        }
         out
+    }
+
+    fn run_phase1_slot(
+        &self,
+        idx: usize,
+        ctx: &PhaseCtx<'_>,
+        slots: &[Mutex<CollectionSlot>],
+    ) {
+        let name = &ctx.names[idx];
+        let Some(collection) = self.cfg.collection(name) else {
+            return; // unreachable: `resolve_collections` validated every name
+        };
+        let mut slot = CollectionSlot::default();
+        let db = self.db_path(name);
+        if !db.exists() {
+            slot.notes.push(format!("collection_not_built:{name}"));
+            *slots[idx].lock().unwrap() = slot;
+            return;
+        }
+        let conn = match schema::open_ro(&db) {
+            Ok(c) => c,
+            Err(err) => {
+                slot.notes.push(format!("collection_unavailable:{name}: {err:#}"));
+                *slots[idx].lock().unwrap() = slot;
+                return;
+            }
+        };
+        let dims = self.cfg.dims_for(collection);
+
+        // Cheap existence probe, not a count: these tables hold hundreds of
+        // thousands of rows and the answer is only "any at all".
+        let stored_vectors = collection.embed && vector::any_stored(&conn);
+        if collection.embed && !stored_vectors {
+            slot.notes.push(format!("collection_not_embedded:{name}"));
+        }
+
+        // The profile pins the vector space, so it only governs the vector
+        // arm: text search is model-independent and stays valid. On a
+        // mismatch the arm is skipped instead of comparing a query vector
+        // from one model with document vectors from another, which yields
+        // plausible nonsense. Offline (no embedder) there is no vector arm
+        // and therefore nothing to mismatch.
+        let mut profile_ok = true;
+        if let Some(e) = ctx.embedder {
+            let want = schema::profile_hash(
+                e.provider_id(),
+                e.model_id(),
+                dims,
+                &collection.quantization,
+            );
+            if let Err(err) = schema::check_profile(&conn, &want) {
+                slot.notes.push(format!("profile_mismatch:{name}: {err:#}"));
+                profile_ok = false;
+            }
+        }
+        let has_vectors = stored_vectors && profile_ok;
+        slot.has_vectors = has_vectors;
+        slot.vectorless = !has_vectors;
+        slot.dims = dims;
+
+        if ctx.sw.proximity_boost {
+            let near_ex = lexical::exclusion_expr(&ctx.ops.excluded, ctx.tok_opts);
+            if let Ok(near) = crate::proximity::near_hits_with(
+                &conn,
+                ctx.clean_query,
+                ctx.filter_sql,
+                ARM_K,
+                near_ex.as_deref(),
+                ctx.sw.identifier_split,
+            ) {
+                for (cid, rank) in near {
+                    slot.proximity.push((cid, crate::proximity::boost(rank)));
+                }
+            }
+        }
+
+        let need_date = ctx.explain || collection.recency_half_life_days.unwrap_or(0.0) > 0.0;
+        let kw_result = lexical::search_ops(
+            &conn,
+            &lexical::LexQuery {
+                ops: ctx.ops,
+                filter: ctx.filter_sql,
+                limit: ARM_K,
+                long_query_fallback: ctx.sw.cjk_long_query_fallback,
+                identifier_split: ctx.sw.identifier_split,
+            },
+        );
+        match kw_result {
+            Ok((hits, fallback)) => {
+                if fallback {
+                    slot.notes.push(format!("lexical_or_fallback:{name}"));
+                }
+                if need_date {
+                    for h in &hits {
+                        load_chunk_date(&conn, &h.chunk_id, &mut slot.dates);
+                    }
+                }
+                slot.lex_hits = Some(hits);
+            }
+            Err(err) => slot.notes.push(format!("lexical_unavailable:{name}: {err:#}")),
+        }
+
+        for hint in ctx.hints {
+            // Hints expand the base terms, never relax the caller's quoted
+            // phrases or exclusions: a synonym must not smuggle in a term
+            // the caller explicitly wrote `-term` to drop.
+            let hint_ops = crate::query::Operators {
+                text: (*hint).to_string(),
+                phrases: ctx.ops.phrases.clone(),
+                excluded: ctx.ops.excluded.clone(),
+                operator_fallback: false,
+            };
+            let hint_result = lexical::search_ops(
+                &conn,
+                &lexical::LexQuery {
+                    ops: &hint_ops,
+                    filter: ctx.filter_sql,
+                    limit: ARM_K,
+                    long_query_fallback: ctx.sw.cjk_long_query_fallback,
+                    identifier_split: ctx.sw.identifier_split,
+                },
+            );
+            match hint_result {
+                Ok((hits, _)) => {
+                    if need_date {
+                        for h in &hits {
+                            load_chunk_date(&conn, &h.chunk_id, &mut slot.dates);
+                        }
+                    }
+                    slot.hint_hits.push(hits);
+                }
+                Err(err) => slot.notes.push(format!("lex_hint_unavailable:{name}: {err:#}")),
+            }
+        }
+
+        if ctx.embedder.is_none() && ctx.sw.backlink_boost {
+            populate_slot_backlinks(&conn, &mut slot);
+        }
+        slot.conn = Some(conn);
+        *slots[idx].lock().unwrap() = slot;
+    }
+
+    fn run_phase2_slot(
+        &self,
+        idx: usize,
+        ctx: &PhaseCtx<'_>,
+        query_vec: Option<&[f32]>,
+        slots: &[Mutex<CollectionSlot>],
+    ) {
+        let name = &ctx.names[idx];
+        let Some(collection) = self.cfg.collection(name) else {
+            return;
+        };
+        let mut slot = std::mem::take(&mut *slots[idx].lock().unwrap());
+        if let Some(conn) = slot.conn.take() {
+            if let (Some(qv), true) = (query_vec, slot.has_vectors) {
+                let k = if ctx.filter_sql.is_some() || !ctx.ops.is_plain() {
+                    FILTERED_KNN_K
+                } else {
+                    ARM_K
+                };
+                let vec_result = vector::knn(&conn, qv, slot.dims, &collection.quantization, k)
+                    .and_then(|rows| {
+                        resolve_vector_rows(&conn, rows, ctx.filter_sql, ctx.ops, ctx.tok_opts, ARM_K)
+                    });
+                match vec_result {
+                    Ok(rows) => {
+                        if !rows.is_empty() {
+                            slot.any_vector_evidence = true;
+                        }
+                        let need_date =
+                            ctx.explain || collection.recency_half_life_days.unwrap_or(0.0) > 0.0;
+                        if need_date {
+                            for (cid, _, _) in &rows {
+                                load_chunk_date(&conn, cid, &mut slot.dates);
+                            }
+                        }
+                        slot.vec_rows = rows;
+                    }
+                    Err(err) => slot.notes.push(format!("vector_unavailable:{name}: {err:#}")),
+                }
+            }
+            if ctx.sw.backlink_boost {
+                populate_slot_backlinks(&conn, &mut slot);
+            }
+            slot.conn = Some(conn);
+        }
+        *slots[idx].lock().unwrap() = slot;
     }
 
     /// Index files that no configured collection owns: a collection removed
@@ -1036,12 +1445,8 @@ impl<'a> Engine<'a> {
             }
             // A collection that cannot be read is reported, not dropped: a
             // corrupt file used to vanish from `status` and from `doctor`.
-            let stats = schema::open_ro(&db).and_then(|conn| {
-                let mut s = crate::writer::collection_stats(&conn, &c.name)?;
-                s.profile_hash = schema::get_meta(&conn, "profile_hash").unwrap_or_default();
-                s.built_at = schema::get_meta(&conn, "built_at").unwrap_or_default();
-                Ok(s)
-            });
+            let stats = schema::open_ro(&db)
+                .and_then(|conn| crate::writer::collection_stats(&conn, &c.name));
             out.push(stats.unwrap_or_else(|err| crate::model::CollectionStats {
                 name: c.name.clone(),
                 docs: 0,
@@ -1062,6 +1467,65 @@ fn should_log_slow_search(allow_auto_sync: bool, took_ms: u128, auto_sync_ms: u6
         && (took_ms.saturating_sub(auto_sync_ms as u128) >= 3000
             || (auto_sync_ms == 0 && took_ms >= 3000)
             || took_ms >= 10_000)
+}
+
+/// Shared read-only inputs for Phase 1 & Phase 2 collection tasks.
+struct PhaseCtx<'a> {
+    names: &'a [String],
+    sw: &'a crate::switches::Switches,
+    ops: &'a crate::query::Operators,
+    clean_query: &'a str,
+    hints: &'a [&'a str],
+    filter_sql: Option<&'a filter::CompiledFilter>,
+    embedder: Option<&'a crate::provider::Embedder>,
+    tok_opts: crate::tokenize::TokenizeOptions,
+    explain: bool,
+}
+
+/// Isolated per-collection output merged deterministically in `names` order.
+#[derive(Default)]
+struct CollectionSlot {
+    conn: Option<rusqlite::Connection>,
+    dims: usize,
+    has_vectors: bool,
+    vectorless: bool,
+    notes: Vec<String>,
+    proximity: Vec<(String, f32)>,
+    lex_hits: Option<Vec<lexical::LexicalCandidate>>,
+    hint_hits: Vec<Vec<lexical::LexicalCandidate>>,
+    vec_rows: Vec<(String, String, f32)>,
+    any_vector_evidence: bool,
+    dates: HashMap<String, crate::dates::BusinessDate>,
+    backlinks: Vec<(String, f32)>,
+}
+
+fn populate_slot_backlinks(conn: &rusqlite::Connection, slot: &mut CollectionSlot) {
+    let mut seen = std::collections::HashSet::new();
+    let mut paths: Vec<&str> = Vec::new();
+    if let Some(hits) = &slot.lex_hits {
+        for h in hits {
+            if seen.insert(h.path.as_str()) {
+                paths.push(h.path.as_str());
+            }
+        }
+    }
+    for hits in &slot.hint_hits {
+        for h in hits {
+            if seen.insert(h.path.as_str()) {
+                paths.push(h.path.as_str());
+            }
+        }
+    }
+    for (_, p, _) in &slot.vec_rows {
+        if !p.is_empty() && seen.insert(p.as_str()) {
+            paths.push(p.as_str());
+        }
+    }
+    if !paths.is_empty() {
+        for (p, d) in crate::backlink::indegrees_for(conn, paths) {
+            slot.backlinks.push((p, crate::backlink::boost(d)));
+        }
+    }
 }
 
 /// Per-search candidate accumulators shared across the lexical, hint, and
@@ -1107,13 +1571,13 @@ impl CandidatePool {
     /// Primary hits write `bm25_norm` and `bm25_raw` directly; damped expansion
     /// hits only raise `bm25_norm` via `.max()` and fill `bm25_raw` only when
     /// absent so weaker expansion evidence never overwrites direct matches.
-    fn record_lexical_hits(
+    fn record_lexical_hits_from_slot(
         &mut self,
-        conn: &rusqlite::Connection,
         collection: &crate::config::Collection,
         has_vectors: bool,
         hits: Vec<lexical::LexicalCandidate>,
         damping: Option<f32>,
+        dates: &HashMap<String, crate::dates::BusinessDate>,
     ) {
         for h in hits {
             self.chunk_vec_capable.insert(h.chunk_id.clone(), has_vectors);
@@ -1130,7 +1594,11 @@ impl CandidatePool {
                 self.bm25_norm.insert(h.chunk_id.clone(), h.bm25_norm);
                 self.bm25_raw.insert(h.chunk_id.clone(), h.bm25_raw);
             }
-            load_chunk_date(conn, &h.chunk_id, &mut self.chunk_date);
+            if let Some(d) = dates.get(&h.chunk_id) {
+                self.chunk_date
+                    .entry(h.chunk_id.clone())
+                    .or_insert_with(|| d.clone());
+            }
             self.chunk_half_life
                 .insert(h.chunk_id, collection.recency_half_life_days);
         }
@@ -1138,27 +1606,26 @@ impl CandidatePool {
 }
 
 /// Resolve and cache a chunk's business date from SQLite if not already present.
-///
-/// Returns `Some(path)` when freshly fetched so callers without it (the vector
-/// arm) can populate `chunk_key` in the same round trip.
 fn load_chunk_date(
     conn: &rusqlite::Connection,
     cid: &str,
     chunk_date: &mut HashMap<String, crate::dates::BusinessDate>,
-) -> Option<String> {
+) {
     if chunk_date.contains_key(cid) {
-        return None;
+        return;
     }
-    let (m, meta, p) = conn
-        .query_row(
-            "SELECT d.mtime, c.meta_json, c.path FROM chunks c \
-             JOIN docs d ON d.path = c.path WHERE c.chunk_id = ?1",
-            [cid],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
-        )
-        .ok()?;
+    let Ok(mut stmt) = conn.prepare_cached(
+        "SELECT d.mtime, c.meta_json, c.path FROM chunks c \
+         JOIN docs d ON d.path = c.path WHERE c.chunk_id = ?1",
+    ) else {
+        return;
+    };
+    let Ok((m, meta, p)) = stmt.query_row([cid], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+    }) else {
+        return;
+    };
     chunk_date.insert(cid.to_string(), crate::dates::resolve(&p, &meta, m));
-    Some(p)
 }
 
 /// Drop the tail below the sharpest score cliff; returns how many were dropped.
@@ -1192,7 +1659,7 @@ fn resolve_vector_rows(
     ops: &crate::query::Operators,
     tok_opts: crate::tokenize::TokenizeOptions,
     want: usize,
-) -> Result<Vec<(String, f32)>> {
+) -> Result<Vec<(String, String, f32)>> {
     let check_ops = !ops.is_plain();
     let sql = match (filter_sql, check_ops) {
         (Some(f), true) => format!(
@@ -1212,13 +1679,15 @@ fn resolve_vector_rows(
                 .to_string()
         }
         (Some(f), false) => format!(
-            "SELECT c.chunk_id FROM vectors v JOIN chunks c ON c.chunk_id = v.chunk_id \
+            "SELECT c.chunk_id, c.path FROM vectors v JOIN chunks c ON c.chunk_id = v.chunk_id \
              WHERE v.rowid = ?1 AND ({})",
             f.sql_at(1)
         ),
-        (None, false) => "SELECT chunk_id FROM vectors WHERE rowid = ?1".to_string(),
+        (None, false) => "SELECT v.chunk_id, COALESCE(c.path, '') FROM vectors v \
+             LEFT JOIN chunks c ON c.chunk_id = v.chunk_id WHERE v.rowid = ?1"
+            .to_string(),
     };
-    let mut stmt = conn.prepare(&sql)?;
+    let mut stmt = conn.prepare_cached(&sql)?;
     let mut out = Vec::new();
     for (rowid, distance) in rows {
         let mut args: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::Integer(rowid)];
@@ -1228,8 +1697,8 @@ fn resolve_vector_rows(
         let mut q = stmt.query(rusqlite::params_from_iter(args.iter()))?;
         if let Some(r) = q.next()? {
             let cid: String = r.get(0)?;
+            let path: String = r.get(1)?;
             if check_ops {
-                let path: String = r.get(1)?;
                 let title: String = r.get(2)?;
                 let heading: String = r.get(3)?;
                 let text: String = r.get(4)?;
@@ -1239,7 +1708,7 @@ fn resolve_vector_rows(
                     continue;
                 }
             }
-            out.push((cid, distance));
+            out.push((cid, path, distance));
             if out.len() >= want {
                 break;
             }
@@ -2543,5 +3012,402 @@ groups = [["K8s", "Kubernetes"]]"#,
             orphans.iter().all(|o| o.files.iter().all(|f| !f.ends_with("keen.log") && !f.ends_with("keen.log.1"))),
             "diag logs must never be treated as orphans: {orphans:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod p0_p1_tests {
+    use super::*;
+    use crate::chunk::ChunkOptions;
+    use crate::scan::ScanOptions;
+    use crate::testutil::start_stub;
+    use crate::writer::{index_collection, EmbedPass, IndexPlan};
+    use std::fs;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::sync::Arc;
+
+    fn start_rerank_stub() -> (String, Arc<AtomicUsize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    let l = line.trim().to_ascii_lowercase();
+                    if let Some(v) = l.strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; len];
+                let _ = reader.read_exact(&mut body);
+                seen.fetch_add(1, Ordering::SeqCst);
+                let req: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let n = req["documents"].as_array().map(|a| a.len()).unwrap_or(0);
+                let results: Vec<serde_json::Value> = (0..n)
+                    .map(|i| serde_json::json!({ "index": i, "relevance_score": 0.9 }))
+                    .collect();
+                let out = serde_json::json!({ "results": results }).to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    out.len(),
+                    out
+                );
+            }
+        });
+        (url, calls)
+    }
+
+    #[test]
+    fn serial_vs_parallel_equivalence_and_worker_budget() {
+        let (url, _log) = start_stub();
+        let root = std::env::temp_dir().join(format!("keen-par-eq-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let idx = root.join("state");
+        let v_a = root.join("vault_a");
+        let v_b = root.join("vault_b");
+        let v_c = root.join("vault_c");
+        fs::create_dir_all(&v_a).unwrap();
+        fs::create_dir_all(&v_b).unwrap();
+        fs::create_dir_all(&v_c).unwrap();
+
+        // Identical document/chunk_id across alpha and beta, plus backlinks and
+        // multi-chunk neighbor context.
+        let shared = "# 现金流\n\n现金流 定义 与 资金周转。这里是足够长的一段关于现金流与资金管理的说明文字，用来触发分块。\n\n## 细则\n\n第二段现金流细节，继续补充更多关于流动性与自由度的内容。\n";
+        fs::write(v_a.join("shared.md"), shared).unwrap();
+        fs::write(
+            v_a.join("ref_a.md"),
+            "# 笔记甲\n\n参考 [[shared]] 的现金流定义，以及 现金流 风险。\n",
+        )
+        .unwrap();
+        fs::write(v_b.join("shared.md"), shared).unwrap();
+        fs::write(
+            v_b.join("other_b.md"),
+            "# 索引\n\n这里讨论 检索底座 和 现金流。\n",
+        )
+        .unwrap();
+        fs::write(
+            v_c.join("gamma.md"),
+            "# 复盘\n\n现金流 定义 在 2026 年的实践，另见 同义词测试。\n",
+        )
+        .unwrap();
+
+        let base_cfg = |parallel: bool| -> Config {
+            toml::from_str(&format!(
+                r#"
+[provider]
+kind = "openai-compatible"
+base_url = "{url}"
+model = "mock-embed"
+native_dims = 8
+
+[search]
+parallel = {parallel}
+query_cache_enabled = false
+autocut_enabled = false
+full_blood = false
+
+[synonyms]
+groups = [["现金流", "同义词测试"]]
+
+[[collections]]
+name = "alpha"
+path = "{}"
+include_by_default = true
+
+[[collections]]
+name = "beta"
+path = "{}"
+include_by_default = true
+
+[[collections]]
+name = "gamma"
+path = "{}"
+include_by_default = true
+"#,
+                v_a.display(),
+                v_b.display(),
+                v_c.display()
+            ))
+            .unwrap()
+        };
+
+        let cfg_ser = base_cfg(false);
+        let cfg_par = base_cfg(true);
+        let emb = crate::provider::Embedder::from_config(&cfg_ser).unwrap().unwrap();
+        let chunk = ChunkOptions {
+            target_chars: 60,
+            overlap_chars: 10,
+            min_chars: 10,
+            ..Default::default()
+        };
+        for (name, vault) in [("alpha", &v_a), ("beta", &v_b), ("gamma", &v_c)] {
+            let db = idx.join("collections").join(format!("{name}.sqlite"));
+            let rep = index_collection(&IndexPlan {
+                vault_root: vault,
+                db_path: &db,
+                collection: name,
+                scan: ScanOptions::default(),
+                chunk: chunk.clone(),
+                dims: 8,
+                quant: "int8",
+                provider_id: emb.provider_id(),
+                model_id: emb.model_id(),
+                embed: Some(EmbedPass {
+                    embedder: &emb,
+                    dims: 8,
+                    quant: "int8",
+                    concurrency: 1,
+                    max_pending: 0,
+                }),
+            })
+            .unwrap();
+            assert_eq!(rep.errors, 0, "{:?}", rep.first_error);
+        }
+
+        let req = SearchRequest {
+            query: "现金流 定义",
+            collections: vec!["alpha".into(), "beta".into(), "gamma".into()],
+            limit: 10,
+            min_score: 0.0,
+            filter: None,
+            context_chunks: 1,
+            rerank: Some(false),
+            explain: true,
+            lex_hints: vec!["检索底座".into()],
+            mode: crate::switches::Mode::Hybrid,
+            full_blood: None,
+        };
+
+        let ser = Engine::new(&cfg_ser, idx.clone()).search(&req).unwrap();
+        let par = Engine::new(&cfg_par, idx).search(&req).unwrap();
+
+        assert!(!ser.hits.is_empty());
+        assert_eq!(ser.hits.len(), par.hits.len());
+        assert_eq!(
+            serde_json::to_value(&ser.hits).unwrap(),
+            serde_json::to_value(&par.hits).unwrap(),
+            "parallel search must match serial hits bit-for-bit"
+        );
+        assert_eq!(ser.notes, par.notes);
+        assert_eq!(ser.off_topic, par.off_topic);
+
+        // Worker budget guard enforces global cap and returns counter to 0 on Drop.
+        let counter = AtomicUsize::new(0);
+        let cap = available_cpus().min(4);
+        {
+            let (g1, h1) = acquire_worker_budget_on(&counter, 8);
+            assert!(h1 <= cap.saturating_sub(1));
+            if cap > 1 {
+                assert_eq!(counter.load(Ordering::Acquire), 1 + h1);
+                let (_g2, h2) = acquire_worker_budget_on(&counter, 4);
+                assert_eq!(h2, 0, "saturated budget must degrade to 0 helpers");
+            }
+            drop(g1);
+        }
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+
+        for _ in 0..50 {
+            if ACTIVE_SEARCH_WORKERS.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert_eq!(ACTIVE_SEARCH_WORKERS.load(Ordering::Acquire), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn single_candidate_rerank_skip_honors_min_score() {
+        let (rerank_url, calls) = start_rerank_stub();
+        let root = std::env::temp_dir().join(format!("keen-rerank-skip-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        fs::write(vault.join("only.md"), "# 现金流\n\n现金流是唯一候选。\n").unwrap();
+        let idx = root.join("state");
+        let db = idx.join("collections/wiki.sqlite");
+        index_collection(&IndexPlan {
+            vault_root: &vault,
+            db_path: &db,
+            collection: "wiki",
+            scan: ScanOptions::default(),
+            chunk: ChunkOptions::default(),
+            dims: 8,
+            quant: "int8",
+            provider_id: "none",
+            model_id: "",
+            embed: None,
+        })
+        .unwrap();
+
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[provider]
+kind = "none"
+
+[reranker]
+enabled = true
+base_url = "{rerank_url}"
+model = "mock-rerank"
+
+[reranker.margin_bypass]
+enabled = false
+
+[search]
+full_blood = false
+
+[[collections]]
+name = "wiki"
+path = "{}"
+include_by_default = true
+"#,
+            vault.display()
+        ))
+        .unwrap();
+        let engine = Engine::new(&cfg, idx);
+
+        let r0 = engine
+            .search(&SearchRequest {
+                query: "现金流",
+                collections: vec!["wiki".into()],
+                limit: 10,
+                min_score: 0.0,
+                filter: None,
+                context_chunks: 0,
+                rerank: Some(true),
+                explain: true,
+                lex_hints: Vec::new(),
+                mode: crate::switches::Mode::Hybrid,
+                full_blood: None,
+            })
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let rt0 = r0.routing.as_ref().unwrap();
+        assert!(rt0.rerank_skipped);
+        assert_eq!(rt0.rerank_skip_reason.as_deref(), Some("single_candidate"));
+
+        let r1 = engine
+            .search(&SearchRequest {
+                query: "现金流",
+                collections: vec!["wiki".into()],
+                limit: 10,
+                min_score: 0.1,
+                filter: None,
+                context_chunks: 0,
+                rerank: Some(true),
+                explain: true,
+                lex_hints: Vec::new(),
+                mode: crate::switches::Mode::Hybrid,
+                full_blood: None,
+            })
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let rt1 = r1.routing.as_ref().unwrap();
+        assert!(!rt1.rerank_skipped);
+        assert!(r1.hits[0].score_breakdown.as_ref().unwrap().rerank_applied);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn routing_reports_embed_ms_and_hydrate_ms_within_total_ms() {
+        let (url, _log) = start_stub();
+        let root = std::env::temp_dir().join(format!("keen-routing-ms-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        fs::write(vault.join("a.md"), "# 现金流\n\n现金流时间序列。\n").unwrap();
+        let idx = root.join("state");
+        let db = idx.join("collections/wiki.sqlite");
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[provider]
+kind = "openai-compatible"
+base_url = "{url}"
+model = "mock-embed"
+native_dims = 8
+
+[[collections]]
+name = "wiki"
+path = "{}"
+include_by_default = true
+"#,
+            vault.display()
+        ))
+        .unwrap();
+        let emb = crate::provider::Embedder::from_config(&cfg).unwrap().unwrap();
+        index_collection(&IndexPlan {
+            vault_root: &vault,
+            db_path: &db,
+            collection: "wiki",
+            scan: ScanOptions::default(),
+            chunk: ChunkOptions::default(),
+            dims: 8,
+            quant: "int8",
+            provider_id: emb.provider_id(),
+            model_id: emb.model_id(),
+            embed: Some(EmbedPass {
+                embedder: &emb,
+                dims: 8,
+                quant: "int8",
+                concurrency: 1,
+                max_pending: 0,
+            }),
+        })
+        .unwrap();
+        let resp = Engine::new(&cfg, idx)
+            .search(&SearchRequest {
+                query: "现金流",
+                collections: vec!["wiki".into()],
+                limit: 5,
+                min_score: 0.0,
+                filter: None,
+                context_chunks: 1,
+                rerank: Some(false),
+                explain: true,
+                lex_hints: Vec::new(),
+                mode: crate::switches::Mode::Hybrid,
+                full_blood: None,
+            })
+            .unwrap();
+        let rt = resp.routing.as_ref().expect("explain=true");
+        assert!(rt.embed_ms <= rt.total_ms, "embed_ms={} > total_ms={}", rt.embed_ms, rt.total_ms);
+        assert!(rt.hydrate_ms <= rt.total_ms, "hydrate_ms={} > total_ms={}", rt.hydrate_ms, rt.total_ms);
+        let json = serde_json::to_value(&resp).unwrap();
+        assert!(json["routing"].get("embed_ms").is_some(), "{json}");
+        assert!(json["routing"].get("hydrate_ms").is_some(), "{json}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[should_panic(expected = "a scoped thread panicked")]
+    fn run_work_stealing_propagates_worker_panic() {
+        let counter = AtomicUsize::new(1);
+        let main_id = std::thread::current().id();
+        let barrier = std::sync::Barrier::new(2);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = WorkerBudgetGuard { counter: &counter, reserved: 1 };
+            run_work_stealing(&[0, 1], 1, |_| {
+                barrier.wait();
+                if std::thread::current().id() != main_id {
+                    panic!("worker boom");
+                }
+            });
+        }));
+        assert_eq!(
+            counter.load(Ordering::Acquire),
+            0,
+            "WorkerBudgetGuard must release reserved slots on panic unwind"
+        );
+        let payload = res.expect_err("worker panic must propagate out of run_work_stealing");
+        std::panic::resume_unwind(payload);
     }
 }

@@ -344,6 +344,10 @@ pub struct SearchDefaults {
     /// and resume on the next query.
     #[serde(default = "d_auto_sync_budget")]
     pub auto_sync_budget_ms: u64,
+    /// Parallelize multi-collection search and overlap query embedding with
+    /// local lexical retrieval using bounded standard-library threads.
+    #[serde(default = "d_true", deserialize_with = "bool01")]
+    pub parallel: bool,
 }
 
 fn d_autocut_ratio() -> f32 { 0.25 }
@@ -380,6 +384,7 @@ impl Default for SearchDefaults {
             auto_sync: true,
             auto_sync_cooldown_secs: d_auto_sync_cooldown(),
             auto_sync_budget_ms: d_auto_sync_budget(),
+            parallel: true,
         }
     }
 }

@@ -189,7 +189,7 @@ pub fn open_ro(path: &Path) -> Result<Connection> {
     )
     .with_context(|| format!("open read-only {}", path.display()))?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
-    conn.execute_batch("PRAGMA cache_size=-8000;")?;
+    conn.execute_batch("PRAGMA query_only=ON; PRAGMA cache_size=-8000;")?;
     let app: i64 = conn.query_row("PRAGMA application_id", [], |r| r.get(0))?;
     if app != APPLICATION_ID {
         return Err(anyhow!(
@@ -345,6 +345,19 @@ mod tests {
             c.execute_batch("CREATE TABLE t(x);").unwrap();
         }
         assert!(open_ro(&p).is_err());
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn open_ro_sets_query_only() {
+        let p = tmp("query-only.sqlite");
+        let _ = std::fs::remove_file(&p);
+        {
+            let _c = open_rw(&p, 8, "int8").unwrap();
+        }
+        let c = open_ro(&p).unwrap();
+        let qo: i64 = c.query_row("PRAGMA query_only", [], |r| r.get(0)).unwrap();
+        assert_eq!(qo, 1, "open_ro must enforce PRAGMA query_only=ON");
         let _ = std::fs::remove_file(&p);
     }
 }

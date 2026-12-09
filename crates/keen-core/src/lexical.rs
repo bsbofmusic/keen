@@ -377,40 +377,53 @@ fn run_match(
     // shifted past whatever this function binds first. `?1` is always the MATCH
     // expression; an exclusion takes `?2`; the filter's own `?1..` then move up by
     // `base`; the LIMIT is last because its index depends on the filter's arity.
-    let base = if exclude.is_some() { 2 } else { 1 };
-
-    let mut sql = format!(
-        "SELECT c.chunk_id, c.path, bm25(fts, {}) AS score
-         FROM fts JOIN chunks c ON c.id = fts.rowid
-         WHERE fts MATCH ?1",
-        WEIGHTS
-    );
-    // FTS5 allows one MATCH per scan, so an exclusion is a second index probe
-    // rather than `NOT MATCH`: `rowid NOT IN (SELECT rowid FROM fts WHERE fts
-    // MATCH ?2)`. Still index-served, and a chunk containing the excluded term is
-    // gone before BM25 ever scores it.
-    if exclude.is_some() {
-        sql.push_str(" AND fts.rowid NOT IN (SELECT rowid FROM fts WHERE fts MATCH ?2)");
-    }
-    if let Some(f) = filter_sql {
-        sql.push_str(" AND (");
-        sql.push_str(&f.sql_at(base));
-        sql.push(')');
-    }
-
     let mut args: Vec<rusqlite::types::Value> =
         vec![rusqlite::types::Value::Text(expr.to_string())];
     if let Some(ex) = exclude {
         args.push(rusqlite::types::Value::Text(ex.to_string()));
     }
-    if let Some(f) = filter_sql {
+    let sql = if let Some(f) = filter_sql {
+        let base = if exclude.is_some() { 2 } else { 1 };
+        let mut sql = format!(
+            "SELECT c.chunk_id, c.path, bm25(fts, {WEIGHTS}) AS score
+             FROM fts JOIN chunks c ON c.id = fts.rowid
+             WHERE fts MATCH ?1"
+        );
+        if exclude.is_some() {
+            sql.push_str(" AND fts.rowid NOT IN (SELECT rowid FROM fts WHERE fts MATCH ?2)");
+        }
+        sql.push_str(" AND (");
+        sql.push_str(&f.sql_at(base));
+        sql.push(')');
         args.extend(f.args.iter().cloned());
-    }
-    let limit_ph = args.len() + 1;
-    sql.push_str(&format!(" ORDER BY score ASC LIMIT ?{limit_ph}"));
+        let limit_ph = args.len() + 1;
+        sql.push_str(&format!(" ORDER BY score ASC, fts.rowid ASC LIMIT ?{limit_ph}"));
+        sql
+    } else {
+        // Deferred JOIN: rank inside FTS5 first and only fetch `chunks` rows
+        // for the top `limit` hits instead of joining every match.
+        let limit_ph = args.len() + 1;
+        let ex_clause = if exclude.is_some() {
+            " AND fts.rowid NOT IN (SELECT rowid FROM fts WHERE fts MATCH ?2)"
+        } else {
+            ""
+        };
+        format!(
+            "SELECT c.chunk_id, c.path, t.score
+             FROM (
+                 SELECT rowid, bm25(fts, {WEIGHTS}) AS score
+                 FROM fts
+                 WHERE fts MATCH ?1{ex_clause}
+                 ORDER BY score ASC, rowid ASC
+                 LIMIT ?{limit_ph}
+             ) t
+             JOIN chunks c ON c.id = t.rowid
+             ORDER BY t.score ASC, t.rowid ASC"
+        )
+    };
     args.push(rusqlite::types::Value::Integer(limit as i64));
 
-    let mut stmt = conn.prepare(&sql)?;
+    let mut stmt = conn.prepare_cached(&sql)?;
     let rows = stmt.query_map(rusqlite::params_from_iter(args.iter()), |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, f32>(2)?))
     })?;
@@ -473,24 +486,23 @@ pub fn hydrate(
         return Ok(out);
     }
     let terms = crate::snippet::terms(query);
+    let mut stmt = conn.prepare_cached(
+        "SELECT c.path, d.title, c.heading, c.line_start, c.line_end, c.text
+         FROM chunks c LEFT JOIN docs d ON d.path = c.path
+         WHERE c.chunk_id = ?1",
+    )?;
     for cid in chunk_ids {
-        let row: Option<(String, Option<String>, Option<String>, i64, i64, String)> = conn
-            .query_row(
-                "SELECT c.path, d.title, c.heading, c.line_start, c.line_end, c.text
-                 FROM chunks c LEFT JOIN docs d ON d.path = c.path
-                 WHERE c.chunk_id = ?1",
-                [cid],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                    ))
-                },
-            )
+        let row: Option<(String, Option<String>, Option<String>, i64, i64, String)> = stmt
+            .query_row([cid], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })
             .optional()?;
         let Some((path, title, heading, ls, le, text)) = row else {
             continue;
@@ -520,14 +532,14 @@ pub fn hydrate(
     Ok(out)
 }
 
-fn load_neighbors(
+pub(crate) fn load_neighbors(
     conn: &Connection,
     path: &str,
     line_start: i64,
     line_end: i64,
     want: usize,
 ) -> Result<Vec<crate::model::Neighbor>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT seq, line_start, line_end, text FROM chunks
          WHERE path = ?1 AND (line_end = ?2 OR line_start = ?3)
          ORDER BY seq ASC LIMIT ?4",
@@ -910,5 +922,69 @@ mod diversity_tests {
             "the window must reach past the dominant file, got {files:?}"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deferred_join_matches_legacy_direct_join_with_ties_and_exclusions() {
+        let p = std::env::temp_dir().join(format!("keen-dj-{}.sqlite", std::process::id()));
+        let _ = fs::remove_file(&p);
+        let conn = crate::schema::open_rw(&p, 8, "int8").unwrap();
+        // Insert identical-score rows to verify deterministic rowid tie-breaking,
+        // plus one row containing the excluded token.
+        for i in 1..=6i64 {
+            let cid = format!("c{i}");
+            let path = format!("n{i}.md");
+            let body = if i == 3 { "现 金 流 草 稿" } else { "现 金 流" };
+            conn.execute(
+                "INSERT INTO chunks(id, chunk_id, path, seq, line_start, line_end, heading, meta_json, text, text_hash)
+                 VALUES(?1, ?2, ?3, 0, 1, 2, 'H', '{}', ?4, ?2)",
+                rusqlite::params![i, cid, path, body],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO fts(rowid, chunk_id, path, title, heading, body, tags)
+                 VALUES(?1, ?2, ?3, 'T', 'H', ?4, '')",
+                rusqlite::params![i, cid, path, body],
+            )
+            .unwrap();
+        }
+
+        let legacy = |expr: &str, ex: Option<&str>, lim: usize| -> Vec<(String, String, f32)> {
+            let mut sql = format!(
+                "SELECT c.chunk_id, c.path, bm25(fts, {WEIGHTS}) AS score
+                 FROM fts JOIN chunks c ON c.id = fts.rowid WHERE fts MATCH ?1"
+            );
+            let mut args = vec![rusqlite::types::Value::Text(expr.to_string())];
+            if let Some(e) = ex {
+                sql.push_str(" AND fts.rowid NOT IN (SELECT rowid FROM fts WHERE fts MATCH ?2)");
+                args.push(rusqlite::types::Value::Text(e.to_string()));
+            }
+            let lim_ph = args.len() + 1;
+            sql.push_str(&format!(" ORDER BY score ASC, fts.rowid ASC LIMIT ?{lim_ph}"));
+            args.push(rusqlite::types::Value::Integer(lim as i64));
+            let mut stmt = conn.prepare(&sql).unwrap();
+            stmt.query_map(rusqlite::params_from_iter(args.iter()), |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+        };
+
+        for ex in [None, Some("\"草 稿\"")] {
+            for lim in [2usize, 4, 10] {
+                let got = run_match(&conn, "\"现 金 流\"", None, lim, ex).unwrap();
+                let want = legacy("\"现 金 流\"", ex, lim);
+                let got_tuples: Vec<(String, String, f32)> =
+                    got.into_iter().map(|c| (c.chunk_id, c.path, c.bm25_raw)).collect();
+                assert_eq!(got_tuples, want, "ex={ex:?} lim={lim}");
+            }
+        }
+
+        let filtered = crate::filter::compile("path startswith 'n2'", "c").unwrap();
+        let fhits = run_match(&conn, "\"现 金 流\"", filtered.as_ref(), 10, None).unwrap();
+        assert_eq!(fhits.len(), 1);
+        assert_eq!(fhits[0].chunk_id, "c2");
+        let _ = fs::remove_file(&p);
     }
 }

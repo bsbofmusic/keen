@@ -74,19 +74,29 @@ impl QueryCache {
         }
         let conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_millis(500))?;
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             PRAGMA synchronous=NORMAL;
-             CREATE TABLE IF NOT EXISTS query_cache (
-                 k TEXT PRIMARY KEY,
-                 v BLOB NOT NULL,
-                 dims INTEGER NOT NULL,
-                 hits INTEGER NOT NULL DEFAULT 0,
-                 created_at INTEGER NOT NULL,
-                 last_used INTEGER NOT NULL
-             );
-             CREATE INDEX IF NOT EXISTS idx_qc_last_used ON query_cache(last_used);",
-        )?;
+        conn.execute_batch("PRAGMA synchronous=NORMAL;")?;
+        let user_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if user_version != 1 {
+            let already_wal = conn
+                .query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
+                .map(|m| m.eq_ignore_ascii_case("wal"))
+                .unwrap_or(false);
+            if !already_wal {
+                conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0))?;
+            }
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS query_cache (
+                     k TEXT PRIMARY KEY,
+                     v BLOB NOT NULL,
+                     dims INTEGER NOT NULL,
+                     hits INTEGER NOT NULL DEFAULT 0,
+                     created_at INTEGER NOT NULL,
+                     last_used INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_qc_last_used ON query_cache(last_used);
+                 PRAGMA user_version = 1;",
+            )?;
+        }
         Ok(Self { conn, max_entries: max_entries.max(16) })
     }
 
@@ -103,26 +113,34 @@ impl QueryCache {
     }
 
     pub fn get(&self, key: &str, dims: usize) -> Option<Vec<f32>> {
-        let blob: Option<(Vec<u8>, i64)> = self
+        let row: Option<(Vec<u8>, i64, i64)> = self
             .conn
             .query_row(
-                "SELECT v, dims FROM query_cache WHERE k = ?1",
+                "SELECT v, dims, last_used FROM query_cache WHERE k = ?1",
                 [key],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .ok();
-        let (blob, stored_dims) = blob?;
+        let (blob, stored_dims, last_used) = row?;
         // A dimension mismatch means the entry belongs to another profile that
         // somehow produced the same key; ignore rather than misread.
         if stored_dims as usize != dims {
             let _ = self.conn.execute("DELETE FROM query_cache WHERE k = ?1", [key]);
             return None;
         }
-        if let Ok(tick) = self.next_tick() {
-            let _ = self.conn.execute(
-                "UPDATE query_cache SET hits = hits + 1, last_used = ?2 WHERE k = ?1",
-                params![key, tick],
-            );
+        if let Ok((count, max_tick)) = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(MAX(last_used), 0) FROM query_cache",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        ) {
+            let age = max_tick - last_used;
+            let min_age = (self.max_entries / 4).max(1) as i64;
+            if count as usize >= self.max_entries / 2 && age >= min_age {
+                let _ = self.conn.execute(
+                    "UPDATE query_cache SET hits = hits + 1, last_used = ?2 WHERE k = ?1",
+                    params![key, max_tick + 1],
+                );
+            }
         }
         Some(crate::vector::blob_to_f32(&blob))
     }
@@ -275,6 +293,33 @@ mod tests {
         }
         assert!(c.get(&hot, 4).is_some(), "the touched entry must survive");
         assert!(c.get(&cold, 4).is_none(), "the never-touched entry must be evicted");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn open_sets_user_version_and_throttles_hits_below_half_capacity() {
+        let p = tmp("throttle");
+        let c = QueryCache::open(&p, 16).unwrap();
+        let uv: i64 = c.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(uv, 1, "QueryCache::open must set user_version = 1");
+
+        let k = key("p", "http://x/v1/embeddings", "m", 4, None, "q0");
+        c.put(&k, 4, &[1.0; 4]).unwrap();
+        let (hits_before, last_before): (i64, i64) = c
+            .conn
+            .query_row("SELECT hits, last_used FROM query_cache WHERE k = ?1", [&k], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert!(c.get(&k, 4).is_some());
+        let (hits_after, last_after): (i64, i64) = c
+            .conn
+            .query_row("SELECT hits, last_used FROM query_cache WHERE k = ?1", [&k], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(hits_after, hits_before, "below half capacity must not bump hits");
+        assert_eq!(last_after, last_before, "below half capacity must not bump last_used");
         let _ = std::fs::remove_file(&p);
     }
 }

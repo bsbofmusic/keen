@@ -42,15 +42,17 @@ const MAX_RERANK_BODY: u64 = 8 * 1024 * 1024;
 /// timeout still governs slow-but-alive responses.
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-fn http_agent(timeout: std::time::Duration) -> ureq::Agent {
-    let mut config = ureq::Agent::config_builder()
-        .timeout_global(Some(timeout))
-        .timeout_connect(Some(timeout.min(CONNECT_TIMEOUT)))
-        .user_agent(concat!("keen/", env!("CARGO_PKG_VERSION")));
-    if let Some(proxy) = ureq::Proxy::try_from_env() {
-        config = config.proxy(Some(proxy));
-    }
-    config.build().into()
+static SHARED_AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+
+fn shared_agent() -> &'static ureq::Agent {
+    SHARED_AGENT.get_or_init(|| {
+        let mut config =
+            ureq::Agent::config_builder().user_agent(concat!("keen/", env!("CARGO_PKG_VERSION")));
+        if let Some(proxy) = ureq::Proxy::try_from_env() {
+            config = config.proxy(Some(proxy));
+        }
+        config.build().into()
+    })
 }
 
 /// Turn a ureq error into the same message shape the rest of the engine uses.
@@ -209,9 +211,8 @@ impl Embedder {
         });
 
         let mut last_err = None;
-        let agent = http_agent(timeout);
         for attempt in 0..attempts.max(1) {
-            match self.post_json(&agent, &url, &body) {
+            match self.post_json(&url, &body, timeout) {
                 Ok(bytes) => {
                     let parsed: EmbedResponse = serde_json::from_slice(&bytes)
                         .with_context(|| "parse embeddings response")?;
@@ -246,8 +247,19 @@ impl Embedder {
         Err(last_err.unwrap_or_else(|| anyhow!("embedding request failed")))
     }
 
-    fn post_json(&self, agent: &ureq::Agent, url: &str, body: &serde_json::Value) -> Result<Vec<u8>> {
-        let mut req = agent.post(url).header("Content-Type", "application/json");
+    fn post_json(
+        &self,
+        url: &str,
+        body: &serde_json::Value,
+        timeout: std::time::Duration,
+    ) -> Result<Vec<u8>> {
+        let mut req = shared_agent()
+            .post(url)
+            .config()
+            .timeout_global(Some(timeout))
+            .timeout_connect(Some(timeout.min(CONNECT_TIMEOUT)))
+            .build()
+            .header("Content-Type", "application/json");
         if let Some(k) = &self.api_key {
             req = req.header("Authorization", &format!("Bearer {k}"));
         }
@@ -335,8 +347,14 @@ impl RerankerClient {
             "top_n": documents.len(),
             "return_documents": false,
         });
-        let agent = http_agent(timeout.max(std::time::Duration::from_millis(100)));
-        let mut req = agent.post(&url).header("Content-Type", "application/json");
+        let timeout = timeout.max(std::time::Duration::from_millis(100));
+        let mut req = shared_agent()
+            .post(&url)
+            .config()
+            .timeout_global(Some(timeout))
+            .timeout_connect(Some(timeout.min(CONNECT_TIMEOUT)))
+            .build()
+            .header("Content-Type", "application/json");
         if let Some(k) = &self.api_key {
             req = req.header("Authorization", &format!("Bearer {k}"));
         }

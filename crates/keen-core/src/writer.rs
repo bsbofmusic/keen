@@ -145,6 +145,9 @@ pub const MAX_DOC_BYTES: u64 = 64 * 1024 * 1024;
 /// hides behind the unchanged shortcut forever.
 pub(crate) const FAILED_DOCS_META: &str = "failed_docs";
 pub(crate) const PENDING_EMBED_META: &str = "auto_sync_pending_embed";
+const STAT_DOCS_META: &str = "stat_docs";
+const STAT_CHUNKS_META: &str = "stat_chunks";
+const STAT_VECTORS_META: &str = "stat_vectors";
 
 /// Stop the embedding pass after this many consecutive provider batch failures.
 ///
@@ -549,6 +552,7 @@ pub fn index_paths(
     if fresh_db {
         upsert_meta(&conn, "format_rev", FORMAT_REV)?;
     }
+    refresh_cached_stats(&conn)?;
     let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
     Ok(report)
 }
@@ -1272,6 +1276,12 @@ fn run_prescan_plan(
     if !report.partial {
         upsert_meta(conn, "format_rev", FORMAT_REV)?;
     }
+    if deadline.is_none()
+        && (report.indexed + report.updated + report.removed + report.embedded > 0
+            || read_cached_stats(conn).is_none())
+    {
+        refresh_cached_stats(conn)?;
+    }
 
     if report.partial {
         report.remaining_est = prescan.priority_docs.len().saturating_sub(priority_idx)
@@ -1643,6 +1653,7 @@ fn write_document_budgeted(
     }
     crate::backlink::write_document_targets(&tx, &doc.path, &body, &meta_json)?;
 
+    clear_cached_stats(&tx)?;
     tx.commit()?;
     Ok(WriteOutcome::Written { written, reused })
 }
@@ -1695,6 +1706,7 @@ fn embed_missing(
     // persisted, or `None` while in-flight / if its batch failed.
     let mut seen_vhashes: HashMap<String, Option<i64>> = HashMap::new();
     let mut consecutive_failures = 0usize;
+    let mut stats_cleared = false;
 
     struct UniqueItem {
         vhash: String,
@@ -1738,6 +1750,10 @@ fn embed_missing(
                 // and a failed earlier batch stays pending).
                 if let Some(src) = *in_run_src {
                     if let Some(blob) = crate::vector::read_blob(conn, src)? {
+                        if !stats_cleared {
+                            clear_cached_stats(conn)?;
+                            stats_cleared = true;
+                        }
                         crate::vector::store_blob(conn, rowid, &blob, quant)
                             .with_context(|| format!("reuse in-run vector for chunk {cid}"))?;
                         report.chunks_reused += 1;
@@ -1748,6 +1764,10 @@ fn embed_missing(
             if allow_cross_doc_reuse {
                 if let Some(src) = crate::vector::find_reusable(conn, &vhash)? {
                     if let Some(blob) = crate::vector::read_blob(conn, src)? {
+                        if !stats_cleared {
+                            clear_cached_stats(conn)?;
+                            stats_cleared = true;
+                        }
                         crate::vector::store_blob(conn, rowid, &blob, quant)
                             .with_context(|| format!("reuse stored vector for chunk {cid}"))?;
                         seen_vhashes.insert(vhash, Some(rowid));
@@ -1828,6 +1848,10 @@ fn embed_missing(
                                 extra_copies += 1;
                             }
                         }
+                    }
+                    if !stats_cleared {
+                        clear_cached_stats(conn)?;
+                        stats_cleared = true;
                     }
                     let written = crate::vector::write_embeddings(conn, dims, quant, &items)?;
                     for item in *group {
@@ -1993,6 +2017,7 @@ fn delete_document(conn: &Connection, path: &str) -> Result<()> {
                 .with_context(|| format!("delete link targets of {path}"));
         }
     }
+    clear_cached_stats(&tx)?;
     tx.commit()?;
     Ok(())
 }
@@ -2001,11 +2026,61 @@ pub fn now_iso() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
+fn clear_cached_stats(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "DELETE FROM meta WHERE k IN ('stat_docs', 'stat_chunks', 'stat_vectors')",
+        [],
+    )?;
+    Ok(())
+}
+
+fn read_cached_stats(conn: &Connection) -> Option<(i64, i64, i64)> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT k, v FROM meta WHERE k IN ('stat_docs', 'stat_chunks', 'stat_vectors')",
+        )
+        .ok()?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .ok()?;
+    let mut docs = None;
+    let mut chunks = None;
+    let mut vectors = None;
+    for row in rows {
+        let (k, v) = row.ok()?;
+        let parsed = v.parse::<i64>().ok().filter(|&n| n >= 0)?;
+        match k.as_str() {
+            STAT_DOCS_META => docs = Some(parsed),
+            STAT_CHUNKS_META => chunks = Some(parsed),
+            STAT_VECTORS_META => vectors = Some(parsed),
+            _ => {}
+        }
+    }
+    Some((docs?, chunks?, vectors?))
+}
+
+fn refresh_cached_stats(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    let docs: i64 = tx.query_row("SELECT COUNT(*) FROM docs WHERE active = 1", [], |r| r.get(0))?;
+    let chunks: i64 = tx.query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0))?;
+    let vectors = crate::vector::count_vectors(&tx)?;
+    upsert_meta(&tx, STAT_DOCS_META, &docs.to_string())?;
+    upsert_meta(&tx, STAT_CHUNKS_META, &chunks.to_string())?;
+    upsert_meta(&tx, STAT_VECTORS_META, &vectors.to_string())?;
+    tx.commit()?;
+    Ok(())
+}
+
 /// Counts for `keen status`.
 pub fn collection_stats(conn: &Connection, name: &str) -> Result<crate::model::CollectionStats> {
-    let docs: i64 = conn.query_row("SELECT COUNT(*) FROM docs WHERE active = 1", [], |r| r.get(0))?;
-    let chunks: i64 = conn.query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0))?;
-    let vectors = crate::vector::count_vectors(conn)?;
+    let (docs, chunks, vectors) = match read_cached_stats(conn) {
+        Some(triple) => triple,
+        None => (
+            conn.query_row("SELECT COUNT(*) FROM docs WHERE active = 1", [], |r| r.get(0))?,
+            conn.query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0))?,
+            crate::vector::count_vectors(conn)?,
+        ),
+    };
     let profile = get_meta(conn, "profile_hash").unwrap_or_default();
     let built_at = get_meta(conn, "built_at").unwrap_or_default();
     Ok(crate::model::CollectionStats {
@@ -3445,5 +3520,83 @@ mod autosync_budget_tests {
         let err = read_doc_bounded(&p, 100).unwrap_err();
         assert!(format!("{err:#}").contains("exceeds the 100 byte limit"), "{err:#}");
         let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn collection_stats_uses_cached_meta_and_falls_back_cleanly() {
+        let root = std::env::temp_dir().join(format!("keen-w-stats-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        fs::write(vault.join("a.md"), "# A\n\nfirst note\n").unwrap();
+        fs::write(vault.join("b.md"), "# B\n\nsecond note\n").unwrap();
+        let db = root.join("wiki.sqlite");
+        let plan = IndexPlan {
+            vault_root: &vault,
+            db_path: &db,
+            collection: "wiki",
+            scan: ScanOptions::default(),
+            chunk: ChunkOptions::default(),
+            dims: 8,
+            quant: "int8",
+            provider_id: "none",
+            model_id: "",
+            embed: None,
+        };
+        index_collection(&plan).unwrap();
+
+        let ro = crate::schema::open_ro(&db).unwrap();
+        assert_eq!(get_meta(&ro, "stat_docs").as_deref(), Some("2"));
+        assert_eq!(get_meta(&ro, "stat_chunks").as_deref(), Some("2"));
+        assert_eq!(get_meta(&ro, "stat_vectors").as_deref(), Some("0"));
+        let s = collection_stats(&ro, "wiki").unwrap();
+        assert_eq!((s.docs, s.chunks, s.vectors), (2, 2, 0));
+        drop(ro);
+
+        // index_paths keeps cached stats in sync.
+        fs::write(vault.join("c.md"), "# C\n\nthird note\n").unwrap();
+        index_paths(&plan, &["c.md".to_string()], false).unwrap();
+        let ro = crate::schema::open_ro(&db).unwrap();
+        assert_eq!(get_meta(&ro, "stat_docs").as_deref(), Some("3"));
+        let s = collection_stats(&ro, "wiki").unwrap();
+        assert_eq!((s.docs, s.chunks, s.vectors), (3, 3, 0));
+        drop(ro);
+
+        // Deleting or poisoning cached stats falls back cleanly to exact live COUNT(*).
+        {
+            let rw = open_rw(&db, 8, "int8").unwrap();
+            upsert_meta(&rw, "stat_docs", "not-a-number").unwrap();
+        }
+        let ro = crate::schema::open_ro(&db).unwrap();
+        let s = collection_stats(&ro, "wiki").unwrap();
+        assert_eq!((s.docs, s.chunks, s.vectors), (3, 3, 0));
+        drop(ro);
+        {
+            let rw = open_rw(&db, 8, "int8").unwrap();
+            clear_cached_stats(&rw).unwrap();
+        }
+        let ro = crate::schema::open_ro(&db).unwrap();
+        let s = collection_stats(&ro, "wiki").unwrap();
+        assert_eq!((s.docs, s.chunks, s.vectors), (3, 3, 0));
+        drop(ro);
+
+        // Budgeted partial mutation clears stale stat_* and leaves them cleared
+        // rather than reporting stale numbers.
+        {
+            let rw = open_rw(&db, 8, "int8").unwrap();
+            refresh_cached_stats(&rw).unwrap();
+        }
+        let oversized = "# Oversized\n\n".to_string() + &"a ".repeat(110_000);
+        fs::write(vault.join("big.md"), oversized).unwrap();
+        fs::write(vault.join("d.md"), "# D\n\nfourth note\n").unwrap();
+        let partial =
+            index_collection_budgeted(&plan, Some(Instant::now() + Duration::from_secs(10)))
+                .unwrap();
+        assert!(partial.partial && partial.indexed >= 1, "{partial:?}");
+        let ro = crate::schema::open_ro(&db).unwrap();
+        assert!(get_meta(&ro, "stat_docs").is_none(), "partial budgeted mutation must leave stat_* cleared");
+        let s = collection_stats(&ro, "wiki").unwrap();
+        assert_eq!((s.docs, s.chunks, s.vectors), (4, 4, 0));
+        let _ = fs::remove_dir_all(&root);
     }
 }

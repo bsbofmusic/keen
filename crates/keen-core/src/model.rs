@@ -190,8 +190,10 @@ pub struct SearchResponse {
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct Routing {
     pub bm25_ms: u128,
+    pub embed_ms: u128,
     pub vector_ms: u128,
     pub rerank_ms: u128,
+    pub hydrate_ms: u128,
     pub total_ms: u128,
     pub alpha: f32,
     pub rerank_skipped: bool,
