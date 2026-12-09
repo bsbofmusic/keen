@@ -1,7 +1,7 @@
 # TODO
 
 Live progress ledger. "DONE" means the behaviour is exercised by a test or a
-recorded real run, not that the file exists. Snapshot: v0.4.3, 34 mechanisms
+recorded real run, not that the file exists. Snapshot: v0.4.4, 34 mechanisms
 reported by `keen status`, plus `version`, `full_blood`, `switches`,
 `capabilities`, and `orphans` blocks.
 
@@ -118,6 +118,14 @@ exit 1 with the accepted list" cheap to enforce.
 | Query operators (`"exact phrase"`, `-exclusion`, `-"phrase"`) | DONE | `query::tests` (18 tests incl. Unicode whitespace, `-""` rejection, `MAX_EXCLUSIONS = 16`, FTS5 token-boundary `accepts_fields`); `search::vector_arm` quoted `Intent::Exact` (`alpha=0.0`) + tag/word-boundary vector post-filtering; `miss::malformed_query_operators_fail_even_when_target_is_absent` |
 | Bidirectional synonym groups (`[synonyms]`) | DONE | `search::v030_mechanisms` expansion + off toggle; single damped `lex`-hint channel |
 | Weekly Dependabot + PR CI | DONE | `.github/dependabot.yml` (grouped cargo minor/patch + github-actions, limit 5) + `.github/workflows/ci.yml` |
+
+## v0.4.4 (public-repo hygiene, modular `search_inner`, stderr-free `keen-core`)
+
+| area | status | evidence |
+|---|---|---|
+| Public-repo private traces removed | DONE | removed legacy entry from `SKIP_DIRS`; replaced remaining private folder/codename examples across `scan.rs`, `parse.rs` (`KEEN_BENCH_DIRS`), `snippet.rs`, `tokenize.rs`, `docs/ARCHITECTURE.md`, and `skills/keen/SKILL.md` |
+| `Engine::search_inner` stage decomposition | DONE | split into `prepare_search`, `recall_candidates`, `fuse_and_score`, `maybe_rerank`, `hydrate_and_prune`, and `finalize_response` with zero scoring/filter/JSON/API changes |
+| Zero direct `eprintln!` in `keen-core` | DONE | removed stderr prints in `scan::scan` and `writer::run_full_index`; structured `IndexReport::scan_warnings` surfaced via `reports[].scan_warnings` and background `diaglog` (`writer::tests::scan_warnings_are_returned_in_index_report`, `cli_binary::index_reports_scan_warnings_in_json_without_polluting_stderr`) |
 
 ## v0.4.3 (deterministic CI tests, `keen init` / MCP / `~` edge hardening, poison-safe locks)
 

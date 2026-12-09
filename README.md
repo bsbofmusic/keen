@@ -209,6 +209,14 @@ For full config reference, CJK tokenizer math, and architecture invariants, see 
 
 ## Changelog
 
+### v0.4.4
+
+Public-repo hygiene, modular search pipeline decomposition, and stderr-free `keen-core`.
+
+- **Clean public-repo examples.** Removed the legacy hidden-directory entry from `SKIP_DIRS` and replaced the remaining early private folder/codename examples in comments, tests, `docs/ARCHITECTURE.md`, and `skills/keen/SKILL.md` with generic examples (and `KEEN_BENCH_DIRS` for the ignored parser parity benchmark).
+- **Decomposed `Engine::search_inner`.** Split the 768-line search orchestrator into focused private pipeline stages (`prepare_search`, `recall_candidates`, `fuse_and_score`, `maybe_rerank`, `hydrate_and_prune`, `finalize_response`) with zero scoring, filter, JSON, or public API changes.
+- **Zero direct `eprintln!` in `keen-core`.** Removed direct stderr prints from `scan::scan` and `writer::run_full_index`; scan warnings now travel cleanly in `IndexReport::scan_warnings`, surfaced by `keen index` under `reports[].scan_warnings` (when non-empty) and recorded to `keen.log` for background refreshes without polluting stderr or MCP stdio.
+
 ### v0.4.3
 
 Deterministic CI release, out-of-the-box edge hardening, and mutex hygiene.

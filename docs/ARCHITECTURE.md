@@ -61,7 +61,7 @@ interpreter, no shared libraries), built and smoke-tested on Ubuntu, Debian,
 Rocky and Alpine by `.github/workflows/release.yml`:
 
 ```bash
-v=v0.4.3; base=https://github.com/bsbofmusic/keen/releases/download/$v
+v=v0.4.4; base=https://github.com/bsbofmusic/keen/releases/download/$v
 curl -fsSLO $base/keen-linux-x86_64 -fsSLO $base/keen-linux-x86_64.sha256
 sha256sum -c keen-linux-x86_64.sha256 && install -m 0755 keen-linux-x86_64 ~/.local/bin/keen
 ```
@@ -817,7 +817,7 @@ indexing bottleneck measured and fixed.
   1. Every v0.1.2 flag and range is preserved.
 - **`ignore` 0.4.35** replaces `walkdir`: `.gitignore`, `.ignore` and
   `.keenignore` inside a collection root are honoured (a *parent* directory's
-  ignore file is not, so the vault's own `/会话/` rule cannot hide the `sessions`
+  ignore file is not, so a parent `/archive/` rule cannot hide the `archive`
   collection), plus `respect_ignore` and `exclude_globs` per collection, with a
   deterministic sorted walk. The old scanner stays as a dev-dependency and a
   parity test asserts identical file lists on the real vault.

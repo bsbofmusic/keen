@@ -223,9 +223,39 @@ impl<'a> Engine<'a> {
     }
 
     fn search_inner(&self, req: &SearchRequest<'_>, allow_auto_sync: bool) -> Result<SearchResponse> {
-        let started = Instant::now();
-        let mut notes: Vec<String> = Vec::new();
-        let mut routing = Routing::default();
+        let mut trace = SearchTrace::new();
+
+        let prep = match self.prepare_search(req, &mut trace)? {
+            PrepareOutcome::Ready(prep) => prep,
+            PrepareOutcome::Empty(resp) => return Ok(resp),
+        };
+
+        let recalled = self.recall_candidates(&prep, req.explain, &mut trace);
+        let Some(mut scored) = self.fuse_and_score(&recalled, &prep, req.explain, &mut trace)
+        else {
+            drop(recalled.open_conns);
+            return Ok(self.finalize_response(req, prep, Vec::new(), trace, allow_auto_sync));
+        };
+
+        self.maybe_rerank(req, &prep, &recalled, &mut scored, &mut trace);
+        let hits = self.hydrate_and_prune(req, &prep, &recalled, scored, &mut trace);
+
+        // Release the read-only collection handles before the gate spawns a
+        // writer: the child opens the same databases read-write immediately, and
+        // keeping readers alive across that hand-off can only make its
+        // checkpoint wait on us.
+        drop(recalled.open_conns);
+
+        Ok(self.finalize_response(req, prep, hits, trace, allow_auto_sync))
+    }
+
+    /// Stage 1: validate input bounds, resolve collections and switches, parse
+    /// query operators, expand lexical hints/synonyms, and compile the filter.
+    fn prepare_search(
+        &self,
+        req: &SearchRequest<'_>,
+        trace: &mut SearchTrace,
+    ) -> Result<PrepareOutcome> {
 
         // Bound the input before any stage can spend work on it.
         if req.query.len() > MAX_QUERY_BYTES {
@@ -245,8 +275,13 @@ impl<'a> Engine<'a> {
 
         let names = self.resolve_collections(&req.collections)?;
         if names.is_empty() {
-            notes.push("no collections selected".into());
-            return Ok(self.empty(req, names, notes, started));
+            trace.notes.push("no collections selected".into());
+            return Ok(PrepareOutcome::Empty(self.empty(
+                req,
+                names,
+                std::mem::take(&mut trace.notes),
+                trace.started,
+            )));
         }
 
         // Resolve every switch once, here. Nothing below reads `cfg.search.*`
@@ -255,18 +290,18 @@ impl<'a> Engine<'a> {
         if sw.mode == crate::switches::Mode::Lexical && req.rerank == Some(true) {
             anyhow::bail!("mode `lexical` cannot be combined with rerank = true");
         }
-        routing.full_blood = sw.full_blood;
-        routing.mode = sw.mode.as_str().to_string();
+        trace.routing.full_blood = sw.full_blood;
+        trace.routing.mode = sw.mode.as_str().to_string();
         if req.explain {
-            routing.switches = Some(sw.states.clone());
+            trace.routing.switches = Some(sw.states.clone());
         }
         let overridden = sw.overridden_names();
         if !overridden.is_empty() {
-            notes.push(format!("full_blood_override:{}", overridden.join(",")));
+            trace.notes.push(format!("full_blood_override:{}", overridden.join(",")));
         }
         let unavailable = sw.unavailable_names();
         if !unavailable.is_empty() {
-            notes.push(format!("unavailable:{}", unavailable.join(",")));
+            trace.notes.push(format!("unavailable:{}", unavailable.join(",")));
         }
 
         // `"exact phrase"` / `-exclusion`. With the switch off the whole query
@@ -278,18 +313,24 @@ impl<'a> Engine<'a> {
             crate::query::Operators::literal(req.query)
         };
         if ops.text.trim().is_empty() && ops.phrases.is_empty() {
-            notes.push("nothing_to_search_for".into());
-            return Ok(self.empty_routed(req, names, notes, started, routing));
+            trace.notes.push("nothing_to_search_for".into());
+            return Ok(PrepareOutcome::Empty(self.empty_routed(
+                req,
+                names,
+                std::mem::take(&mut trace.notes),
+                trace.started,
+                std::mem::take(&mut trace.routing),
+            )));
         }
         if !ops.is_plain() {
-            notes.push(format!(
+            trace.notes.push(format!(
                 "query_operators:{} phrases, {} exclusions",
                 ops.phrases.len(),
                 ops.excluded.len()
             ));
         }
         if ops.operator_fallback {
-            notes.push("query_operators_not_applied:nothing_to_rank_on".into());
+            trace.notes.push("query_operators_not_applied:nothing_to_rank_on".into());
         }
 
         let clean_query = ops.snippet_query();
@@ -302,11 +343,11 @@ impl<'a> Engine<'a> {
         } else {
             fuse::classify_intent(&clean_query)
         };
-        let mut hints: Vec<&str> = Vec::new();
+        let mut hints: Vec<String> = Vec::new();
         for h in &req.lex_hints {
             let h = h.trim();
-            if !h.is_empty() && h != req.query.trim() && !hints.contains(&h) {
-                hints.push(h);
+            if !h.is_empty() && h != req.query.trim() && !hints.iter().any(|x| x == h) {
+                hints.push(h.to_string());
             }
         }
         if hints.len() > MAX_LEX_HINTS {
@@ -325,39 +366,60 @@ impl<'a> Engine<'a> {
                 if hints.len() >= MAX_LEX_HINTS {
                     break;
                 }
-                if !h.is_empty() && !hints.contains(&h) {
-                    hints.push(h);
+                if !h.is_empty() && !hints.iter().any(|x| x == h) {
+                    hints.push(h.to_string());
                     applied.push(h);
                 }
             }
             if !applied.is_empty() {
-                notes.push(format!("synonyms:{}", applied.join(",")));
+                trace.notes.push(format!("synonyms:{}", applied.join(",")));
             }
         }
         // Snippets look for the hint terms too, or a hit found only through a
         // hint would show an arbitrary opening window.
         let snippet_query: String = std::iter::once(clean_query.clone())
-            .chain(hints.iter().map(|h| h.to_string()))
+            .chain(hints.iter().cloned())
             .collect::<Vec<_>>()
             .join(" ");
         let filter_sql = filter::compile(req.filter.as_deref().unwrap_or(""), "c")?;
 
+        Ok(PrepareOutcome::Ready(PreparedSearch {
+            names,
+            sw,
+            ops,
+            clean_query,
+            intent,
+            hints,
+            snippet_query,
+            filter_sql,
+        }))
+    }
+
+    /// Stage 2: run lexical + optional vector recall across all selected
+    /// collections (overlapping query embedding with local BM25F when parallel),
+    /// merge isolated slots in collection order, and resolve effective `alpha`.
+    fn recall_candidates(
+        &self,
+        prep: &PreparedSearch,
+        explain: bool,
+        trace: &mut SearchTrace,
+    ) -> RecalledCandidates {
         let mut cands = CandidatePool::default();
 
         // A provider that cannot be constructed (unreadable key, bad mode) is a
         // degradation, not a failure, but it must be named: swallowing it left
         // only `profile_mismatch` notes that advised deleting the index.
-        let embedder = if sw.vectors {
+        let embedder = if prep.sw.vectors {
             match crate::provider::Embedder::from_config(self.cfg) {
                 Ok(e) => e,
                 Err(err) => {
-                    notes.push(format!("vector_unavailable: {err:#}"));
+                    trace.notes.push(format!("vector_unavailable: {err:#}"));
                     None
                 }
             }
         } else {
-            if sw.mode == crate::switches::Mode::Lexical {
-                notes.push("mode:lexical".into());
+            if prep.sw.mode == crate::switches::Mode::Lexical {
+                trace.notes.push("mode:lexical".into());
             }
             None
         };
@@ -365,14 +427,14 @@ impl<'a> Engine<'a> {
         let mut cache_hit = false;
         // The cache is optional: a cache that cannot be opened costs one provider
         // round trip per query, and is named instead of silently ignored.
-        let cache = if sw.query_cache {
+        let cache = if prep.sw.query_cache {
             match crate::qcache::QueryCache::open(
                 &self.index_dir.join("query_cache.db"),
                 self.cfg.search.query_cache_max_entries,
             ) {
                 Ok(c) => Some(c),
                 Err(err) => {
-                    notes.push(format!("query_cache_unavailable: {err:#}"));
+                    trace.notes.push(format!("query_cache_unavailable: {err:#}"));
                     None
                 }
             }
@@ -393,7 +455,7 @@ impl<'a> Engine<'a> {
                 e.model_id(),
                 e.native_dims(),
                 e.instruction_template(),
-                &clean_query,
+                &prep.clean_query,
             );
             let cached = cache.as_ref().and_then(|c| c.get(&ck, e.native_dims()));
             match cached {
@@ -409,35 +471,36 @@ impl<'a> Engine<'a> {
         }
 
         let tok_opts = crate::tokenize::TokenizeOptions {
-            identifier_split: sw.identifier_split,
+            identifier_split: prep.sw.identifier_split,
         };
         let parallel = self.cfg.search.parallel;
-        let mut work_order: Vec<usize> = (0..names.len()).collect();
-        if parallel && names.len() > 1 {
-            let sizes: Vec<u64> = names
+        let mut work_order: Vec<usize> = (0..prep.names.len()).collect();
+        if parallel && prep.names.len() > 1 {
+            let sizes: Vec<u64> = prep
+                .names
                 .iter()
                 .map(|n| std::fs::metadata(self.db_path(n)).map(|m| m.len()).unwrap_or(0))
                 .collect();
             work_order.sort_by(|&a, &b| sizes[b].cmp(&sizes[a]).then_with(|| a.cmp(&b)));
         }
         let (budget_guard, granted_helpers) = if parallel {
-            let want_helpers = available_cpus().min(names.len()).min(4).saturating_sub(1);
+            let want_helpers = available_cpus().min(prep.names.len()).min(4).saturating_sub(1);
             acquire_worker_budget(want_helpers)
         } else {
             (WorkerBudgetGuard { counter: &ACTIVE_SEARCH_WORKERS, reserved: 0 }, 0)
         };
         let slots: Vec<Mutex<CollectionSlot>> =
-            (0..names.len()).map(|_| Mutex::new(CollectionSlot::default())).collect();
+            (0..prep.names.len()).map(|_| Mutex::new(CollectionSlot::default())).collect();
         let phase_ctx = PhaseCtx {
-            names: &names,
-            sw: &sw,
-            ops: &ops,
-            clean_query: &clean_query,
-            hints: &hints,
-            filter_sql: filter_sql.as_ref(),
+            names: &prep.names,
+            sw: &prep.sw,
+            ops: &prep.ops,
+            clean_query: &prep.clean_query,
+            hints: &prep.hints,
+            filter_sql: prep.filter_sql.as_ref(),
             embedder: embedder.as_ref(),
             tok_opts,
-            explain: req.explain,
+            explain,
         };
 
         // Phase 1: overlap query embedding (on cache miss) with local lexical
@@ -449,7 +512,7 @@ impl<'a> Engine<'a> {
                         embedder.as_ref().map(|e| {
                             sc.spawn(|| {
                                 let t_e = Instant::now();
-                                let res = e.embed_query(&clean_query);
+                                let res = e.embed_query(&prep.clean_query);
                                 (res, t_e.elapsed())
                             })
                         })
@@ -477,7 +540,7 @@ impl<'a> Engine<'a> {
                 let (embed_result, embed_elapsed) = if need_embed {
                     if let Some(e) = &embedder {
                         let t_e = Instant::now();
-                        let res = e.embed_query(&clean_query);
+                        let res = e.embed_query(&prep.clean_query);
                         (Some(res), t_e.elapsed())
                     } else {
                         (None, Duration::ZERO)
@@ -486,7 +549,7 @@ impl<'a> Engine<'a> {
                     (None, Duration::ZERO)
                 };
                 let t_lex = Instant::now();
-                for idx in 0..names.len() {
+                for idx in 0..prep.names.len() {
                     self.run_phase1_slot(idx, &phase_ctx, &slots);
                 }
                 let bm25_elapsed = t_lex.elapsed();
@@ -518,7 +581,7 @@ impl<'a> Engine<'a> {
                     self.run_phase2_slot(idx, &phase_ctx, query_vec.as_deref(), &slots);
                 });
             } else {
-                for idx in 0..names.len() {
+                for idx in 0..prep.names.len() {
                     self.run_phase2_slot(idx, &phase_ctx, query_vec.as_deref(), &slots);
                 }
             }
@@ -529,31 +592,30 @@ impl<'a> Engine<'a> {
         drop(budget_guard);
 
         if let Some(n) = embed_err_note {
-            notes.push(n);
+            trace.notes.push(n);
         }
         if cache_hit {
-            notes.push("query_cache_hit".into());
+            trace.notes.push("query_cache_hit".into());
         }
 
         // `alpha` is decided per collection below, because a collection built
         // without vectors contributes nothing to the vector arm. Reporting the
         // configured alpha for a BM25-only collection claims semantic ranking
         // that never happened; the collection's share is dropped instead.
-        let now_secs = chrono::Utc::now().timestamp();
         // Effective vector weight: the intent alpha, but only if at least one
         // searched collection actually answered from its vector arm.
         let alpha: f32;
         let mut any_vector_evidence = false;
         let mut vectorless: Vec<String> = Vec::new();
         let mut alpha_note: Option<String> = None;
-        let mut open_conns: Vec<Option<rusqlite::Connection>> = Vec::with_capacity(names.len());
-        for (idx, name) in names.iter().enumerate() {
+        let mut open_conns: Vec<Option<rusqlite::Connection>> = Vec::with_capacity(prep.names.len());
+        for (idx, name) in prep.names.iter().enumerate() {
             let slot = std::mem::take(&mut *slots[idx].lock().unwrap_or_else(|e| e.into_inner()));
             let Some(collection) = self.cfg.collection(name) else {
                 open_conns.push(slot.conn);
                 continue; // unreachable: `resolve_collections` validated every name
             };
-            notes.extend(slot.notes);
+            trace.notes.extend(slot.notes);
             if slot.vectorless {
                 vectorless.push(name.clone());
             }
@@ -607,24 +669,24 @@ impl<'a> Engine<'a> {
             }
             open_conns.push(slot.conn);
         }
-        routing.bm25_ms = bm25_elapsed.as_millis();
-        routing.embed_ms = embed_elapsed.as_millis();
-        routing.vector_ms = if query_vec.is_some() { vec_elapsed.as_millis() } else { 0 };
-        routing.cache_hit = cache_hit;
+        trace.routing.bm25_ms = bm25_elapsed.as_millis();
+        trace.routing.embed_ms = embed_elapsed.as_millis();
+        trace.routing.vector_ms = if query_vec.is_some() { vec_elapsed.as_millis() } else { 0 };
+        trace.routing.cache_hit = cache_hit;
 
         // A collection whose index holds zero vectors cannot answer from the
         // vector arm, and `alpha * 0.0` is indistinguishable from "semantic
         // ranking found nothing". Collapse to pure BM25 and say so, instead of
         // advertising an alpha the run never used.
-        match (intent.alpha(), query_vec.is_some()) {
+        match (prep.intent.alpha(), query_vec.is_some()) {
             (Some(a), true) if any_vector_evidence => alpha = a,
             (Some(_), true) => {
                 alpha = 0.0;
-                alpha_note = Some(format!("alpha_zero:no_vectors_in:{}", names.join(",")));
+                alpha_note = Some(format!("alpha_zero:no_vectors_in:{}", prep.names.join(",")));
             }
             _ => {
                 alpha = 0.0;
-                if query_vec.is_none() && intent.alpha().unwrap_or(0.0) > 0.0 {
+                if query_vec.is_none() && prep.intent.alpha().unwrap_or(0.0) > 0.0 {
                     alpha_note = Some("alpha_zero:no_provider".into());
                 }
             }
@@ -632,12 +694,28 @@ impl<'a> Engine<'a> {
         // Mixed request: state it once, so a low score on a lexical-only
         // collection is not mistaken for weak evidence.
         if alpha > 0.0 && !vectorless.is_empty() {
-            notes.push(format!("alpha_zero_per_collection:{}", vectorless.join(",")));
+            trace.notes.push(format!("alpha_zero_per_collection:{}", vectorless.join(",")));
         }
         if let Some(n) = alpha_note.take() {
-            notes.push(n);
+            trace.notes.push(n);
         }
-        routing.alpha = alpha;
+        trace.routing.alpha = alpha;
+
+        RecalledCandidates { cands, open_conns, alpha }
+    }
+
+    /// Stage 3: classify off-topic coverage (suppressing low-confidence
+    /// vector-only results), merge arms via RRF, compute final convex scores
+    /// with bounded bonuses, and sort descending.
+    fn fuse_and_score(
+        &self,
+        recalled: &RecalledCandidates,
+        prep: &PreparedSearch,
+        explain: bool,
+        trace: &mut SearchTrace,
+    ) -> Option<Vec<Hit>> {
+        let cands = &recalled.cands;
+        let alpha = recalled.alpha;
 
         // Decide the off-topic band from the candidate arms, before pruning:
         // `low` answers "did the corpus actually contain this", and pruning can
@@ -654,17 +732,17 @@ impl<'a> Engine<'a> {
                 _ => Some(v),
             })
             .filter(|v| *v > 0.0);
-        let off_topic = if sw.off_topic_signal {
+        let off_topic = if prep.sw.off_topic_signal {
             crate::autocut::off_topic_verdict_with(
                 top_vec_sim,
                 !cands.combined.keyword.is_empty(),
-                sw.off_topic_lexical_grounding,
+                prep.sw.off_topic_lexical_grounding,
                 &self.cfg.provider.off_topic,
             )
         } else {
             None
         };
-        routing.off_topic = off_topic.map(|b| b.as_str().to_string());
+        trace.routing.off_topic = off_topic.map(|b| b.as_str().to_string());
 
         // No lexical support at all: the vector arm is returning the k nearest
         // chunks whether or not the corpus covers the topic. Combined with a
@@ -675,35 +753,28 @@ impl<'a> Engine<'a> {
             && !cands.combined.vector.is_empty()
             && off_topic == Some(crate::autocut::Band::Low)
         {
-            drop(open_conns);
-            notes.push("vector_only_no_lexical_support".into());
-            notes.push("suppressed:low_confidence_vector_only".into());
-            let mut resp = self.empty_routed(req, names, notes, started, routing);
-            resp.notes.extend(self.refresh_notes(allow_auto_sync, &resp.collections, &sw));
-            self.record_slow_search_if_needed(allow_auto_sync, req.query.len(), &resp);
-            return Ok(resp);
+            trace.notes.push("vector_only_no_lexical_support".into());
+            trace.notes.push("suppressed:low_confidence_vector_only".into());
+            return None;
         }
         if cands.combined.keyword.is_empty() && !cands.combined.vector.is_empty() {
-            notes.push("vector_only_no_lexical_support".into());
+            trace.notes.push("vector_only_no_lexical_support".into());
         }
 
         if !cands.combined.vector.is_empty() && cands.combined.vector.len() < 3 {
             // A vector arm that returns almost nothing usually means the index
             // was built without embeddings, not that nothing is relevant.
-            notes.push(format!("vector_sparse:{} hits", cands.combined.vector.len()));
+            trace.notes.push(format!("vector_sparse:{} hits", cands.combined.vector.len()));
         }
         let fused = fuse::rrf(&cands.combined);
-        routing.candidates = fused.len();
+        trace.routing.candidates = fused.len();
         if fused.is_empty() {
-            drop(open_conns);
-            notes.push("no_candidates".into());
-            let mut resp = self.empty_routed(req, names, notes, started, routing);
-            resp.notes.extend(self.refresh_notes(allow_auto_sync, &resp.collections, &sw));
-            self.record_slow_search_if_needed(allow_auto_sync, req.query.len(), &resp);
-            return Ok(resp);
+            trace.notes.push("no_candidates".into());
+            return None;
         }
 
         // Score every candidate, then decide about reranking.
+        let now_secs = chrono::Utc::now().timestamp();
         let mut scored: Vec<Hit> = Vec::with_capacity(fused.len());
         for cand in &fused {
             let bm = *cands.bm25_norm.get(&cand.chunk_id).unwrap_or(&0.0);
@@ -753,7 +824,7 @@ impl<'a> Engine<'a> {
                 line_end: 0,
                 score,
                 snippet: String::new(),
-                score_breakdown: if req.explain { Some(bd) } else { None },
+                score_breakdown: if explain { Some(bd) } else { None },
                 neighbors: Vec::new(),
             });
         }
@@ -762,40 +833,55 @@ impl<'a> Engine<'a> {
                 .partial_cmp(&a.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
+        Some(scored)
+    }
 
+    /// Stage 4: evaluate margin bypass and, when eligible, hydrate top candidate
+    /// texts, call the bounded reranker, blend scores, and re-sort in place.
+    fn maybe_rerank(
+        &self,
+        req: &SearchRequest<'_>,
+        prep: &PreparedSearch,
+        recalled: &RecalledCandidates,
+        scored: &mut [Hit],
+        trace: &mut SearchTrace,
+    ) {
         // Margin bypass before spending an API call.
         let mb = &self.cfg.reranker.margin_bypass;
         let scores: Vec<f32> = scored.iter().map(|h| h.score).collect();
-        let bypass = if sw.margin_bypass {
+        let bypass = if prep.sw.margin_bypass {
             fuse::margin_bypass(&scores, true, mb.margin, mb.floor)
         } else {
             None
         };
         if let Some(reason) = &bypass {
-            routing.rerank_skipped = true;
-            routing.rerank_skip_reason = Some(reason.clone());
+            trace.routing.rerank_skipped = true;
+            trace.routing.rerank_skip_reason = Some(reason.clone());
         }
 
-        let mut hydrate_elapsed = Duration::ZERO;
         // A per-request `rerank: false` still wins over `full_blood`: turning a
         // paid call back on because a master switch is set would be exactly the
         // kind of override a caller cannot work around.
-        let want_rerank = req.rerank.unwrap_or(sw.rerank);
+        let want_rerank = req.rerank.unwrap_or(prep.sw.rerank);
         if want_rerank && bypass.is_none() {
             match crate::provider::RerankerClient::from_config_forced(self.cfg, true) {
                 Ok(Some(client)) => {
                     if scored.len() <= 1 && req.min_score <= 0.0 {
-                        routing.rerank_skipped = true;
-                        routing.rerank_skip_reason = Some("single_candidate".into());
+                        trace.routing.rerank_skipped = true;
+                        trace.routing.rerank_skip_reason = Some("single_candidate".into());
                     } else {
                         let pool = self.cfg.reranker.candidates.min(scored.len());
                         // Hydrate text for the reranker only.
                         let ids: Vec<String> =
                             scored.iter().take(pool).map(|h| h.chunk_id.clone()).collect();
                         let t_h = Instant::now();
-                        let hydrated_text =
-                            self.hydrate_text(&names, &open_conns, &cands.chunk_key, &ids);
-                        hydrate_elapsed += t_h.elapsed();
+                        let hydrated_text = self.hydrate_text(
+                            &prep.names,
+                            &recalled.open_conns,
+                            &recalled.cands.chunk_key,
+                            &ids,
+                        );
+                        trace.hydrate_elapsed += t_h.elapsed();
                         let docs: Vec<String> = ids
                             .iter()
                             .map(|id| hydrated_text.get(id).cloned().unwrap_or_default())
@@ -804,7 +890,7 @@ impl<'a> Engine<'a> {
                             self.cfg.provider.query_timeout_secs.max(1),
                         );
                         let mut rerank_timeout = client.timeout().min(query_cap);
-                        let elapsed = started.elapsed();
+                        let elapsed = trace.started.elapsed();
                         let soft_wall = std::time::Duration::from_secs(16);
                         if elapsed < soft_wall {
                             let headroom = soft_wall
@@ -816,8 +902,8 @@ impl<'a> Engine<'a> {
                         }
                         let t_r = Instant::now();
                         let rerank_res =
-                            client.rerank_bounded(&clean_query, &docs, rerank_timeout);
-                        routing.rerank_ms = t_r.elapsed().as_millis();
+                            client.rerank_bounded(&prep.clean_query, &docs, rerank_timeout);
+                        trace.routing.rerank_ms = t_r.elapsed().as_millis();
                         match rerank_res {
                             Ok(scores) => {
                                 for (h, rs) in scored.iter_mut().zip(scores.iter()) {
@@ -835,17 +921,29 @@ impl<'a> Engine<'a> {
                                         .unwrap_or(std::cmp::Ordering::Equal)
                                 });
                             }
-                            Err(err) => notes.push(format!("rerank_unavailable: {err:#}")),
+                            Err(err) => trace.notes.push(format!("rerank_unavailable: {err:#}")),
                         }
                     }
                 }
                 Ok(None) => {}
-                Err(err) => notes.push(format!("rerank_unavailable: {err:#}")),
+                Err(err) => trace.notes.push(format!("rerank_unavailable: {err:#}")),
             }
-        } else if sw.rerank && !want_rerank {
-            notes.push("rerank_disabled_by_request".into());
+        } else if prep.sw.rerank && !want_rerank {
+            trace.notes.push("rerank_disabled_by_request".into());
         }
+    }
 
+    /// Stage 5: hydrate metadata/snippets before pruning, apply floor / adjacent
+    /// dedup / per-document quota / MMR pruning and AutoCut, then attach
+    /// neighbour windows for the surviving hits.
+    fn hydrate_and_prune(
+        &self,
+        req: &SearchRequest<'_>,
+        prep: &PreparedSearch,
+        recalled: &RecalledCandidates,
+        scored: Vec<Hit>,
+        trace: &mut SearchTrace,
+    ) -> Vec<Hit> {
         // Hydrate BEFORE pruning. Prune reasons about `path` and line ranges;
         // running it on unscored stubs (empty path, zero lines) makes every hit
         // look like the same file and collapses the whole result set into one.
@@ -857,14 +955,14 @@ impl<'a> Engine<'a> {
             .collect();
         let t_h = Instant::now();
         let hydrated = self.hydrate_by_ids(
-            &names,
-            &open_conns,
-            &cands.chunk_key,
+            &prep.names,
+            &recalled.open_conns,
+            &recalled.cands.chunk_key,
             &ids,
-            &snippet_query,
+            &prep.snippet_query,
             0,
         );
-        hydrate_elapsed += t_h.elapsed();
+        trace.hydrate_elapsed += t_h.elapsed();
 
         let mut filled: Vec<Hit> = Vec::with_capacity(scored.len());
         for h in scored {
@@ -884,31 +982,32 @@ impl<'a> Engine<'a> {
             // A disabled MMR is `lambda = 1.0`, not a separate branch: the
             // ordering it produces is the same pure-relevance order, so there is
             // one code path to reason about instead of two.
-            mmr_lambda: if sw.mmr { self.cfg.search.mmr_lambda } else { 1.0 },
-            max_per_path: if sw.per_document_quota { self.cfg.search.max_per_path } else { 0 },
-            dedup_adjacent: sw.dedup_adjacent,
+            mmr_lambda: if prep.sw.mmr { self.cfg.search.mmr_lambda } else { 1.0 },
+            max_per_path: if prep.sw.per_document_quota { self.cfg.search.max_per_path } else { 0 },
+            dedup_adjacent: prep.sw.dedup_adjacent,
         };
         let mut pruned = prune(filled, req.limit, &opts);
 
         // AutoCut: drop the tail when the score curve falls off a cliff.
         let autocut = crate::autocut::AutoCutOptions {
-            enabled: sw.autocut,
+            enabled: prep.sw.autocut,
             ratio: self.cfg.search.autocut_ratio,
             min_keep: self.cfg.search.autocut_min_keep,
         };
         let dropped = apply_autocut(&mut pruned, &autocut);
         if dropped > 0 {
-            notes.push(format!("autocut:{dropped}"));
+            trace.notes.push(format!("autocut:{dropped}"));
         }
 
         // Attach neighbour windows only for the survivors (`pruned` is mutated
         // in place so the scores and breakdowns decided above stay untouched).
-        let context = if sw.neighbour_readback { req.context_chunks } else { 0 };
+        let context = if prep.sw.neighbour_readback { req.context_chunks } else { 0 };
         let need_fallback_hydrate = pruned.iter().any(|h| h.path.is_empty());
         if context > 0 || need_fallback_hydrate {
             let t_h = Instant::now();
             if context > 0 {
-                let name_idx: HashMap<&str, usize> = names
+                let name_idx: HashMap<&str, usize> = prep
+                    .names
                     .iter()
                     .enumerate()
                     .map(|(i, n)| (n.as_str(), i))
@@ -916,7 +1015,7 @@ impl<'a> Engine<'a> {
                 for h in pruned.iter_mut() {
                     if !h.path.is_empty() {
                         if let Some(&idx) = name_idx.get(h.collection.as_str()) {
-                            if let Some(conn) = open_conns.get(idx).and_then(|c| c.as_ref()) {
+                            if let Some(conn) = recalled.open_conns.get(idx).and_then(|c| c.as_ref()) {
                                 if let Ok(neighbors) = lexical::load_neighbors(
                                     conn,
                                     &h.path,
@@ -938,11 +1037,11 @@ impl<'a> Engine<'a> {
                     .map(|h| h.chunk_id.clone())
                     .collect();
                 let with_ctx = self.hydrate_by_ids(
-                    &names,
-                    &open_conns,
-                    &cands.chunk_key,
+                    &prep.names,
+                    &recalled.open_conns,
+                    &recalled.cands.chunk_key,
                     &fallback_ids,
-                    &snippet_query,
+                    &prep.snippet_query,
                     context,
                 );
                 for h in pruned.iter_mut() {
@@ -956,39 +1055,52 @@ impl<'a> Engine<'a> {
                     }
                 }
             }
-            hydrate_elapsed += t_h.elapsed();
+            trace.hydrate_elapsed += t_h.elapsed();
         }
-        routing.hydrate_ms = hydrate_elapsed.as_millis();
-        let hits = pruned;
+        trace.routing.hydrate_ms = trace.hydrate_elapsed.as_millis();
+        pruned
+    }
 
-        // Release the read-only collection handles before the gate spawns a
-        // writer: the child opens the same databases read-write immediately, and
-        // keeping readers alive across that hand-off can only make its
-        // checkpoint wait on us.
-        drop(open_conns);
-
-        let took_ms = started.elapsed().as_millis();
-        routing.total_ms = took_ms;
+    /// Assemble the final response, freeze `took_ms`, fire the post-retrieval
+    /// `auto_sync` gate (callers must have dropped `open_conns` first), and
+    /// record `slow_search` telemetry when the latency threshold is crossed.
+    fn finalize_response(
+        &self,
+        req: &SearchRequest<'_>,
+        prep: PreparedSearch,
+        hits: Vec<Hit>,
+        mut trace: SearchTrace,
+        allow_auto_sync: bool,
+    ) -> SearchResponse {
+        let took_ms = trace.started.elapsed().as_millis();
+        trace.routing.total_ms = took_ms;
         let mut resp = SearchResponse {
             ok: true,
             query: req.query.to_string(),
-            collections: names,
+            collections: prep.names,
             hits,
-            notes,
+            notes: trace.notes,
             took_ms,
-            off_topic: routing.off_topic.clone(),
-            routing: if req.explain { Some(routing.clone()) } else { None },
+            off_topic: trace.routing.off_topic.clone(),
+            routing: if req.explain { Some(trace.routing.clone()) } else { None },
         };
         // The O(1) refresh gate runs *here*, after every retrieval stage has
         // already produced the answer and after `took_ms` is frozen, so the
         // number a caller reads is the retrieval and never a spawn. Launched up
         // front it would detach a `keen index --background` that saturates a
         // small box for seconds and slow the very query that asked for it.
-        resp.notes.extend(self.refresh_notes(allow_auto_sync, &resp.collections, &sw));
+        resp.notes
+            .extend(self.refresh_notes(allow_auto_sync, &resp.collections, &prep.sw));
         if should_log_slow_search(allow_auto_sync, took_ms) {
-            self.log_slow_search(req.query.len(), &routing, &resp.collections, resp.hits.len(), took_ms);
+            self.log_slow_search(
+                req.query.len(),
+                &trace.routing,
+                &resp.collections,
+                resp.hits.len(),
+                took_ms,
+            );
         }
-        Ok(resp)
+        resp
     }
 
     /// The O(1) refresh gate, run as the very last step of a search.
@@ -1019,37 +1131,6 @@ impl<'a> Engine<'a> {
             sw,
             self.config_path.as_deref(),
         )
-    }
-
-    fn record_slow_search_if_needed(
-        &self,
-        allow_auto_sync: bool,
-        query_len: usize,
-        resp: &SearchResponse,
-    ) {
-        if should_log_slow_search(allow_auto_sync, resp.took_ms) {
-            if let Some(routing) = &resp.routing {
-                self.log_slow_search(
-                    query_len,
-                    routing,
-                    &resp.collections,
-                    resp.hits.len(),
-                    resp.took_ms,
-                );
-            } else {
-                crate::diaglog::record(
-                    &self.index_dir,
-                    crate::diaglog::LogEvent::new("warn", "slow_search")
-                        .with_elapsed_ms(resp.took_ms as u64)
-                        .with_detail(format!(
-                            "query_len={query_len} collections={} hits={} took_ms={}",
-                            resp.collections.join(","),
-                            resp.hits.len(),
-                            resp.took_ms,
-                        )),
-                );
-            }
-        }
     }
 
     fn log_slow_search(
@@ -1344,7 +1425,7 @@ impl<'a> Engine<'a> {
             // phrases or exclusions: a synonym must not smuggle in a term
             // the caller explicitly wrote `-term` to drop.
             let hint_ops = crate::query::Operators {
-                text: (*hint).to_string(),
+                text: hint.clone(),
                 phrases: ctx.ops.phrases.clone(),
                 excluded: ctx.ops.excluded.clone(),
                 operator_fallback: false,
@@ -1548,13 +1629,58 @@ fn should_log_slow_search(allow_auto_sync: bool, took_ms: u128) -> bool {
     allow_auto_sync && took_ms >= 3000
 }
 
+/// Per-search timing, routing telemetry, and diagnostic notes threaded across
+/// the pipeline stages of [`Engine::search_inner`].
+struct SearchTrace {
+    started: Instant,
+    routing: Routing,
+    notes: Vec<String>,
+    hydrate_elapsed: Duration,
+}
+
+impl SearchTrace {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            routing: Routing::default(),
+            notes: Vec::new(),
+            hydrate_elapsed: Duration::ZERO,
+        }
+    }
+}
+
+/// Validated query inputs produced by [`Engine::prepare_search`].
+struct PreparedSearch {
+    names: Vec<String>,
+    sw: crate::switches::Switches,
+    ops: crate::query::Operators,
+    clean_query: String,
+    intent: crate::model::Intent,
+    hints: Vec<String>,
+    snippet_query: String,
+    filter_sql: Option<filter::CompiledFilter>,
+}
+
+enum PrepareOutcome {
+    Ready(PreparedSearch),
+    Empty(SearchResponse),
+}
+
+/// Merged lexical/vector candidate pool and open read-only handles from
+/// [`Engine::recall_candidates`].
+struct RecalledCandidates {
+    cands: CandidatePool,
+    open_conns: Vec<Option<rusqlite::Connection>>,
+    alpha: f32,
+}
+
 /// Shared read-only inputs for Phase 1 & Phase 2 collection tasks.
 struct PhaseCtx<'a> {
     names: &'a [String],
     sw: &'a crate::switches::Switches,
     ops: &'a crate::query::Operators,
     clean_query: &'a str,
-    hints: &'a [&'a str],
+    hints: &'a [String],
     filter_sql: Option<&'a filter::CompiledFilter>,
     embedder: Option<&'a crate::provider::Embedder>,
     tok_opts: crate::tokenize::TokenizeOptions,

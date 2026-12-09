@@ -63,7 +63,7 @@ Fix a failed call; do not retry it unchanged.
 indexing it twice only creates two competing answers. The exclusion lives in
 `raw`'s `exclude_prefixes`, not a `.gitignore`: keen honours ignore files
 *inside* a collection root (`.gitignore`, `.ignore`, `.keenignore`), never a
-parent's, so the vault's `/会话/` rule cannot hide `sessions`.
+parent's, so a parent `/archive/` rule cannot hide a nested collection.
 
 ## Switches: what is on
 

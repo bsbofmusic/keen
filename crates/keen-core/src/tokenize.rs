@@ -327,7 +327,7 @@ mod tests {
 
     #[test]
     fn mixes_scripts_without_losing_boundaries() {
-        assert_eq!(index_text("删掉 jianling 模块"), "删 掉 jianling 模 块");
+        assert_eq!(index_text("删掉 parser 模块"), "删 掉 parser 模 块");
     }
 
     #[test]

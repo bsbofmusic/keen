@@ -62,16 +62,20 @@ pub struct IndexReport {
     /// and the first message say the metadata is missing.
     pub frontmatter_warnings: usize,
     pub first_frontmatter_warning: Option<String>,
+    /// Problems met while scanning the vault (unreadable directories, malformed
+    /// ignore-file lines, invalid `exclude_globs`). Returned as structured data
+    /// so callers decide how to surface or log them without writing to stderr.
+    pub scan_warnings: Vec<String>,
 }
 
 /// How a full [`index_collection`] run coordinates with the rest of the system.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndexMode {
-    /// A foreground `keen index`: wait for the sync lock, checkpoint the WAL
-    /// with `TRUNCATE`, and keep scan warnings on stderr.
+    /// A foreground `keen index`: wait for the sync lock and checkpoint the WAL
+    /// with `TRUNCATE`.
     Manual,
     /// A detached `keen index --background`: never wait for anything, never
-    /// print, and never block a concurrent reader.
+    /// block a concurrent reader.
     Background,
 }
 
@@ -181,6 +185,7 @@ pub(crate) struct Prescan {
     pub vanished: Vec<String>,
     pub stat_errors: Vec<(String, String)>,
     pub ignored: Vec<String>,
+    pub scan_warnings: Vec<String>,
     pub pending_embed: Vec<String>,
     pub unchanged: usize,
     pub format_changed: bool,
@@ -584,11 +589,12 @@ pub fn index_paths(
 /// what happened, so the next search can decide in O(1) whether a detached
 /// refresh is worth launching.
 ///
-/// [`IndexMode::Manual`] waits for the lock, checkpoints with `TRUNCATE` and
-/// keeps scan warnings on stderr. [`IndexMode::Background`] never waits: a
+/// [`IndexMode::Manual`] waits for the lock and checkpoints with `TRUNCATE`.
+/// [`IndexMode::Background`] never waits: a
 /// collection another refresh already owns is skipped silently
 /// (`IndexReport::skipped`), the WAL is only checkpointed with `PASSIVE` so
-/// concurrent readers are never blocked, and nothing is printed.
+/// concurrent readers are never blocked. In both modes, scan problems are
+/// returned in [`IndexReport::scan_warnings`] with no stderr side effects.
 pub fn index_collection(plan: &IndexPlan<'_>, mode: IndexMode) -> Result<IndexReport> {
     index_collection_locked(plan, mode, None)
 }
@@ -639,7 +645,7 @@ fn index_collection_locked(
     // its turn begins, and the lock drops as soon as this collection is done.
     write_stamp(&mut lock, &stamp_running(now_millis(), last_sync_secs(plan.db_path)))?;
 
-    let outcome = run_full_index(plan, mode);
+    let outcome = run_full_index(plan);
     let stamp = match &outcome {
         Ok((report, conn)) => {
             let text = match backoff_reason(plan, report) {
@@ -693,14 +699,9 @@ fn checkpoint(conn: &Connection, mode: IndexMode) {
 /// Scan, diff and write one collection. Returns the report together with the
 /// open connection so the caller can record `sync_last_secs` and checkpoint
 /// before the stamp is published.
-fn run_full_index(plan: &IndexPlan<'_>, mode: IndexMode) -> Result<(IndexReport, Connection)> {
+fn run_full_index(plan: &IndexPlan<'_>) -> Result<(IndexReport, Connection)> {
     let (conn, format_changed) = prepare_db(plan)?;
     let scan_report = crate::scan::scan_report(plan.vault_root, &plan.scan);
-    if mode == IndexMode::Manual {
-        for w in &scan_report.warnings {
-            eprintln!("keen: scan {}: {w}", plan.vault_root.display());
-        }
-    }
 
     let remaining_retry = load_failed_docs(&conn);
     let raw_pending_embed = load_pending_embed(&conn);
@@ -783,6 +784,7 @@ fn run_full_index(plan: &IndexPlan<'_>, mode: IndexMode) -> Result<(IndexReport,
         vanished,
         stat_errors,
         ignored: scan_report.ignored,
+        scan_warnings: scan_report.warnings,
         pending_embed,
         unchanged,
         format_changed,
@@ -821,6 +823,7 @@ fn run_prescan_plan(
         scanned: prescan.scanned,
         unchanged: prescan.unchanged,
         ignored_by_ignore_files: std::mem::take(&mut prescan.ignored),
+        scan_warnings: std::mem::take(&mut prescan.scan_warnings),
         ..Default::default()
     };
 
@@ -3065,6 +3068,46 @@ mod background_refresh_tests {
         let s = collection_stats(&ro, "wiki").unwrap();
         assert_eq!((s.docs, s.chunks, s.vectors), (4, 4, 0));
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scan_warnings_are_returned_in_index_report() {
+        let root = std::env::temp_dir().join(format!(
+            "keen-scan-warn-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let vault = root.join("vault");
+        let db = root.join("wiki.sqlite");
+        fs::create_dir_all(&vault).unwrap();
+        fs::write(vault.join(".gitignore"), "{bad-glob\nignored.md\n").unwrap();
+        fs::write(vault.join("ignored.md"), "# Ignored\n\nskip me\n").unwrap();
+        fs::write(vault.join("keep.md"), "# Keep\n\nhello world\n").unwrap();
+
+        let plan = IndexPlan {
+            vault_root: &vault,
+            db_path: &db,
+            collection: "wiki",
+            scan: ScanOptions::default(),
+            chunk: ChunkOptions::default(),
+            dims: 8,
+            quant: "int8",
+            provider_id: "none",
+            model_id: "none",
+            embed: None,
+        };
+        let report = index_collection(&plan, IndexMode::Manual).unwrap();
+        assert_eq!(report.indexed, 1);
+        assert_eq!(report.scan_warnings.len(), 1, "{:?}", report.scan_warnings);
+        assert!(
+            report.scan_warnings[0].contains(".gitignore"),
+            "{:?}",
+            report.scan_warnings
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

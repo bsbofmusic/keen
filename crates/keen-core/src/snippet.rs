@@ -119,9 +119,9 @@ mod tests {
 
     #[test]
     fn terms_include_cjk_characters() {
-        let t = terms("现金流 orderk");
+        let t = terms("现金流 keen");
         assert!(t.contains(&"现金流".to_string()));
         assert!(t.contains(&"现".to_string()));
-        assert!(t.contains(&"orderk".to_string()));
+        assert!(t.contains(&"keen".to_string()));
     }
 }

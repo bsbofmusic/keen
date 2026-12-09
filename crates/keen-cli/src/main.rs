@@ -646,6 +646,19 @@ fn cmd_index(args: IndexArgs) -> Result<()> {
                     .unwrap_or_else(|| format!("{} error(s)", report.errors)),
             );
         }
+        if args.background && !report.scan_warnings.is_empty() {
+            let detail = if report.scan_warnings.len() == 1 {
+                report.scan_warnings[0].clone()
+            } else {
+                format!("{} ({} total)", report.scan_warnings[0], report.scan_warnings.len())
+            };
+            keen_core::diaglog::record(
+                &index_dir,
+                keen_core::diaglog::LogEvent::new("warn", "scan_warning")
+                    .with_collection(name)
+                    .with_detail(detail),
+            );
+        }
         // A collection another refresh already owns is skipped, not failed:
         // `index_complete` would otherwise tell `doctor` the lag is resolved.
         if args.paths.is_empty()
@@ -694,6 +707,11 @@ fn cmd_index(args: IndexArgs) -> Result<()> {
         // an error (exit 0), so this key is how a caller learns of it.
         if let Some(why) = report.embed_skipped {
             entry["embed_skipped"] = json!(why);
+        }
+        // Present only when the walk reported warnings (e.g. a malformed ignore
+        // line or unreadable directory): structured data instead of raw stderr.
+        if !report.scan_warnings.is_empty() {
+            entry["scan_warnings"] = json!(report.scan_warnings);
         }
         reports.push(entry);
     }

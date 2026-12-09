@@ -2029,3 +2029,46 @@ fn init_handles_reserved_all_dir_spaces_blank_env_and_symlinks() {
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep-me");
     }
 }
+
+#[test]
+fn index_reports_scan_warnings_in_json_without_polluting_stderr() {
+    let clean = Sandbox::offline("scan-clean", &[("keep.md", "# Keep\n\nIndexed body.\n")]);
+    let clean_out = clean.run(&["index"]);
+    clean_out.assert_code(0);
+    assert_eq!(clean_out.stderr, "");
+    assert!(
+        clean_out.json()["reports"][0].get("scan_warnings").is_none(),
+        "clean index must omit scan_warnings"
+    );
+
+    let sb = Sandbox::offline(
+        "scan-warn",
+        &[
+            (".gitignore", "{broken-glob\n"),
+            ("keep.md", "# Keep\n\nIndexed body.\n"),
+        ],
+    );
+    let out = sb.run(&["index"]);
+    out.assert_code(0);
+    assert_eq!(out.stderr, "", "scan warnings must not leak raw text to stderr");
+    let v = out.json();
+    assert_eq!(v["ok"], true);
+    let warnings = v["reports"][0]["scan_warnings"]
+        .as_array()
+        .expect("scan_warnings present in report JSON");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].as_str().unwrap().contains(".gitignore"), "{warnings:?}");
+
+    // Background mode also keeps stdout/stderr silent and records scan_warning in keen.log
+    // without flagging the collection as degraded in doctor.
+    let bg = sb.run(&["index", "--background"]);
+    bg.assert_code(0);
+    assert_eq!(bg.stdout, "");
+    assert_eq!(bg.stderr, "");
+    let log_text = std::fs::read_to_string(sb.index_dir.join("keen.log")).unwrap_or_default();
+    assert!(log_text.contains("\"event\":\"scan_warning\""), "{log_text}");
+    let doc = sb.run(&["doctor"]);
+    doc.assert_code(0);
+    assert_eq!(doc.json()["ok"], true);
+    assert_eq!(doc.json()["status"], "ok");
+}

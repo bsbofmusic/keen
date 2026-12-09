@@ -3,7 +3,7 @@
 //! Ignore semantics are deliberately local to the collection root. Only the
 //! `.gitignore`, `.ignore` and `.keenignore` files found *inside* the root are
 //! honoured; parent directories, the global gitignore and `.git/info/exclude`
-//! are not consulted. The vault's parent `.gitignore` lists `/会话/`, a derived
+//! are not consulted. A parent `.gitignore` might list `/archive/`, a derived
 //! directory that must stay indexed, and a collection is a plain folder rather
 //! than a git checkout.
 
@@ -19,7 +19,6 @@ use crate::config::Collection;
 pub const SKIP_DIRS: &[&str] = &[
     ".git",
     ".obsidian",
-    ".orderk",
     ".iwe",
     ".iwe-workspaces",
     ".runtime",
@@ -115,17 +114,14 @@ fn is_skip_dir_name(name: &std::ffi::OsStr) -> bool {
 
 /// Walk `root` and return markdown files as `(absolute, vault-relative)` pairs.
 ///
-/// Problems met on the way are printed to stderr; use [`scan_report`] to get
-/// them as data.
+/// Silent convenience wrapper over [`scan_report`]; call [`scan_report`]
+/// directly when you also want scan warnings and ignored paths as data.
 pub fn scan(root: &Path, opts: &ScanOptions) -> Vec<ScannedFile> {
-    let report = scan_report(root, opts);
-    for w in &report.warnings {
-        eprintln!("keen: scan {}: {w}", root.display());
-    }
-    report.files
+    scan_report(root, opts).files
 }
 
-/// [`scan`] without the stderr side effect.
+/// Walk `root` and return markdown files together with structured warnings and
+/// ignored paths (no stderr side effects).
 ///
 /// Files come back sorted by `rel` (byte order). The previous `walkdir`
 /// implementation sorted by `rel` as its last step as well, so the order is
@@ -659,7 +655,7 @@ mod tests {
 
     #[test]
     fn a_parent_directory_gitignore_does_not_hide_the_root() {
-        // The vault scenario: `<vault>/.gitignore` lists `/会话/`, which is a
+        // Typical vault scenario: `<vault>/.gitignore` lists `/archive/`, which is a
         // collection of its own and must stay indexed.
         let parent = tree(
             "parent",

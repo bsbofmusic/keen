@@ -209,6 +209,14 @@ keen status && keen doctor                                               # 查�
 
 ## 更新日志
 
+### v0.4.4
+
+公开仓示例洁净收口、检索主管道拆解与核心库零 stderr 副作用：
+
+- **清理早期私有痕迹**：移除 `SKIP_DIRS` 中遗留的早期私有隐藏目录项，并将注释、单测、`docs/ARCHITECTURE.md` 与 `skills/keen/SKILL.md` 中的早期私有目录/代号示例全部替换为中性通用示例（`#[ignore]` 解析基准支持通过 `KEEN_BENCH_DIRS` 指定目录）。
+- **拆解 `Engine::search_inner`**：将 768 行核心检索编排按自然阶段拆为 `prepare_search`、`recall_candidates`、`fuse_and_score`、`maybe_rerank`、`hydrate_and_prune` 与 `finalize_response`，不改变任何排序打分公式、过滤语义、JSON 输出字段或公开 API。
+- **`keen-core` 库层零 `eprintln!`**：清理 `scan.rs` 与 `writer.rs` 中直接写 stderr 的逻辑；扫描警告改为结构化字段 `IndexReport::scan_warnings` 向上传递，由 `keen index` 按需写入 `reports[].scan_warnings`（后台刷新写入 `keen.log`），不再污染 stderr 或 MCP stdio。
+
 ### v0.4.3
 
 修复发布流水线测试竞态、补齐开箱边界与并发锁卫生：
