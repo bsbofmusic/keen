@@ -157,7 +157,15 @@ keen --version
 
 Or build from source (Rust 1.90+): `cargo install --path crates/keen-cli`
 
-### 2. Configure (`~/.config/keen/config.toml`)
+### 2. Initialize (`~/.config/keen/config.toml`)
+
+One command generates a ready-to-run full-blood config (zero-cost offline BM25F by default; add `--base-url`, `--model`, `--dims` for hybrid vectors):
+
+```bash
+keen init --path ~/notes
+```
+
+Or write `~/.config/keen/config.toml` directly:
 
 ```toml
 [provider]
@@ -200,6 +208,13 @@ keen status && keen doctor                                               # Inspe
 For full config reference, CJK tokenizer math, and architecture invariants, see **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
 
 ## Changelog
+
+### v0.4.2
+
+Out-of-the-box initialization and host-agnostic polish.
+
+- **`keen init` subcommand.** `keen init --path <dir>` validates the directory, generates a validated full-blood `config.toml` atomically (offline BM25F by default, or `openai-compatible` hybrid when `--base-url`, `--model`, and `--dims` are provided), refuses to overwrite existing files without `--force`, and rejects symlink targets.
+- **Host-agnostic repo.** Removed host-specific paths from ignored local benchmark tests (`KEEN_CONFIG` / `KEEN_VAULT`) and `skills/keen/SKILL.md`.
 
 ### v0.4.1
 

@@ -985,7 +985,7 @@ mod tests {
         let mut warning_kinds: BTreeMap<String, usize> = BTreeMap::new();
         let mut residual_old: BTreeMap<String, usize> = BTreeMap::new();
         let mut residual_new: BTreeMap<String, usize> = BTreeMap::new();
-        let vault = std::path::Path::new("/home/agent/memory-vault");
+        let vault = std::env::var_os("KEEN_VAULT").map(std::path::PathBuf::from).expect("set KEEN_VAULT to run this ignored benchmark");
         for dir in ["wiki", "brain", "微信", "会话"] {
             let root = vault.join(dir);
             let opts = ScanOptions { latest_release_only: false, ..ScanOptions::default() };

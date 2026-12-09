@@ -5,8 +5,7 @@ description: "Route semantic and hybrid recall over the local Markdown vault to 
 
 # keen
 
-`keen` is a read-only hybrid retriever over a local Markdown vault (on this
-host `~/memory-vault`). Use it as the
+`keen` is a read-only hybrid retriever over any local Markdown vault. Use it as the
 recall router, not as a fact source: it returns ranked passages with path,
 heading, line range and score, and never quotes verbatim for you from memory.
 

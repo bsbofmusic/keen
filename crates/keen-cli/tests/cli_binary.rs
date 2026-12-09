@@ -1750,3 +1750,140 @@ fn no_embed_with_pending_vectors_does_not_clear_diaglog_lag() {
         .clone();
     assert_eq!(diag_clean["degraded"], false, "{diag_clean}");
 }
+
+#[test]
+fn init_offline_creates_valid_config_and_runs_end_to_end() {
+    let sb = Sandbox::offline("init-offline", &[("hello.md", "# Local Search\n\nZero-config markdown recall works out of the box.\n")]);
+    let cfg_path = sb.root.join("fresh/config.toml");
+    let vault_path = sb.root.join("vault");
+
+    let out = sb.run(&[
+        "init",
+        "--path",
+        vault_path.to_str().unwrap(),
+        "--config",
+        cfg_path.to_str().unwrap(),
+    ]);
+    out.assert_code(0);
+    let v = out.json();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["mode"], "offline");
+    assert_eq!(v["collection"], "vault");
+    assert!(cfg_path.is_file());
+
+    // Re-running without --force must fail loudly.
+    let dup = sb.run(&[
+        "init",
+        "--path",
+        vault_path.to_str().unwrap(),
+        "--config",
+        cfg_path.to_str().unwrap(),
+    ]);
+    dup.assert_code(1);
+    assert!(dup.error().contains("--force"));
+
+    // --force overwrites cleanly with a custom collection name.
+    let forced = sb.run(&[
+        "init",
+        "--path",
+        vault_path.to_str().unwrap(),
+        "--name",
+        "my_notes",
+        "--force",
+        "--config",
+        cfg_path.to_str().unwrap(),
+    ]);
+    forced.assert_code(0);
+    assert_eq!(forced.json()["collection"], "my_notes");
+
+    // Full pipeline works immediately with the generated config.
+    let idx = sb.run(&[
+        "index",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--index-dir",
+        sb.index_dir.to_str().unwrap(),
+    ]);
+    idx.assert_code(0);
+
+    let srch = sb.run(&[
+        "search",
+        "--query",
+        "markdown recall",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--index-dir",
+        sb.index_dir.to_str().unwrap(),
+    ]);
+    srch.assert_code(0);
+    assert!(!srch.json()["hits"].as_array().unwrap().is_empty());
+
+    let doc = sb.run(&[
+        "doctor",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--index-dir",
+        sb.index_dir.to_str().unwrap(),
+    ]);
+    doc.assert_code(0);
+    assert_eq!(doc.json()["ok"], true);
+}
+
+#[test]
+fn init_validates_provider_completeness_and_inputs() {
+    let sb = Sandbox::offline("init-validate", &[("a.md", "# A\n")]);
+    let cfg_path = sb.root.join("hybrid/config.toml");
+    let vault_path = sb.root.join("vault");
+
+    // Partial provider flags fail loudly (no silent fallback).
+    let partial = sb.run(&[
+        "init",
+        "--path",
+        vault_path.to_str().unwrap(),
+        "--base-url",
+        "http://127.0.0.1:11434/v1",
+        "--config",
+        cfg_path.to_str().unwrap(),
+    ]);
+    partial.assert_code(1);
+    assert!(partial.error().contains("--model"));
+
+    // Missing vault directory fails loudly.
+    let missing = sb.run(&[
+        "init",
+        "--path",
+        sb.root.join("does-not-exist").to_str().unwrap(),
+        "--config",
+        cfg_path.to_str().unwrap(),
+    ]);
+    missing.assert_code(1);
+
+    // Invalid collection name fails loudly.
+    let bad_name = sb.run(&[
+        "init",
+        "--path",
+        vault_path.to_str().unwrap(),
+        "--name",
+        "bad name!",
+        "--config",
+        cfg_path.to_str().unwrap(),
+    ]);
+    bad_name.assert_code(1);
+
+    // Complete hybrid flags succeed.
+    let ok = sb.run(&[
+        "init",
+        "--path",
+        vault_path.to_str().unwrap(),
+        "--base-url",
+        "http://127.0.0.1:11434/v1",
+        "--model",
+        "bge-m3",
+        "--dims",
+        "1024",
+        "--config",
+        cfg_path.to_str().unwrap(),
+    ]);
+    ok.assert_code(0);
+    assert_eq!(ok.json()["mode"], "hybrid");
+}

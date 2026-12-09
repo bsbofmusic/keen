@@ -61,6 +61,8 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
+    /// Generate a ready-to-run full-blood config file for a Markdown directory
+    Init(InitArgs),
     /// Build or refresh the derived index (the only command that writes)
     Index(IndexArgs),
     /// Search the indexed collections
@@ -98,6 +100,33 @@ enum Command {
 /// `--context-chunks -1` fails as "invalid value '-1' for --context-chunks"
 /// rather than as an unexpected argument, and `--min-score -0.1` reaches
 /// `validate_search`, which owns the 0..=1 range.
+#[derive(Args, Debug)]
+struct InitArgs {
+    /// Directory containing Markdown notes to index
+    #[arg(long, value_name = "DIR")]
+    path: PathBuf,
+    /// Collection name [default: sanitized directory name, or "notes"]
+    #[arg(long, value_name = "NAME")]
+    name: Option<String>,
+    /// OpenAI-compatible embeddings base URL (omit for zero-cost offline BM25F)
+    #[arg(long, value_name = "URL")]
+    base_url: Option<String>,
+    /// Embedding model name (required with --base-url)
+    #[arg(long, value_name = "MODEL")]
+    model: Option<String>,
+    /// Native embedding dimensions (required with --base-url)
+    #[arg(long, value_name = "N")]
+    dims: Option<usize>,
+    /// Path to a 0600 API key file (optional; omit for local ollama/vLLM)
+    #[arg(long, value_name = "FILE")]
+    api_key_file: Option<PathBuf>,
+    /// Overwrite an existing config file
+    #[arg(long)]
+    force: bool,
+    #[command(flatten)]
+    common: Common,
+}
+
 #[derive(Args, Debug)]
 struct PruneArgs {
     #[command(flatten)]
@@ -376,6 +405,7 @@ fn one_line(rendered: &str) -> String {
 
 fn run(command: Command) -> Result<()> {
     match command {
+        Command::Init(a) => cmd_init(a),
         Command::Index(a) => cmd_index(a),
         Command::Search(a) => cmd_search(a),
         Command::Get(a) => cmd_get(a),
@@ -407,14 +437,22 @@ fn distinct(values: Vec<String>) -> Vec<String> {
 
 fn load_config(common: &Common) -> Result<(Config, PathBuf)> {
     let cfg = Config::load(&config_path_of(common))?;
-    let index = common.index_dir.clone().unwrap_or_else(default_index_dir);
+    let index = common
+        .index_dir
+        .clone()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(default_index_dir);
     Ok((cfg, index))
 }
 
 /// The config file this invocation reads. A background refresh inherits it
 /// explicitly, so the child can never resolve a different set of collections.
 fn config_path_of(common: &Common) -> PathBuf {
-    common.config.clone().unwrap_or_else(default_config_path)
+    common
+        .config
+        .clone()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(default_config_path)
 }
 
 fn print_json(v: &Value) {
@@ -772,6 +810,135 @@ fn cmd_miss(args: MissArgs) -> Result<()> {
         },
     )?;
     print_json(&serde_json::to_value(&report)?);
+    Ok(())
+}
+
+fn toml_str(s: &str) -> String {
+    serde_json::to_string(s).expect("string serialization cannot fail")
+}
+
+fn sanitize_collection_name(raw: Option<&str>, dir: &std::path::Path) -> Result<String> {
+    if let Some(explicit) = raw {
+        let trimmed = explicit.trim();
+        if trimmed.is_empty()
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            bail!("collection name `{explicit}` must be non-empty ASCII letters, digits, `-` or `_`");
+        }
+        return Ok(trimmed.to_string());
+    }
+    let derived: String = dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string();
+    Ok(if derived.is_empty() { "notes".to_string() } else { derived })
+}
+
+/// Write a clean, full-blood `config.toml` pointing at an existing Markdown
+/// directory. Refuses to overwrite an existing file unless `--force` is set,
+/// and validates the generated file through `Config::load` before returning.
+fn cmd_init(args: InitArgs) -> Result<()> {
+    let vault_meta = std::fs::metadata(&args.path)
+        .map_err(|e| anyhow::anyhow!("vault path `{}` is not readable: {e}", args.path.display()))?;
+    if !vault_meta.is_dir() {
+        bail!("vault path `{}` is not a directory", args.path.display());
+    }
+    let abs_vault = std::fs::canonicalize(&args.path)
+        .map_err(|e| anyhow::anyhow!("resolve `{}`: {e}", args.path.display()))?;
+    let vault_str = abs_vault.to_string_lossy();
+    let collection = sanitize_collection_name(args.name.as_deref(), &abs_vault)?;
+
+    let has_any_provider = args.base_url.is_some() || args.model.is_some() || args.dims.is_some();
+    if args.api_key_file.is_some() && !has_any_provider {
+        bail!("--api-key-file requires --base-url, --model and --dims");
+    }
+    let hybrid = if has_any_provider {
+        let base_url = args
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("--base-url is required when configuring a provider"))?;
+        let model = args
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("--model is required when configuring a provider"))?;
+        let dims = args
+            .dims
+            .filter(|&d| d > 0)
+            .ok_or_else(|| anyhow::anyhow!("--dims must be > 0 when configuring a provider"))?;
+        Some((base_url.to_string(), model.to_string(), dims))
+    } else {
+        None
+    };
+
+    let config_path = config_path_of(&args.common);
+    if let Ok(meta) = std::fs::symlink_metadata(&config_path) {
+        if meta.file_type().is_symlink() {
+            bail!("refusing to overwrite symlinked config path {}", config_path.display());
+        }
+        if !args.force {
+            bail!(
+                "config already exists at {}; pass --force to overwrite",
+                config_path.display()
+            );
+        }
+    }
+    if let Some(parent) = config_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| anyhow::anyhow!("create {}: {e}", parent.display()))?;
+        }
+    }
+
+    let mut toml = String::new();
+    toml.push_str("# keen — read-only hybrid retrieval over Markdown\n\n[provider]\n");
+    if let Some((ref base_url, ref model, dims)) = hybrid {
+        toml.push_str("kind = \"openai-compatible\"\n");
+        toml.push_str(&format!("base_url = {}\n", toml_str(base_url)));
+        toml.push_str(&format!("model = {}\n", toml_str(model)));
+        toml.push_str(&format!("native_dims = {dims}\n"));
+        if let Some(ref key_file) = args.api_key_file {
+            toml.push_str(&format!("api_key_file = {}\n", toml_str(&key_file.to_string_lossy())));
+        }
+    } else {
+        toml.push_str("kind = \"none\"\n");
+    }
+    toml.push_str("\n[search]\nfull_blood = true\n\n[[collections]]\n");
+    toml.push_str(&format!("name = {}\n", toml_str(&collection)));
+    toml.push_str(&format!("path = {}\n", toml_str(&vault_str)));
+    toml.push_str("include_by_default = true\n");
+    toml.push_str(&format!("embed = {}\n", hybrid.is_some()));
+
+    let tmp_path = config_path.with_extension(format!("toml.tmp.{}", std::process::id()));
+    std::fs::write(&tmp_path, toml.as_bytes())
+        .map_err(|e| anyhow::anyhow!("write {}: {e}", tmp_path.display()))?;
+    if let Err(e) = Config::load(&tmp_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    std::fs::rename(&tmp_path, &config_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        anyhow::anyhow!("install {}: {e}", config_path.display())
+    })?;
+
+    print_json(&json!({
+        "ok": true,
+        "config": config_path.to_string_lossy(),
+        "collection": collection,
+        "path": vault_str,
+        "mode": if hybrid.is_some() { "hybrid" } else { "offline" },
+        "next": ["keen index", "keen search --query \"...\"", "keen doctor"],
+    }));
     Ok(())
 }
 

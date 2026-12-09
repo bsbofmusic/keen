@@ -865,7 +865,8 @@ mod tests {
     #[ignore = "reads the real vault"]
     fn real_vault_scan_parity() {
         use std::time::Instant;
-        let cfg = crate::config::Config::load(Path::new("/home/agent/.config/keen/config.toml")).unwrap();
+        let cfg_path = std::env::var_os("KEEN_CONFIG").map(std::path::PathBuf::from).unwrap_or_else(crate::config::default_config_path);
+        let cfg = crate::config::Config::load(&cfg_path).unwrap();
         for c in &cfg.collections {
             let root = Path::new(&c.path);
             let opts = ScanOptions::for_collection(c);

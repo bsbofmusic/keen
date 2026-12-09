@@ -157,7 +157,15 @@ keen --version
 
 或源码编译（Rust 1.90+）：`cargo install --path crates/keen-cli`
 
-### 2. 配置（`~/.config/keen/config.toml`）
+### 2. 一键初始化（`~/.config/keen/config.toml`）
+
+一行命令生成开箱即用的满血配置（默认零费用离线 BM25F；加上 `--base-url`、`--model`、`--dims` 即切混合向量满血模式）：
+
+```bash
+keen init --path ~/notes
+```
+
+也可以直接手写 `~/.config/keen/config.toml`：
 
 ```toml
 [provider]

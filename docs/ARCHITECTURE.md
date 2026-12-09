@@ -126,7 +126,7 @@ enabled = true
 groups = [["K8s", "Kubernetes"]]      # optional bidirectional synonym groups -> lex hints
 [[collections]]
 name = "wiki"
-path = "~/memory-vault/wiki"
+path = "~/notes/wiki"
 include_by_default = true
 # mrl_dimensions = 1024               # omit = native dims; MRL models only
 quantization = "int8"                 # or "f32" (float column); anything else is rejected

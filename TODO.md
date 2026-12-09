@@ -38,7 +38,7 @@ reported by `keen status`, plus `version`, `full_blood`, `switches`,
 | v0.1.2: index integrity (restored file, propagated deletes, `format_rev` gate, size cap) | DONE | `writer::mock_embedding_tests::editing_one_chunk_re_embeds_exactly_that_chunk` (local `/v1/embeddings` stub: one edit → one input sent, `vec` count unchanged, zero orphans; move away → removed once; move back → re-indexed) |
 | v0.1.2: vector arm honesty (profile gate, key error note, bounded query embed) | DONE | `search::vector_arm::a_profile_mismatch_disables_the_vector_arm_only`, `an_unreadable_key_is_named_…`, `a_dead_endpoint_degrades_quickly_…` |
 | v0.1.2: portable release binary | DONE | `.github/workflows/release.yml`: static musl, no `INTERP`, zero `/nix/store` strings, `--version` on ubuntu/debian/rocky/alpine, offline e2e in ubuntu |
-| `memory-vault-operations` route pointer | DONE | one sentence, no duplicated body |
+| downstream skill route pointer | DONE | one sentence, no duplicated body |
 
 ## Measured on this host
 
