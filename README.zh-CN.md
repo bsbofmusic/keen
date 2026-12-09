@@ -72,7 +72,7 @@ flowchart LR
 | `rerank` | 交叉编码器二次精排 | 开（配置 Reranker 后生效） |
 | `margin_bypass` | 第一名明显拉开第二名时直接跳过重排省时省钱 | 开 |
 | `query_cache` | 本地查询向量 LRU 缓存（`query_cache.db`） | 开 |
-| `auto_sync` | 查询前进程内节流自动追平新笔记与双链（无守护进程） | 开 |
+| `auto_sync` | 查询前 O(1) 闸门，按需脱钩一个 `keen index --background` 后台刷新（无守护进程、查询零等待） | 开 |
 | `backlink_boost` | 根据 `[[双链]]` 与 `sources` 入度给核心总纲页加轻量权重 | 开 |
 | `query_operators` | `"精确短语"` 与 `-排除词` 在词法/向量双臂对称生效 | 开 |
 | `synonyms` | 个人热词同义词表（命中自动注入阻尼 `lex` 通道） | 开（配了 `[synonyms].groups` 后生效） |
@@ -107,7 +107,7 @@ flowchart LR
 13. **可选限额护栏**（默认 `embed_limit = 0` 不挡正常建库，支持 `--embed-limit N` / `--no-embed` 按需开启）
 14. **184 倍提速改头差分刷新**（只改 frontmatter 时按 `chunk_id` 原地更新，零向量写入）
 15. **单文件外科定向重算**（`keen index --collection X --path file.md --force`）
-16. **进程内节流自动追平 `auto_sync`**（全阶段时间预算 + `mtime` 风暴防护 + 滞后软性提醒，MCP `stdout` 零污染）
+16. **O(1) `auto_sync` 闸门 + 脱钩后台刷新**（每集合两次 stat + 一次非阻塞锁，随后 `setsid` 拉起一个子进程；查询绝不等待，MCP `stdout` 零污染）
 17. **双链图谱加权 `backlink_boost`**（解析 `[[双链]]` 与 `sources`，封顶 `+0.05`，零重嵌成本）
 18. **业务日期时效衰减**（优先读 frontmatter `date`/`started_at`/`created`，不被批量重洗 `mtime` 欺骗）
 19. **单文件向量检索（`sqlite-vec`）**（封装在独立 `vector.rs` 适配器后，支持嵌入/词法重叠与并行 KNN）
@@ -176,7 +176,7 @@ include_by_default = true
 
 ```bash
 keen index                                                               # 建索引（原笔记 100% 只读）
-keen search --query "记忆库架构" --filter "status == 'stable'"           # 满血混合检索（auto_sync 自动追平新笔记）
+keen search --query "记忆库架构" --filter "status == 'stable'"           # 满血混合检索（脱钩后台刷新自动追平新笔记）
 keen search --query '"记忆生命周期" -草稿' --mode lexical                 # 极速 0 费用纯机械 + 精确短语/排除
 keen index --collection notes --path concepts/example.md --force         # 单文件定向重算（不连坐同库）
 keen status && keen doctor                                               # 查看 18 项开关真态与健康检查

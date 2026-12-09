@@ -2,7 +2,7 @@
 //! speak newline-delimited JSON-RPC to it, the way an MCP client does.
 
 use keen_core::chunk::ChunkOptions;
-use keen_core::writer::{index_collection, IndexPlan};
+use keen_core::writer::{index_collection, IndexMode, IndexPlan};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
@@ -32,6 +32,11 @@ impl Drop for Env {
 
 impl Env {
     fn new() -> Env {
+        Self::with_search("")
+    }
+
+    /// `search` is appended to the generated config as a `[search]` body.
+    fn with_search(search: &str) -> Env {
         let root = std::env::temp_dir().join(format!(
             "keen-mcp-stdio-{}-{}",
             std::process::id(),
@@ -50,10 +55,11 @@ impl Env {
             std::fs::write(vault.join(rel), body).unwrap();
         }
         let config = root.join("config.toml");
+        let search = if search.is_empty() { String::new() } else { format!("\n[search]\n{search}\n") };
         std::fs::write(
             &config,
             format!(
-                "[provider]\nkind = \"none\"\n\n[[collections]]\nname = \"wiki\"\npath = \"{}\"\ninclude_by_default = true\n",
+                "[provider]\nkind = \"none\"\n{search}\n[[collections]]\nname = \"wiki\"\npath = \"{}\"\ninclude_by_default = true\n",
                 vault.display()
             ),
         )
@@ -72,7 +78,7 @@ impl Env {
             model_id: "",
             embed: None,
         };
-        let report = index_collection(&plan).unwrap();
+        let report = index_collection(&plan, IndexMode::Manual).unwrap();
         assert_eq!(report.errors, 0, "{:?}", report.first_error);
         Env { root, config, index_dir }
     }
@@ -90,6 +96,7 @@ struct Client {
     stdin: Option<ChildStdin>,
     lines: Receiver<String>,
     next_id: u64,
+    stderr: Option<std::process::ChildStderr>,
 }
 
 impl Drop for Client {
@@ -102,12 +109,22 @@ impl Drop for Client {
 impl Client {
     /// Spawn without any handshake.
     fn spawn(cmd: &mut Command) -> Client {
+        Self::spawn_with(cmd, Stdio::inherit())
+    }
+
+    /// Spawn with stderr piped, so a test can assert the server printed nothing.
+    fn spawn_captured(cmd: &mut Command) -> Client {
+        Self::spawn_with(cmd, Stdio::piped())
+    }
+
+    fn spawn_with(cmd: &mut Command, err: Stdio) -> Client {
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(err)
             .spawn()
             .expect("spawn keen mcp");
+        let stderr = child.stderr.take();
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().unwrap();
         let (tx, lines) = mpsc::channel();
@@ -118,7 +135,16 @@ impl Client {
                 }
             }
         });
-        Client { child, stdin, lines, next_id: 1 }
+        Client { child, stdin, lines, next_id: 1, stderr }
+    }
+
+    /// Everything the server wrote to stderr so far.
+    fn stderr_text(&mut self) -> String {
+        let mut out = String::new();
+        if let Some(mut e) = self.stderr.take() {
+            std::io::Read::read_to_string(&mut e, &mut out).unwrap();
+        }
+        out
     }
 
     /// Spawn and complete the initialize handshake.
@@ -218,6 +244,70 @@ fn tool_error(result: &Value) -> String {
 
 fn hit_paths(payload: &Value) -> Vec<&str> {
     payload["hits"].as_array().expect("hits").iter().map(|h| h["path"].as_str().unwrap()).collect()
+}
+
+fn notes_of(payload: &Value) -> Vec<String> {
+    payload["notes"]
+        .as_array()
+        .expect("notes")
+        .iter()
+        .map(|n| n.as_str().unwrap_or_default().to_string())
+        .collect()
+}
+
+fn now_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+}
+
+/// Whether nobody holds the collection's sync lock right now.
+fn lock_is_free(path: &std::path::Path) -> bool {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map(|f| f.try_lock().is_ok())
+        .unwrap_or(false)
+}
+
+/// `(pid, state)` of every process whose parent is `parent`.
+#[cfg(unix)]
+fn procs_of(parent: u32) -> Vec<(u32, char)> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else { return out };
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else { continue };
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else { continue };
+        // `pid (comm) state ppid ...`; comm may itself contain spaces and parens.
+        let Some(rest) = stat.rsplit_once(')').map(|(_, r)| r) else { continue };
+        let mut fields = rest.split_whitespace();
+        let Some(state) = fields.next().and_then(|s| s.chars().next()) else { continue };
+        let Some(ppid) = fields.next().and_then(|p| p.parse::<u32>().ok()) else { continue };
+        if ppid == parent {
+            out.push((pid, state));
+        }
+    }
+    out
+}
+
+/// Wait until `<collection>.sqlite.sync` no longer advertises work in flight.
+/// A child publishes its final stamp just before it releases the lock, and every
+/// stamp write truncates the file first, so a settled stamp also has to come
+/// with a free lock: an empty read is a write in flight, not a finished refresh.
+fn wait_for_settled_stamp(index_dir: &std::path::Path) {
+    let stamp = index_dir.join("collections/wiki.sqlite.sync");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let text = std::fs::read_to_string(&stamp).unwrap_or_default();
+        let in_flight = text.is_empty() || text.starts_with("running:") || text.starts_with("spawning:");
+        if !in_flight && lock_is_free(&stamp) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the background refresh never settled: {text}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 #[test]
@@ -599,113 +689,118 @@ fn mcp_search_supports_mode_and_full_blood_and_rejects_conflicts() {
 }
 
 #[test]
-fn mcp_auto_sync_indexes_new_note_without_polluting_stdio() {
-    let env = Env::new();
-    let mut c = Client::start(&env);
+fn mcp_search_detaches_one_background_refresh_and_keeps_stdio_clean() {
+    let env = Env::with_search("auto_sync_cooldown_secs = 0");
+    let mut c = Client::spawn_captured(&mut env.command());
+    c.initialize("2025-11-25");
 
-    // Add a brand-new note with a wikilink after the server has already started,
-    // without calling `keen index`.
-    let vault = env.root.join("vault");
+    // A note written after the server started, without calling `keen index`.
     std::fs::write(
-        vault.join("fresh_mcp.md"),
+        env.root.join("vault/fresh_mcp.md"),
         "# Cobalt Beacon\n\nCobalt beacon links directly to [[stable]].\n",
     )
     .unwrap();
 
-    // The very first `keen_search` triggers `auto_sync` in-process, keeps the
-    // JSON-RPC stdio stream completely clean, and returns the new note.
-    let first = payload(&c.call("keen_search", json!({ "query": "Cobalt Beacon", "explain": true })));
-    assert_eq!(hit_paths(&first), vec!["fresh_mcp.md"], "{first}");
-    assert!(
-        first["notes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|n| n.as_str().unwrap_or("").starts_with("auto_sync:wiki:+1/")),
-        "{first}"
+    // The answer comes from the index as it was, immediately, and the notes say
+    // a detached refresh was started.
+    let first = payload(&c.call("keen_search", json!({ "query": "Cobalt Beacon" })));
+    assert!(hit_paths(&first).is_empty(), "the answer comes from the current index: {first}");
+    let notes = notes_of(&first);
+    assert!(notes.iter().any(|n| n == "index_refresh:wiki:requested"), "{notes:?}");
+    assert_eq!(
+        notes.iter().filter(|n| n.starts_with("index_refresh_reminder:")).count(),
+        1,
+        "exactly one consolidated reminder: {notes:?}"
     );
+    assert!(c.silent_for(Duration::from_millis(300)), "nothing else may reach stdout");
 
-    // Second search inside cooldown does not re-scan.
-    std::fs::write(
-        vault.join("during_cooldown_mcp.md"),
-        "# Quiet Cooldown\n\nAdded inside the 60s cooldown window.\n",
-    )
-    .unwrap();
-    let second = payload(&c.call("keen_search", json!({ "query": "Quiet Cooldown" })));
-    assert!(hit_paths(&second).is_empty(), "cooldown must skip rescan: {second}");
+    // The detached child does the indexing; the next search sees the result.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let again = payload(&c.call("keen_search", json!({ "query": "Cobalt Beacon" })));
+        if hit_paths(&again) == vec!["fresh_mcp.md"] {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the background refresh never indexed the note: {again}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // A finished child is reaped by the gate, so the server never accumulates
+    // zombies, and nothing it ran may touch the JSON-RPC stream.
+    wait_for_settled_stamp(&env.index_dir);
+    let _ = payload(&c.call("keen_search", json!({ "query": "zebra" })));
+    assert!(procs_of(c.child.id()).iter().all(|(_, state)| *state != 'Z'), "no zombie children");
+    assert!(c.finish().success(), "keen mcp exits zero on stdin EOF");
+    // Only now is stderr at EOF: reading it while the server still runs would
+    // block until the pipe closes.
+    assert_eq!(c.stderr_text(), "", "MCP stdio must emit zero stderr");
 }
 
 #[test]
-fn mcp_auto_sync_budget_zero_returns_hits_reminder_diaglog_and_clean_stdio() {
+fn mcp_search_reports_a_running_refresh_with_an_eta_and_launches_nothing() {
+    let env = Env::with_search("auto_sync_cooldown_secs = 0");
+    let mut c = Client::start(&env);
+
+    // Another refresh owns the collection and published an estimate.
+    let stamp = env.index_dir.join("collections/wiki.sqlite.sync");
+    let holder = std::fs::OpenOptions::new().read(true).write(true).open(&stamp).unwrap();
+    holder.try_lock().unwrap();
+    std::fs::write(&stamp, format!("running:{}:30", now_ms())).unwrap();
+
+    let r = payload(&c.call("keen_search", json!({ "query": "zebra" })));
+    assert!(!hit_paths(&r).is_empty(), "the current index still answers: {r}");
+    let notes = notes_of(&r);
+    assert!(
+        notes.iter().any(|n| n.starts_with("index_refresh:wiki:running:eta~")),
+        "{notes:?}"
+    );
+    assert!(!notes.iter().any(|n| n == "index_refresh:wiki:requested"), "{notes:?}");
+    assert!(procs_of(c.child.id()).is_empty(), "a busy collection must not start a second refresh");
+    drop(holder);
+}
+
+#[test]
+fn mcp_search_never_trusts_a_running_stamp_when_the_lock_is_free() {
+    // Default 60 s cooldown: only the crash-remnant rule can trigger a refresh.
     let env = Env::new();
-    let cfg_text = std::fs::read_to_string(&env.config).unwrap();
+    let mut c = Client::start(&env);
+
+    // A refresh died without ever taking the lock: the stamp is a ghost.
     std::fs::write(
-        &env.config,
-        format!("{cfg_text}\n[search]\nauto_sync_budget_ms = 0\n"),
+        env.index_dir.join("collections/wiki.sqlite.sync"),
+        format!("running:{}:900", now_ms()),
     )
     .unwrap();
 
-    // Add a new note that cannot be indexed within a 0ms budget.
-    std::fs::write(
-        env.root.join("vault/late.md"),
-        "# Late Note\n\nunindexed note during 0ms budget\n",
-    )
-    .unwrap();
+    let r = payload(&c.call("keen_search", json!({ "query": "zebra" })));
+    let notes = notes_of(&r);
+    assert!(notes.iter().any(|n| n == "index_refresh:wiki:requested"), "{notes:?}");
+    wait_for_settled_stamp(&env.index_dir);
 
+    // The gate reaps whatever finished, so a later search leaves neither a
+    // running child nor a zombie behind (a fresh stamp keeps it silent).
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !procs_of(c.child.id()).is_empty() {
+        assert!(Instant::now() < deadline, "a detached refresh was never reaped");
+        let _ = payload(&c.call("keen_search", json!({ "query": "zebra" })));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn mcp_search_stays_silent_when_the_background_kill_switch_is_set() {
+    let env = Env::with_search("auto_sync_cooldown_secs = 0");
     let mut cmd = env.command();
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().expect("spawn keen mcp");
-    let stdin = child.stdin.take();
-    let stdout = child.stdout.take().unwrap();
-    let mut stderr = child.stderr.take().unwrap();
-    let (tx, lines) = mpsc::channel();
-    std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines() {
-            if line.map(|l| tx.send(l)).is_err() {
-                break;
-            }
-        }
-    });
-    let mut c = Client {
-        child,
-        stdin,
-        lines,
-        next_id: 1,
-    };
-    let init = c.initialize("2025-11-25");
-    assert_eq!(init["result"]["serverInfo"]["name"], "keen");
+    cmd.env("KEEN_NO_BG_SPAWN", "1");
+    let mut c = Client::spawn(&mut cmd);
+    c.initialize("2025-11-25");
 
-    let search = payload(&c.call("keen_search", json!({ "query": "zebra" })));
-    assert!(!hit_paths(&search).is_empty(), "existing hits still returned: {search}");
-    let notes = search["notes"].as_array().unwrap();
+    let r = payload(&c.call("keen_search", json!({ "query": "zebra" })));
+    assert!(!hit_paths(&r).is_empty(), "{r}");
+    let notes = notes_of(&r);
     assert!(
-        notes.iter().any(|n| n == "auto_sync:partial:wiki"),
-        "expected partial note: {search}"
+        notes.iter().all(|n| !n.starts_with("index_refresh")),
+        "a switched-off gate must not add notes: {notes:?}"
     );
-    assert!(
-        notes
-            .iter()
-            .any(|n| n.as_str().unwrap_or("").starts_with("auto_sync_reminder:")),
-        "expected consolidated reminder note: {search}"
-    );
-
-    let doctor = payload(&c.call("keen_doctor", json!({})));
-    assert_eq!(doctor["status"], "degraded", "{doctor}");
-    let diag = doctor["checks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|ch| ch["component"] == "diagnostics")
-        .unwrap();
-    assert_eq!(diag["degraded"], true, "{diag}");
-    assert_eq!(diag["lagging_collections"][0]["name"], "wiki", "{diag}");
-
-    let status = c.finish();
-    assert_eq!(status.code(), Some(0), "{status:?}");
-    let mut err_buf = String::new();
-    std::io::Read::read_to_string(&mut stderr, &mut err_buf).unwrap();
-    assert!(err_buf.is_empty(), "MCP stdio must emit zero stderr: {err_buf:?}");
-    assert!(env.index_dir.join("keen.log").is_file());
+    assert!(procs_of(c.child.id()).is_empty(), "no child may be detached");
 }

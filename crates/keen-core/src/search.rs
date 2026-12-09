@@ -157,11 +157,19 @@ pub struct OrphanIndex {
 pub struct Engine<'a> {
     pub cfg: &'a Config,
     pub index_dir: PathBuf,
+    /// The config file this engine was built from. A detached background
+    /// refresh must index exactly the collections the query searched, so the
+    /// path travels with the engine instead of being re-derived by the child.
+    pub config_path: Option<PathBuf>,
 }
 
 impl<'a> Engine<'a> {
     pub fn new(cfg: &'a Config, index_dir: PathBuf) -> Self {
-        Self { cfg, index_dir }
+        Self { cfg, index_dir, config_path: None }
+    }
+
+    pub fn with_config_path(cfg: &'a Config, index_dir: PathBuf, config_path: PathBuf) -> Self {
+        Self { cfg, index_dir, config_path: Some(config_path) }
     }
 
     pub fn db_path(&self, collection: &str) -> PathBuf {
@@ -328,22 +336,18 @@ impl<'a> Engine<'a> {
             None
         };
 
-        // Pre-query throttled incremental catch-up: runs inside the process
-        // with a non-blocking lock, cooldown, and latency budget before any
-        // collection database is opened for searching.
-        let auto_sync_ms = if allow_auto_sync && sw.auto_sync {
-            let sync_report = crate::autosync::sync_collections_detailed(
+        // O(1) refresh gate: two stats and one non-blocking lock per
+        // collection, before any database is opened for searching. Everything
+        // that needs work happens in a detached `keen index --background`.
+        if allow_auto_sync {
+            notes.extend(crate::autosync::request_background_refresh(
                 self.cfg,
                 &self.index_dir,
                 &names,
                 &sw,
-                embedder.as_ref(),
-            );
-            notes.extend(sync_report.notes);
-            sync_report.elapsed_ms
-        } else {
-            0
-        };
+                self.config_path.as_deref(),
+            ));
+        }
 
         let mut cache_hit = false;
         // The cache is optional: a cache that cannot be opened costs one provider
@@ -661,7 +665,7 @@ impl<'a> Engine<'a> {
             notes.push("vector_only_no_lexical_support".into());
             notes.push("suppressed:low_confidence_vector_only".into());
             let resp = self.empty_routed(req, names, notes, started, routing);
-            self.record_slow_search_if_needed(allow_auto_sync, req.query.len(), &resp, auto_sync_ms);
+            self.record_slow_search_if_needed(allow_auto_sync, req.query.len(), &resp);
             return Ok(resp);
         }
         if cands.combined.keyword.is_empty() && !cands.combined.vector.is_empty() {
@@ -678,7 +682,7 @@ impl<'a> Engine<'a> {
         if fused.is_empty() {
             notes.push("no_candidates".into());
             let resp = self.empty_routed(req, names, notes, started, routing);
-            self.record_slow_search_if_needed(allow_auto_sync, req.query.len(), &resp, auto_sync_ms);
+            self.record_slow_search_if_needed(allow_auto_sync, req.query.len(), &resp);
             return Ok(resp);
         }
 
@@ -952,8 +956,8 @@ impl<'a> Engine<'a> {
             off_topic: routing.off_topic.clone(),
             routing: if req.explain { Some(routing.clone()) } else { None },
         };
-        if should_log_slow_search(allow_auto_sync, took_ms, auto_sync_ms) {
-            self.log_slow_search(req.query.len(), &routing, &resp.collections, resp.hits.len(), took_ms, auto_sync_ms);
+        if should_log_slow_search(allow_auto_sync, took_ms) {
+            self.log_slow_search(req.query.len(), &routing, &resp.collections, resp.hits.len(), took_ms);
         }
         Ok(resp)
     }
@@ -963,9 +967,8 @@ impl<'a> Engine<'a> {
         allow_auto_sync: bool,
         query_len: usize,
         resp: &SearchResponse,
-        auto_sync_ms: u64,
     ) {
-        if should_log_slow_search(allow_auto_sync, resp.took_ms, auto_sync_ms) {
+        if should_log_slow_search(allow_auto_sync, resp.took_ms) {
             if let Some(routing) = &resp.routing {
                 self.log_slow_search(
                     query_len,
@@ -973,7 +976,6 @@ impl<'a> Engine<'a> {
                     &resp.collections,
                     resp.hits.len(),
                     resp.took_ms,
-                    auto_sync_ms,
                 );
             } else {
                 crate::diaglog::record(
@@ -981,7 +983,7 @@ impl<'a> Engine<'a> {
                     crate::diaglog::LogEvent::new("warn", "slow_search")
                         .with_elapsed_ms(resp.took_ms as u64)
                         .with_detail(format!(
-                            "query_len={query_len} collections={} hits={} took_ms={} auto_sync_ms={auto_sync_ms}",
+                            "query_len={query_len} collections={} hits={} took_ms={}",
                             resp.collections.join(","),
                             resp.hits.len(),
                             resp.took_ms,
@@ -998,14 +1000,13 @@ impl<'a> Engine<'a> {
         collections: &[String],
         hits: usize,
         took_ms: u128,
-        auto_sync_ms: u64,
     ) {
         crate::diaglog::record(
             &self.index_dir,
             crate::diaglog::LogEvent::new("warn", "slow_search")
                 .with_elapsed_ms(took_ms as u64)
                 .with_detail(format!(
-                    "query_len={query_len} mode={} collections={} hits={hits} took_ms={took_ms} auto_sync_ms={auto_sync_ms} bm25_ms={} embed_ms={} vector_ms={} rerank_ms={} hydrate_ms={}",
+                    "query_len={query_len} mode={} collections={} hits={hits} took_ms={took_ms} bm25_ms={} embed_ms={} vector_ms={} rerank_ms={} hydrate_ms={}",
                     routing.mode,
                     collections.join(","),
                     routing.bm25_ms,
@@ -1415,14 +1416,34 @@ impl<'a> Engine<'a> {
     }
 
     /// Delete the orphans [`Engine::orphan_indexes`] lists, and nothing else.
+    ///
+    /// A collection whose sync lock is held belongs to a refresh that is still
+    /// running, even though the config no longer names it: it is skipped and
+    /// reported as still present, never deleted underneath the child.
     pub fn prune_orphans(&self) -> Result<Vec<OrphanIndex>> {
         let orphans = self.orphan_indexes()?;
-        for o in &orphans {
+        let mut removed = Vec::new();
+        for o in orphans {
+            if o.kind == "collection" && self.refresh_owns(&o.name) {
+                continue;
+            }
             for f in &o.files {
                 std::fs::remove_file(f).with_context(|| format!("remove {}", f.display()))?;
             }
+            removed.push(o);
         }
-        Ok(orphans)
+        Ok(removed)
+    }
+
+    /// Whether a background refresh currently holds this collection's sync
+    /// lock. Opening the sidecar read-write without creating it keeps an orphan
+    /// with no refresh history untouched.
+    fn refresh_owns(&self, collection: &str) -> bool {
+        let path = crate::autosync::lock_path(&self.index_dir, collection);
+        let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open(&path) else {
+            return false;
+        };
+        matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
     }
 
     /// Per-collection statistics, for `keen status`.
@@ -1462,11 +1483,9 @@ impl<'a> Engine<'a> {
     }
 }
 
-fn should_log_slow_search(allow_auto_sync: bool, took_ms: u128, auto_sync_ms: u64) -> bool {
-    allow_auto_sync
-        && (took_ms.saturating_sub(auto_sync_ms as u128) >= 3000
-            || (auto_sync_ms == 0 && took_ms >= 3000)
-            || took_ms >= 10_000)
+fn should_log_slow_search(allow_auto_sync: bool, took_ms: u128) -> bool {
+    // A miss trace replays the pipeline and must not double-count the query.
+    allow_auto_sync && took_ms >= 3000
 }
 
 /// Shared read-only inputs for Phase 1 & Phase 2 collection tasks.
@@ -1738,7 +1757,7 @@ mod tests {
     use super::*;
     use crate::chunk::ChunkOptions;
     use crate::scan::ScanOptions;
-    use crate::writer::{index_collection, IndexPlan};
+    use crate::writer::{index_collection, IndexMode, IndexPlan};
     use std::fs;
 
     fn setup(name: &str) -> (std::path::PathBuf, Config) {
@@ -1764,7 +1783,7 @@ mod tests {
             model_id: "",
             embed: None,
         };
-        index_collection(&plan).unwrap();
+        index_collection(&plan, IndexMode::Manual).unwrap();
 
         let cfg: Config = toml::from_str(&format!(
             r#"
@@ -1887,7 +1906,7 @@ mod alpha_and_suppression {
     use super::*;
     use crate::chunk::ChunkOptions;
     use crate::scan::ScanOptions;
-    use crate::writer::{index_collection, IndexPlan};
+    use crate::writer::{index_collection, IndexMode, IndexPlan};
     use std::fs;
 
     fn build(name: &str, docs: &[(&str, &str)]) -> (std::path::PathBuf, Config) {
@@ -1913,7 +1932,7 @@ mod alpha_and_suppression {
             model_id: "",
             embed: None,
         };
-        index_collection(&plan).unwrap();
+        index_collection(&plan, IndexMode::Manual).unwrap();
         let cfg: Config = toml::from_str(&format!(
             r#"
 [provider]
@@ -1985,7 +2004,7 @@ mod business_date_recency {
     use super::*;
     use crate::chunk::ChunkOptions;
     use crate::scan::ScanOptions;
-    use crate::writer::{index_collection, IndexPlan};
+    use crate::writer::{index_collection, IndexMode, IndexPlan};
     use std::fs;
 
     /// Build a one-collection vault where an OLD document was rewritten
@@ -2022,7 +2041,7 @@ mod business_date_recency {
             model_id: "",
             embed: None,
         };
-        index_collection(&plan).unwrap();
+        index_collection(&plan, IndexMode::Manual).unwrap();
 
         let cfg: Config = toml::from_str(&format!(
             r#"
@@ -2099,7 +2118,7 @@ mod recency_integration {
     use super::*;
     use crate::chunk::ChunkOptions;
     use crate::scan::ScanOptions;
-    use crate::writer::{index_collection, IndexPlan};
+    use crate::writer::{index_collection, IndexMode, IndexPlan};
     use std::fs;
 
     fn build(name: &str, half_life: Option<f32>) -> (std::path::PathBuf, Config) {
@@ -2130,7 +2149,7 @@ mod recency_integration {
             model_id: "",
             embed: None,
         };
-        index_collection(&plan).unwrap();
+        index_collection(&plan, IndexMode::Manual).unwrap();
 
         let hl = match half_life {
             Some(v) => format!("recency_half_life_days = {v}"),
@@ -2213,7 +2232,7 @@ mod vector_arm {
     use crate::chunk::ChunkOptions;
     use crate::scan::ScanOptions;
     use crate::testutil::start_stub;
-    use crate::writer::{index_collection, EmbedPass, IndexPlan};
+    use crate::writer::{index_collection, EmbedPass, IndexMode, IndexPlan};
     use std::fs;
 
     fn cfg_for(url: &str, model: &str, vault: &std::path::Path) -> Config {
@@ -2266,7 +2285,7 @@ include_by_default = true
             provider_id: e.provider_id(),
             model_id: e.model_id(),
             embed: Some(EmbedPass { embedder: &e, dims: 8, quant: "int8", concurrency: 1, max_pending: 0 }),
-        })
+        }, IndexMode::Manual)
         .unwrap();
         assert_eq!(r.errors, 0, "{:?}", r.first_error);
         assert!(r.embedded >= 2);
@@ -2365,7 +2384,7 @@ include_by_default = true
                 concurrency: 1,
                 max_pending: 0,
             }),
-        })
+        }, IndexMode::Manual)
         .unwrap();
 
         let e = Engine::new(&cfg, idx);
@@ -2473,7 +2492,7 @@ mod hot_swap {
     use crate::chunk::ChunkOptions;
     use crate::scan::ScanOptions;
     use crate::testutil::start_stub;
-    use crate::writer::{index_collection, EmbedPass, IndexPlan};
+    use crate::writer::{index_collection, EmbedPass, IndexMode, IndexPlan};
     use std::fs;
 
     struct Fixture {
@@ -2507,7 +2526,7 @@ mod hot_swap {
                 provider_id: e.provider_id(),
                 model_id: e.model_id(),
                 embed: Some(EmbedPass { embedder: &e, dims: 8, quant: "int8", concurrency: 1, max_pending: 0 }),
-            })
+            }, IndexMode::Manual)
             .unwrap();
             assert_eq!(r.errors, 0, "{:?}", r.first_error);
         }
@@ -2626,6 +2645,53 @@ include_by_default = true
     }
 
     #[test]
+    fn prune_orphans_skips_collection_while_sync_lock_is_held() {
+        let f = build("orphans-locked");
+        // Only `a` is configured any more, so `b` is an orphan.
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[provider]
+kind = "openai-compatible"
+base_url = "{}"
+model = "mock-embed"
+native_dims = 8
+
+[[collections]]
+name = "a"
+path = "{}/a"
+include_by_default = true
+"#,
+            f.url,
+            f.vault.display()
+        ))
+        .unwrap();
+        let e = Engine::new(&cfg, f.idx.clone());
+        let orphan = f.idx.join("collections/b.sqlite");
+        assert!(orphan.exists());
+        assert!(e.orphan_indexes().unwrap().iter().any(|o| o.name == "b"));
+
+        // A refresh still owns `b`: the sidecar is there and its lock is held.
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(f.idx.join("collections/b.sqlite.sync"))
+            .unwrap();
+        holder.try_lock().unwrap();
+
+        assert!(e.prune_orphans().unwrap().is_empty(), "a collection a refresh owns is never deleted");
+        assert!(orphan.exists(), "the running refresh keeps its database");
+        assert!(e.orphan_indexes().unwrap().iter().any(|o| o.name == "b"), "still an orphan, just not yet");
+
+        drop(holder);
+        assert_eq!(e.prune_orphans().unwrap().len(), 1);
+        assert!(!orphan.exists(), "once the lock is free the orphan goes");
+
+        let _ = fs::remove_dir_all(f.idx.parent().unwrap());
+    }
+
+    #[test]
     fn removed_collections_and_a_disabled_cache_leave_nothing_unreported() {
         let f = build("orphans");
         // Collection `b` is dropped from the config; the cache is switched off.
@@ -2676,7 +2742,7 @@ mod v030_mechanisms {
     use super::*;
     use crate::chunk::ChunkOptions;
     use crate::scan::ScanOptions;
-    use crate::writer::{index_collection, IndexPlan};
+    use crate::writer::{index_collection, IndexMode, IndexPlan};
     use std::fs;
 
     /// A vault with a hub note two others link to, a draft-only phrase, and a
@@ -2744,7 +2810,7 @@ mod v030_mechanisms {
             model_id: "",
             embed: None,
         };
-        index_collection(&plan).unwrap();
+        index_collection(&plan, IndexMode::Manual).unwrap();
 
         let cfg: Config = toml::from_str(&format!(
             r#"
@@ -3021,7 +3087,7 @@ mod p0_p1_tests {
     use crate::chunk::ChunkOptions;
     use crate::scan::ScanOptions;
     use crate::testutil::start_stub;
-    use crate::writer::{index_collection, EmbedPass, IndexPlan};
+    use crate::writer::{index_collection, EmbedPass, IndexMode, IndexPlan};
     use std::fs;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::sync::Arc;
@@ -3156,7 +3222,7 @@ include_by_default = true
                 db_path: &db,
                 collection: name,
                 scan: ScanOptions::default(),
-                chunk: chunk.clone(),
+                chunk,
                 dims: 8,
                 quant: "int8",
                 provider_id: emb.provider_id(),
@@ -3168,7 +3234,7 @@ include_by_default = true
                     concurrency: 1,
                     max_pending: 0,
                 }),
-            })
+            }, IndexMode::Manual)
             .unwrap();
             assert_eq!(rep.errors, 0, "{:?}", rep.first_error);
         }
@@ -3246,7 +3312,7 @@ include_by_default = true
             provider_id: "none",
             model_id: "",
             embed: None,
-        })
+        }, IndexMode::Manual)
         .unwrap();
 
         let cfg: Config = toml::from_str(&format!(
@@ -3361,7 +3427,7 @@ include_by_default = true
                 concurrency: 1,
                 max_pending: 0,
             }),
-        })
+        }, IndexMode::Manual)
         .unwrap();
         let resp = Engine::new(&cfg, idx)
             .search(&SearchRequest {

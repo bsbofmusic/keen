@@ -116,9 +116,8 @@ max_per_path = 2                      # per-document quota; 0 disables
 dedup_adjacent = true                 # collapse touching chunks from one file
 backlink_boost = true                 # bounded in-degree tiebreaker (+0.05 max) from [[wikilinks]] and sources:
 query_operators = true                # "exact phrase" and -exclusion across both arms
-auto_sync = true                      # throttled pre-query incremental catch-up (zero daemon)
-auto_sync_cooldown_secs = 60          # per-collection cooldown between completed syncs
-auto_sync_budget_ms = 3000            # shared wall-clock budget per search before auto_sync:partial
+auto_sync = true                      # O(1) pre-query gate + one detached `keen index --background`
+auto_sync_cooldown_secs = 60          # per-collection cooldown after a clean stamp (0 = check every search)
 parallel = true                       # bounded zero-dep parallel search + embed/BM25F overlap
 [index]
 embed_limit = 0                       # 0 = unlimited (protected by vhash idempotency + 3-failure breaker); set >0 to cap
@@ -527,6 +526,45 @@ workspace crates to their latest stable releases.
   `serde_json 1.0.157`, `ureq 3.6.0`, `sha2 0.11.3`, `toml 1.2.3+spec-1.1.0`,
   `serde-saphyr 3.0.0`, `walkdir 3.1.0`), keeping `sqlite-vec =0.1.9` pinned
   and MSRV at `1.90`.
+
+### v0.4.0
+
+The in-process, time-budgeted `auto_sync` is gone. A search now costs a handful
+of syscalls and never indexes anything itself.
+
+- **O(1) foreground gate.** Per target collection the gate stats the collection
+  database and the vault root, then takes a non-blocking advisory lock on
+  `<collection>.sqlite.sync`. No directory walk, no SQLite open, no provider
+  construction, so the cost does not grow with the vault.
+- **One detached child.** Every collection that needs work is handed to a single
+  `keen index --background --collections a,b,c`, started with `stdin`/`stdout`/
+  `stderr` on `/dev/null` and `setsid()` in a `pre_exec` hook, so the MCP
+  JSON-RPC stream and the caller's terminal are never touched and the child
+  survives the parent. A `--mode lexical` search passes `--no-embed` to that
+  child, so a lexical refresh costs zero vectors and zero provider requests.
+  The parent keeps the child in a tracked table and reaps it with `try_wait()`
+  on every later gate call, so a long-lived `keen mcp` never accumulates
+  zombies.
+- **Stamp protocol.** The sidecar holds one line: `<unix_ms>` (clean),
+  `backoff:<unix_ms>:<reason>` (`error`, `embed_limit`, `embed_deferred`,
+  `spawn_failed`), `running:<start_ms>:<est_secs>` or
+  `spawning:<start_ms>:<pid>`. A lock the gate can take proves nobody is
+  refreshing, so a `running:` stamp left by a crashed or OOM-killed process is
+  never trusted and the next search refreshes at once; every time difference
+  self-heals a future timestamp. A background run never waits for a real
+  refresh (it skips the collection silently), and only retries through the
+  millisecond-long hand-off window where a parent is still publishing
+  `spawning:`.
+- **Notes contract.** `SearchResponse.notes` carries
+  `index_refresh:<collection>:requested`, `:running`, `:running:eta~<n>s` or
+  `:skipped:<not_built|vault_missing|backoff|lock_error|spawn_failed|unsupported_platform>`, plus one
+  consolidated `index_refresh_reminder: …` whenever a refresh is running or was
+  just triggered. A gate that is switched off (`auto_sync = false`) or killed
+  (`KEEN_NO_BG_SPAWN=1`) stays completely silent: no notes, no child.
+- **Removed.** `auto_sync_budget_ms`, `scan_report_budgeted`, `open_rw_budgeted`,
+  `index_collection_budgeted`, `write_document_budgeted`, `embed_documents_bounded`
+  and `prune`'s blind delete of a collection a refresh still owns (pruning now
+  skips any orphan whose sync lock is held).
 
 ### v0.3.2
 

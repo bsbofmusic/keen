@@ -28,3 +28,8 @@ toml.workspace = true
 [dev-dependencies]
 # Reference copy of the pre-`ignore` scanner, used only by the `#[ignore]` parity test.
 walkdir.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+# `setsid` for the detached background refresh child, and `kill(pid, 0)` for the
+# liveness probe that tells a live `spawning:` stamp from a crashed one.
+libc = "0.2"

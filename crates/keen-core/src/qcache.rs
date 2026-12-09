@@ -192,6 +192,10 @@ impl QueryCache {
             .unwrap_or(0)
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     pub fn clear(&self) -> Result<()> {
         self.conn.execute("DELETE FROM query_cache", [])?;
         Ok(())

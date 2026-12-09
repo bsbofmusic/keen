@@ -486,13 +486,14 @@ pub fn hydrate(
         return Ok(out);
     }
     let terms = crate::snippet::terms(query);
+    type SnippetRow = (String, Option<String>, Option<String>, i64, i64, String);
     let mut stmt = conn.prepare_cached(
         "SELECT c.path, d.title, c.heading, c.line_start, c.line_end, c.text
          FROM chunks c LEFT JOIN docs d ON d.path = c.path
          WHERE c.chunk_id = ?1",
     )?;
     for cid in chunk_ids {
-        let row: Option<(String, Option<String>, Option<String>, i64, i64, String)> = stmt
+        let row: Option<SnippetRow> = stmt
             .query_row([cid], |r| {
                 Ok((
                     r.get(0)?,
@@ -564,7 +565,7 @@ mod tests {
     use super::*;
     use crate::chunk::ChunkOptions;
     use crate::scan::ScanOptions;
-    use crate::writer::{index_collection, IndexPlan};
+    use crate::writer::{index_collection, IndexMode, IndexPlan};
     use std::fs;
 
     fn setup(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
@@ -600,7 +601,7 @@ mod tests {
             model_id: "",
             embed: None,
         };
-        index_collection(&plan).unwrap();
+        index_collection(&plan, IndexMode::Manual).unwrap();
         (root, db)
     }
 
@@ -719,7 +720,7 @@ mod long_cjk_fallback_tests {
     use super::*;
     use crate::chunk::ChunkOptions;
     use crate::scan::ScanOptions;
-    use crate::writer::{index_collection, IndexPlan};
+    use crate::writer::{index_collection, IndexMode, IndexPlan};
     use std::fs;
 
     fn setup(name: &str, docs: &[(&str, &str)]) -> std::path::PathBuf {
@@ -743,7 +744,7 @@ mod long_cjk_fallback_tests {
             model_id: "",
             embed: None,
         };
-        index_collection(&plan).unwrap();
+        index_collection(&plan, IndexMode::Manual).unwrap();
         db
     }
 
@@ -864,7 +865,7 @@ mod fallback_damping_tests {
 
     #[test]
     fn damping_factor_is_meaningfully_below_one() {
-        assert!(FALLBACK_DAMPING < 0.7 && FALLBACK_DAMPING > 0.3, "{FALLBACK_DAMPING}");
+        const { assert!(FALLBACK_DAMPING < 0.7 && FALLBACK_DAMPING > 0.3) };
     }
 }
 
@@ -873,7 +874,7 @@ mod diversity_tests {
     use super::*;
     use crate::chunk::ChunkOptions;
     use crate::scan::ScanOptions;
-    use crate::writer::{index_collection, IndexPlan};
+    use crate::writer::{index_collection, IndexMode, IndexPlan};
     use std::fs;
 
     #[test]
@@ -910,7 +911,7 @@ mod diversity_tests {
             model_id: "",
             embed: None,
         };
-        index_collection(&plan).unwrap();
+        index_collection(&plan, IndexMode::Manual).unwrap();
         let conn = crate::schema::open_ro(&db).unwrap();
 
         let (hits, _) = search(&conn, "子平母法 格局", None, 80).unwrap();

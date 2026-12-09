@@ -152,11 +152,32 @@ impl Sandbox {
     /// Run `keen <verb> <rest>` with this sandbox's `--config` and `--index-dir`
     /// spelled out, as a real caller would.
     fn verb(&self, verb: &str, rest: &[&str]) -> Out {
+        self.verb_env(verb, rest, &[])
+    }
+
+    /// [`Sandbox::verb`] with extra environment variables.
+    fn verb_env(&self, verb: &str, rest: &[&str], env: &[(&str, &str)]) -> Out {
         let config = self.config.display().to_string();
         let index_dir = self.index_dir.display().to_string();
         let mut args = vec![verb, "--config", &config, "--index-dir", &index_dir];
         args.extend_from_slice(rest);
-        self.run(&args)
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_keen"));
+        cmd.args(&args)
+            .current_dir(&self.root)
+            .env("HOME", self.root.join("home"))
+            .env("KEEN_CONFIG", &self.config)
+            .env("KEEN_INDEX_DIR", &self.index_dir)
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .stdin(Stdio::null());
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let output = cmd.output().expect("spawn keen");
+        Out {
+            code: output.status.code().expect("keen was killed by a signal"),
+            stdout: String::from_utf8(output.stdout).unwrap(),
+            stderr: String::from_utf8(output.stderr).unwrap(),
+        }
     }
 
     /// `keen index` that must succeed; returns the one collection's report.
@@ -231,7 +252,7 @@ fn help_exits_zero_with_clap_help_on_stdout() {
 fn verb_help_documents_every_flag() {
     let sb = Sandbox::offline("help-flags", &notes());
     let expect: [(&str, &[&str]); 6] = [
-        ("index", &["--collections", "--collection", "--path", "--force", "--no-embed", "--embed-limit", "--embed-all", "--config", "--index-dir"]),
+        ("index", &["--collections", "--collection", "--path", "--force", "--no-embed", "--embed-limit", "--embed-all", "--background", "--config", "--index-dir"]),
         (
             "search",
             &[
@@ -627,6 +648,11 @@ struct Stub {
 
 impl Stub {
     fn start() -> Self {
+        Self::start_slow(std::time::Duration::ZERO)
+    }
+
+    /// The same stub, answering every `/embeddings` request `delay` late.
+    fn start_slow(delay: std::time::Duration) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
         let inputs = Arc::new(Mutex::new(Vec::new()));
@@ -635,7 +661,7 @@ impl Stub {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { continue };
                 let seen = seen.clone();
-                std::thread::spawn(move || serve(stream, &seen));
+                std::thread::spawn(move || serve(stream, &seen, delay));
             }
         });
         Self { url, inputs }
@@ -659,7 +685,7 @@ fn fake_vector(text: &str) -> Vec<f32> {
         .collect()
 }
 
-fn serve(mut stream: std::net::TcpStream, seen: &Mutex<Vec<String>>) {
+fn serve(mut stream: std::net::TcpStream, seen: &Mutex<Vec<String>>, delay: std::time::Duration) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let (mut len, mut chunked) = (0usize, false);
     loop {
@@ -698,6 +724,9 @@ fn serve(mut stream: std::net::TcpStream, seen: &Mutex<Vec<String>>) {
         Value::String(one) => vec![one.clone()],
         other => panic!("unexpected embeddings input: {other}"),
     };
+    if !delay.is_zero() {
+        std::thread::sleep(delay);
+    }
     seen.lock().unwrap().extend(texts.iter().cloned());
     let data: Vec<Value> = texts
         .iter()
@@ -736,6 +765,9 @@ fn stub_sandbox(tag: &str, stub: &Stub) -> Sandbox {
 #[test]
 fn no_embed_builds_the_keyword_index_without_calling_the_provider() {
     let stub = Stub::start();
+    // The background gate is off here on purpose: this test counts exactly what
+    // `keen index` sends to the provider, and a hybrid search would otherwise
+    // detach a refresh that embeds the backlog it just left behind.
     let sb = stub_sandbox("no-embed", &stub);
 
     let first = sb.index(&["--no-embed"]);
@@ -745,8 +777,13 @@ fn no_embed_builds_the_keyword_index_without_calling_the_provider() {
     assert_eq!(first["pending_chunks"], chunks, "every chunk is still waiting for a vector: {first}");
     assert!(first.get("embed_skipped").is_none(), "--no-embed is a choice, not a skipped pass: {first}");
     assert_eq!(stub.embedded(), 0, "nothing may reach the provider");
-    // The keyword index already answers.
-    let found = sb.verb("search", &["--query", "ledger", "--rerank", "off"]);
+    // The keyword index already answers. The background gate stays off for
+    // this test: it counts exactly what `keen index` sends to the provider.
+    let found = sb.verb_env(
+        "search",
+        &["--query", "ledger", "--rerank", "off"],
+        &[("KEEN_NO_BG_SPAWN", "1")],
+    );
     found.assert_code(0);
     assert_eq!(hit_paths(&found.json()).len(), 4, "{}", found.stdout);
 
@@ -1035,13 +1072,361 @@ fn index_path_targets_one_file_and_force_rebuilds_only_that_file() {
     }
 }
 
+
+// ------------------------------------------------------ detached background refresh
+
+fn now_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+}
+
+fn stamp_path(sb: &Sandbox) -> PathBuf {
+    stamp_path_of(sb, "wiki")
+}
+
+fn stamp_path_of(sb: &Sandbox, name: &str) -> PathBuf {
+    sb.index_dir.join("collections").join(format!("{name}.sqlite.sync"))
+}
+
+fn stamp_text(sb: &Sandbox) -> String {
+    std::fs::read_to_string(stamp_path(sb)).unwrap_or_default()
+}
+
+/// Whether nobody holds `<collection>.sqlite.sync` right now.
+fn lock_is_free(path: &std::path::Path) -> bool {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map(|f| f.try_lock().is_ok())
+        .unwrap_or(false)
+}
+
+/// A stale stamp is what a vault edited outside the cooldown looks like.
+fn age_the_stamp(sb: &Sandbox) {
+    std::fs::write(stamp_path(sb), "1").unwrap();
+}
+
+/// A detached child publishes `running:` while it works and its final stamp
+/// just before it releases the lock, and every stamp write truncates the file
+/// first. "Settled" therefore means a final stamp is on disk *and* the lock is
+/// free: an empty read is a write in flight, not a finished refresh.
+fn wait_for_settled_stamp(sb: &Sandbox) {
+    wait_for_settled_stamp_of(sb, "wiki");
+}
+
+fn wait_for_settled_stamp_of(sb: &Sandbox, name: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let text = std::fs::read_to_string(stamp_path_of(sb, name)).unwrap_or_default();
+        let in_flight = text.is_empty() || text.starts_with("running:") || text.starts_with("spawning:");
+        if !in_flight && lock_is_free(&stamp_path_of(sb, name)) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the background refresh never settled: {text}\nlog: {}",
+            std::fs::read_to_string(sb.index_dir.join("keen.log")).unwrap_or_default()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+fn notes_of(search: &Value) -> Vec<String> {
+    search["notes"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no notes array: {search}"))
+        .iter()
+        .map(|n| n.as_str().unwrap_or_default().to_string())
+        .collect()
+}
+
+fn diag_events(sb: &Sandbox, event: &str) -> usize {
+    let log = std::fs::read_to_string(sb.index_dir.join("keen.log")).unwrap_or_default();
+    log.lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|ev| ev["event"] == event)
+        .count()
+}
+
+/// The same, for one collection only.
+fn diag_events_for(sb: &Sandbox, event: &str, collection: &str) -> usize {
+    let log = std::fs::read_to_string(sb.index_dir.join("keen.log")).unwrap_or_default();
+    log.lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|ev| ev["event"] == event && ev["collection"] == collection)
+        .count()
+}
+
 #[test]
-fn doctor_reports_lagging_diagnostics_after_partial_autosync_and_clears_after_index() {
+fn search_answers_from_the_current_index_and_detaches_one_refresh() {
     let sb = Sandbox::build(
-        "doctor-diag",
+        "bg-refresh",
         &notes(),
-        "[provider]\nkind = \"none\"\n[search]\nauto_sync_budget_ms = 0\n",
+        "[provider]\nkind = \"none\"\n[search]\nauto_sync_cooldown_secs = 0\n",
     );
+    sb.index(&[]);
+    std::fs::write(
+        sb.root.join("vault/cobalt.md"),
+        "# Cobalt\n\nThe cobalt beacon marks the harbour entrance.\n",
+    )
+    .unwrap();
+
+    // The search answers immediately from the index as it was, says a detached
+    // refresh was started, and prints nothing on stderr.
+    let first = sb.verb("search", &["--query", "cobalt beacon"]);
+    first.assert_code(0);
+    assert_eq!(first.stderr, "", "the detached child must not write to the parent's stderr");
+    let json = first.json();
+    assert!(hit_paths(&json).is_empty(), "no synchronous indexing: {json}");
+    let notes = notes_of(&json);
+    assert!(notes.iter().any(|n| n == "index_refresh:wiki:requested"), "{notes:?}");
+    assert_eq!(
+        notes.iter().filter(|n| n.starts_with("index_refresh_reminder:")).count(),
+        1,
+        "{notes:?}"
+    );
+
+    // The child finishes on its own and the next search finds the new note.
+    wait_for_settled_stamp(&sb);
+    let second = sb.verb("search", &["--query", "cobalt beacon"]);
+    second.assert_code(0);
+    assert_eq!(hit_paths(&second.json()), vec!["cobalt.md".to_string()], "{}", second.stdout);
+
+    // The refresh leaves a clean stamp and a complete index behind.
+    let status = sb.verb("status", &[]);
+    status.assert_code(0);
+    let collections = status.json()["collections"].as_array().unwrap().clone();
+    assert_eq!(collections[0]["docs"], 3, "{collections:?}");
+    assert_eq!(collections[0]["chunks"], 3, "{collections:?}");
+    assert_eq!(collections[0]["vectors"], 0, "an offline index stores no vectors: {collections:?}");
+}
+
+#[test]
+fn a_hybrid_search_pays_the_deferred_backlog_in_the_background() {
+    let stub = Stub::start();
+    let owned = four_notes();
+    let notes: Vec<(&str, &str)> = owned.iter().map(|(p, b)| (p.as_str(), b.as_str())).collect();
+    let sb = Sandbox::build(
+        "bg-embed",
+        &notes,
+        &format!(
+            "[provider]\nkind = \"openai-compatible\"\nbase_url = \"{}\"\nmodel = \"stub-embed\"\n\
+             native_dims = 8\nbatch_size = 2\n",
+            stub.url
+        ),
+    );
+    // `--no-embed` leaves an `embed_deferred` backoff and a vector backlog.
+    let first = sb.index(&["--no-embed"]);
+    assert!(first["pending_chunks"].as_u64().unwrap() > 0, "{first}");
+    assert!(stamp_text(&sb).starts_with("backoff:"), "{}", stamp_text(&sb));
+
+    // A hybrid search is allowed to bypass that single backoff and pay for it.
+    let out = sb.verb("search", &["--query", "ledger", "--rerank", "off"]);
+    out.assert_code(0);
+    assert!(notes_of(&out.json()).iter().any(|n| n == "index_refresh:wiki:requested"), "{}", out.stdout);
+
+    wait_for_settled_stamp(&sb);
+    let status = sb.verb("status", &[]);
+    status.assert_code(0);
+    let collections = status.json()["collections"].as_array().unwrap().clone();
+    assert_eq!(collections[0]["vectors_pending"], 0, "the detached refresh embedded the backlog: {collections:?}");
+    assert!(stub.embedded() > 0, "the refresh really did call the provider");
+}
+
+#[test]
+fn a_held_sync_lock_reports_a_running_refresh_with_an_eta_and_spawns_nothing() {
+    let sb = Sandbox::build(
+        "bg-busy",
+        &notes(),
+        "[provider]\nkind = \"none\"\n[search]\nauto_sync_cooldown_secs = 0\n",
+    );
+    sb.index(&[]);
+
+    let holder = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(stamp_path(&sb))
+        .unwrap();
+    holder.try_lock().unwrap();
+    std::fs::write(stamp_path(&sb), format!("running:{}:30", now_ms())).unwrap();
+
+    let out = sb.verb("search", &["--query", "zymurgy"]);
+    out.assert_code(0);
+    let json = out.json();
+    assert!(!hit_paths(&json).is_empty(), "the current index still answers: {json}");
+    let notes = notes_of(&json);
+    assert!(
+        notes.iter().any(|n| n.starts_with("index_refresh:wiki:running:eta~")),
+        "{notes:?}"
+    );
+    assert!(!notes.iter().any(|n| n == "index_refresh:wiki:requested"), "{notes:?}");
+    assert_eq!(diag_events(&sb, "index_refresh_requested"), 0, "no child may be started");
+    assert_eq!(diag_events(&sb, "index_refresh_running"), 1);
+    drop(holder);
+}
+
+#[test]
+fn a_crashed_running_stamp_is_refreshed_at_once() {
+    // Default 60 s cooldown: only the crash-remnant rule can trigger a refresh.
+    let sb = Sandbox::offline("bg-crashed", &notes());
+    sb.index(&[]);
+    std::fs::write(stamp_path(&sb), format!("running:{}:900", now_ms())).unwrap();
+
+    let out = sb.verb("search", &["--query", "zymurgy"]);
+    out.assert_code(0);
+    let notes = notes_of(&out.json());
+    assert!(notes.iter().any(|n| n == "index_refresh:wiki:requested"), "{notes:?}");
+    wait_for_settled_stamp(&sb);
+}
+
+#[test]
+fn two_adjacent_searches_start_exactly_one_background_refresh() {
+    let sb = Sandbox::offline("bg-once", &notes());
+    sb.index(&[]);
+    age_the_stamp(&sb);
+    std::fs::write(
+        sb.root.join("vault/extra.md"),
+        "# Extra\n\nAn extra note about the extra ledger.\n",
+    )
+    .unwrap();
+
+    let first = sb.verb("search", &["--query", "extra ledger"]);
+    first.assert_code(0);
+    assert!(notes_of(&first.json()).iter().any(|n| n == "index_refresh:wiki:requested"));
+
+    // The second search either sees the child holding the lock, or a live
+    // `spawning:` stamp, or a clean stamp inside the cooldown. Never a second run.
+    let second = sb.verb("search", &["--query", "extra ledger"]);
+    second.assert_code(0);
+    assert!(
+        !notes_of(&second.json()).iter().any(|n| n == "index_refresh:wiki:requested"),
+        "{}",
+        second.stdout
+    );
+    assert_eq!(diag_events(&sb, "index_refresh_requested"), 1, "exactly one child");
+    wait_for_settled_stamp(&sb);
+}
+
+#[test]
+fn an_unbuilt_collection_or_a_missing_vault_is_reported_not_refreshed() {
+    let sb = Sandbox::offline("bg-skips", &notes());
+    // A second and third collection that are configured but unusable.
+    let cfg = std::fs::read_to_string(&sb.config).unwrap();
+    std::fs::write(
+        &sb.config,
+        format!(
+            "{cfg}\n[[collections]]\nname = \"ghost\"\npath = \"{}\"\ninclude_by_default = true\n\
+             [[collections]]\nname = \"gone\"\npath = \"{}\"\ninclude_by_default = true\n",
+            sb.root.join("ghost").display(),
+            sb.root.join("gone").display()
+        ),
+    )
+    .unwrap();
+    for name in ["ghost", "gone"] {
+        std::fs::create_dir_all(sb.root.join(name)).unwrap();
+        std::fs::write(sb.root.join(name).join("n.md"), "# N\n\na note\n").unwrap();
+    }
+    let built = sb.verb("index", &["--collections", "all"]);
+    built.assert_code(0);
+    assert_eq!(built.json()["reports"].as_array().unwrap().len(), 3, "{}", built.stdout);
+    std::fs::remove_file(sb.index_dir.join("collections/ghost.sqlite")).unwrap();
+    std::fs::remove_file(sb.index_dir.join("collections/ghost.sqlite.sync")).unwrap();
+    std::fs::remove_dir_all(sb.root.join("gone")).unwrap();
+    age_the_stamp(&sb);
+
+    let out = sb.verb("search", &["--query", "note", "--collections", "wiki,ghost,gone"]);
+    out.assert_code(0);
+    let notes = notes_of(&out.json());
+    assert!(notes.iter().any(|n| n == "index_refresh:ghost:skipped:not_built"), "{notes:?}");
+    assert!(notes.iter().any(|n| n == "index_refresh:gone:skipped:vault_missing"), "{notes:?}");
+    assert!(notes.iter().any(|n| n == "index_refresh:wiki:requested"), "{notes:?}");
+    assert!(!sb.index_dir.join("collections/ghost.sqlite.sync").exists(), "an unbuilt collection gets no lock file");
+    wait_for_settled_stamp(&sb);
+}
+
+#[test]
+fn a_lexical_search_refreshes_in_the_background_without_calling_the_provider() {
+    let stub = Stub::start();
+    let sb = Sandbox::build(
+        "bg-lexical",
+        &notes(),
+        &format!(
+            "[provider]\nkind = \"openai-compatible\"\nbase_url = \"{}\"\nmodel = \"stub-embed\"\n\
+             native_dims = 8\nbatch_size = 2\n[search]\nauto_sync_cooldown_secs = 0\n",
+            stub.url
+        ),
+    );
+    sb.index(&["--no-embed"]);
+    let before = stub.embedded();
+    std::fs::write(
+        sb.root.join("vault/lexical.md"),
+        "# Lexical\n\nA purely lexical note about the lexical beacon.\n",
+    )
+    .unwrap();
+
+    let out = sb.verb("search", &["--query", "lexical beacon", "--mode", "lexical"]);
+    out.assert_code(0);
+    assert!(notes_of(&out.json()).iter().any(|n| n == "index_refresh:wiki:requested"), "{}", out.stdout);
+
+    // `--mode lexical` passes `--no-embed` to the detached child: the keyword
+    // index is refreshed, and not one request reaches the provider.
+    wait_for_settled_stamp(&sb);
+    assert_eq!(stub.embedded(), before, "a lexical refresh must cost zero embeddings");
+    let found = sb.verb("search", &["--query", "lexical beacon", "--mode", "lexical"]);
+    found.assert_code(0);
+    assert_eq!(hit_paths(&found.json()), vec!["lexical.md".to_string()], "{}", found.stdout);
+}
+
+#[test]
+fn the_removed_auto_sync_budget_key_is_refused() {
+    let sb = Sandbox::build(
+        "bg-budget-key",
+        &notes(),
+        "[provider]\nkind = \"none\"\n[search]\nauto_sync_budget_ms = 3000\n",
+    );
+    let out = sb.verb("search", &["--query", "zymurgy"]);
+    out.assert_code(1);
+    assert!(out.error().contains("auto_sync_budget_ms"), "{}", out.stderr);
+}
+
+#[test]
+fn the_background_kill_switch_keeps_the_gate_silent_and_spawns_nothing() {
+    let sb = Sandbox::build(
+        "bg-killswitch",
+        &notes(),
+        "[provider]\nkind = \"none\"\n[search]\nauto_sync_cooldown_secs = 0\n",
+    );
+    sb.index(&[]);
+    std::fs::write(sb.root.join("vault/quiet.md"), "# Quiet\n\na quiet note\n").unwrap();
+    age_the_stamp(&sb);
+
+    let out = Command::new(env!("CARGO_BIN_EXE_keen"))
+        .args(["search", "--query", "quiet note"])
+        .current_dir(&sb.root)
+        .env("HOME", sb.root.join("home"))
+        .env("KEEN_CONFIG", &sb.config)
+        .env("KEEN_INDEX_DIR", &sb.index_dir)
+        .env("KEEN_NO_BG_SPAWN", "1")
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn keen");
+    assert_eq!(out.status.code(), Some(0));
+    let json: Value = serde_json::from_slice(&out.stdout).expect("stdout is JSON");
+    let notes = notes_of(&json);
+    assert!(
+        notes.iter().all(|n| !n.starts_with("index_refresh")),
+        "a switched-off gate must not add notes: {notes:?}"
+    );
+    assert_eq!(diag_events(&sb, "index_refresh_requested"), 0, "no child may be started");
+    // The stamp is still the stale one: nothing ran at all.
+    assert_eq!(stamp_text(&sb), "1");
+}
+#[test]
+fn doctor_reports_a_failed_background_refresh_and_clears_after_index() {
+    let sb = Sandbox::offline("doctor-diag", &notes());
     sb.index(&[]);
 
     // Initially clean: diagnostics check exists and is not degraded.
@@ -1056,29 +1441,15 @@ fn doctor_reports_lagging_diagnostics_after_partial_autosync_and_clears_after_in
     assert_eq!(diag["degraded"], false, "{diag}");
     assert_eq!(diag["lagging_collections"].as_array().unwrap().len(), 0);
 
-    // Search with 0ms auto_sync budget triggers auto_sync_partial and writes keen.log.
-    let search = sb.verb("search", &["--query", "zymurgy"]);
-    search.assert_code(0);
-    assert_eq!(search.stderr, "");
-    let sjson = search.json();
-    assert!(
-        sjson["notes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|n| n == "auto_sync:partial:wiki"),
-        "{sjson}"
-    );
-    assert!(
-        sjson["notes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|n| n.as_str().unwrap_or("").starts_with("auto_sync_reminder:")),
-        "{sjson}"
-    );
+    // A detached refresh that could not start is an issue, and the stamp it
+    // left behind is a `backoff:`: doctor must report the collection as lagging.
+    std::fs::write(
+        sb.index_dir.join("keen.log"),
+        "{\"ts\":\"2026-01-01T00:00:00Z\",\"ts_ms\":1,\"level\":\"error\",\"event\":\"index_refresh_error\",\"collection\":\"wiki\",\"detail\":\"boom\"}\n",
+    )
+    .unwrap();
+    std::fs::write(stamp_path(&sb), "backoff:2:spawn_failed").unwrap();
 
-    // Doctor now reports degraded=true with lagging_collections=["wiki"].
     let lag = sb.verb("doctor", &[]);
     lag.assert_code(0);
     assert_eq!(lag.stderr, "");
@@ -1092,13 +1463,13 @@ fn doctor_reports_lagging_diagnostics_after_partial_autosync_and_clears_after_in
         .unwrap();
     assert_eq!(diag["degraded"], true, "{diag}");
     assert_eq!(diag["lagging_collections"][0]["name"], "wiki", "{diag}");
-    assert_eq!(diag["counts_24h"]["auto_sync_partial"], 1, "{diag}");
+    assert_eq!(diag["counts_24h"]["index_refresh_error"], 0, "the forged line is older than 24h: {diag}");
     assert!(
         diag["detail"].as_str().unwrap().contains("keen index --collection wiki"),
         "{diag}"
     );
 
-    // Full `keen index` logs `index_complete`, clearing the lag back to degraded=false.
+    // Full `keen index` logs `index_complete` and stamps clean, clearing the lag.
     sb.index(&[]);
     let cleared = run_doctor_ok(&sb);
     let diag = cleared["checks"]
@@ -1112,23 +1483,228 @@ fn doctor_reports_lagging_diagnostics_after_partial_autosync_and_clears_after_in
 }
 
 #[test]
+fn a_background_refresh_names_the_collection_it_could_not_index() {
+    let sb = Sandbox::offline("bg-doc-error", &notes());
+    sb.index(&[]);
+    // Invalid UTF-8: it can be listed and stat'd, but never read as text, so
+    // the detached child records it without touching the healthy notes.
+    std::fs::write(sb.root.join("vault/broken.md"), [0xffu8, 0xfe, 0x00, 0x01]).unwrap();
+    age_the_stamp(&sb);
+
+    let out = sb.verb("search", &["--query", "zymurgy"]);
+    out.assert_code(0);
+    assert!(notes_of(&out.json()).iter().any(|n| n == "index_refresh:wiki:requested"), "{}", out.stdout);
+    wait_for_settled_stamp(&sb);
+
+    let stamp = stamp_text(&sb);
+    assert!(stamp.starts_with("backoff:") && stamp.ends_with(":error"), "{stamp}");
+
+    // The failure is logged per collection, not as one anonymous event.
+    let log = std::fs::read_to_string(sb.index_dir.join("keen.log")).unwrap_or_default();
+    let event = log
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|ev| ev["event"] == "index_refresh_error")
+        .unwrap_or_else(|| panic!("the failing collection never reached the log: {log}"));
+    assert_eq!(event["collection"], "wiki", "{event}");
+    assert_eq!(event["level"], "error", "{event}");
+    assert!(!event["detail"].as_str().unwrap_or_default().is_empty(), "{event}");
+
+    let lag = sb.verb("doctor", &[]);
+    lag.assert_code(0);
+    let diag = lag.json()["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["component"] == "diagnostics")
+        .unwrap()
+        .clone();
+    assert_eq!(diag["degraded"], true, "{diag}");
+    assert_eq!(diag["lagging_collections"][0]["name"], "wiki", "{diag}");
+    assert!(diag["counts_24h"]["index_refresh_error"].as_u64().unwrap() >= 1, "{diag}");
+
+    // Repairing the document and running a full index clears the lag.
+    std::fs::write(sb.root.join("vault/broken.md"), "# Broken\n\nnow readable again.\n").unwrap();
+    sb.index(&[]);
+    let cleared = sb.verb("doctor", &[]);
+    cleared.assert_code(0);
+    let diag = cleared.json()["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["component"] == "diagnostics")
+        .unwrap()
+        .clone();
+    assert_eq!(diag["degraded"], false, "{diag}");
+    assert_eq!(diag["lagging_collections"].as_array().unwrap().len(), 0, "{diag}");
+}
+
+#[test]
+fn an_explicit_auto_sync_false_stays_silent_under_default_full_blood() {
+    // `full_blood` defaults to true and forces every retrieval mechanism on;
+    // the background gate spawns processes, so an explicit `false` survives it.
+    let sb = Sandbox::build(
+        "bg-kill-switch",
+        &notes(),
+        "[provider]\nkind = \"none\"\n[search]\nauto_sync = false\n",
+    );
+    sb.index(&[]);
+    std::fs::write(sb.root.join("vault/extra.md"), "# Extra\n\nAn extra note about the extra ledger.\n").unwrap();
+    age_the_stamp(&sb);
+
+    let out = sb.verb("search", &["--query", "extra ledger"]);
+    out.assert_code(0);
+    let notes = notes_of(&out.json());
+    assert!(notes.iter().all(|n| !n.starts_with("index_refresh")), "a switched-off gate adds no notes: {notes:?}");
+    assert!(!notes.iter().any(|n| n == "full_blood_override:auto_sync"), "the kill switch is never reported as overridden: {notes:?}");
+    assert_eq!(diag_events(&sb, "index_refresh_requested"), 0, "no child may be detached");
+    assert_eq!(stamp_text(&sb), "1", "the stale stamp is left alone");
+}
+
+#[test]
+fn multi_collection_background_refresh_does_not_duplicate_when_first_is_slow() {
+    let stub = Stub::start_slow(std::time::Duration::from_millis(2500));
+    let sb = Sandbox::build("bg-batch", &[], "");
+    std::fs::write(
+        &sb.config,
+        format!(
+            "[provider]\nkind = \"openai-compatible\"\nbase_url = \"{}\"\nmodel = \"stub-embed\"\n\
+             native_dims = 8\nbatch_size = 1\n[search]\nauto_sync_cooldown_secs = 0\n\
+             [[collections]]\nname = \"big\"\npath = \"{}\"\ninclude_by_default = true\n\
+             [[collections]]\nname = \"small\"\npath = \"{}\"\nembed = false\ninclude_by_default = true\n",
+            stub.url,
+            sb.root.join("big").display(),
+            sb.root.join("small").display(),
+        ),
+    )
+    .unwrap();
+    // `big` embeds through a stub that answers late, so it stays busy for
+    // seconds; `small` never embeds at all.
+    let big_body: String = (0..3).map(|i| format!("## Section {i}\n\n{}\n", "ledger ".repeat(160))).collect();
+    std::fs::create_dir_all(sb.root.join("big")).unwrap();
+    std::fs::write(sb.root.join("big/n.md"), format!("# Big\n\n{big_body}")).unwrap();
+    std::fs::create_dir_all(sb.root.join("small")).unwrap();
+    std::fs::write(sb.root.join("small/n.md"), "# Small\n\nThe small ledger is reconciled monthly.\n").unwrap();
+
+    let built = sb.verb("index", &["--collections", "all", "--no-embed"]);
+    built.assert_code(0);
+    assert_eq!(built.json()["reports"].as_array().unwrap().len(), 2, "{}", built.stdout);
+    std::fs::write(stamp_path_of(&sb, "small"), "1").unwrap();
+    std::fs::write(sb.root.join("small/extra.md"), "# Extra\n\nAn extra small ledger note.\n").unwrap();
+
+    // One child is detached for both collections.
+    let completes_before = diag_events_for(&sb, "index_complete", "small");
+    let first = sb.verb("search", &["--query", "ledger", "--collections", "big,small"]);
+    first.assert_code(0);
+    let notes = notes_of(&first.json());
+    assert!(notes.iter().any(|n| n == "index_refresh:big:requested"), "{notes:?}");
+    assert!(notes.iter().any(|n| n == "index_refresh:small:requested"), "{notes:?}");
+
+    // Past the spawning window `small` is still owned: the batch pre-locked it,
+    // so no second refresh may be detached for it.
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+    let second = sb.verb("search", &["--query", "ledger", "--collections", "small", "--mode", "lexical"]);
+    second.assert_code(0);
+    let notes = notes_of(&second.json());
+    assert!(notes.iter().any(|n| n == "index_refresh:small:running"), "{notes:?}");
+    assert!(!notes.iter().any(|n| n == "index_refresh:small:requested"), "{notes:?}");
+
+    wait_for_settled_stamp_of(&sb, "small");
+    wait_for_settled_stamp_of(&sb, "big");
+    assert_eq!(diag_events_for(&sb, "index_refresh_requested", "small"), 1, "exactly one refresh for small");
+    assert_eq!(
+        diag_events_for(&sb, "index_complete", "small") - completes_before,
+        1,
+        "and that one refresh ran exactly once"
+    );
+}
+
+#[test]
+fn lexical_background_refresh_succeeds_even_with_missing_provider_key() {
+    let sb = Sandbox::build(
+        "bg-nokey",
+        &notes(),
+        "[provider]\nkind = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"stub-embed\"\n\
+         native_dims = 8\napi_key_file = \"/nonexistent/keen-test-key\"\n[search]\nauto_sync_cooldown_secs = 0\n",
+    );
+    // `--no-embed` builds the keyword index without ever reading the credential.
+    sb.index(&["--no-embed"]);
+    std::fs::write(
+        sb.root.join("vault/lexical.md"),
+        "# Lexical\n\nA purely lexical note about the lexical beacon.\n",
+    )
+    .unwrap();
+
+    let out = sb.verb("search", &["--query", "lexical beacon", "--mode", "lexical"]);
+    out.assert_code(0);
+    assert!(notes_of(&out.json()).iter().any(|n| n == "index_refresh:wiki:requested"), "{}", out.stdout);
+    wait_for_settled_stamp(&sb);
+    let stamp = stamp_text(&sb);
+    assert!(!stamp.ends_with(":error"), "the detached child must not fail on the missing key: {stamp}");
+
+    let found = sb.verb("search", &["--query", "lexical beacon", "--mode", "lexical"]);
+    found.assert_code(0);
+    assert_eq!(hit_paths(&found.json()), vec!["lexical.md".to_string()], "{}", found.stdout);
+}
+
+#[test]
+fn early_background_failure_sets_backoff_and_surfaces_in_doctor() {
+    let sb = Sandbox::build(
+        "bg-early-fail",
+        &notes(),
+        "[provider]\nkind = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"stub-embed\"\n\
+         native_dims = 8\napi_key_file = \"/nonexistent/keen-test-key\"\n",
+    );
+    // `--no-embed` builds without the credential and leaves the `embed_deferred`
+    // backoff a hybrid search is allowed to bypass.
+    sb.index(&["--no-embed"]);
+
+    let out = sb.verb("search", &["--query", "zymurgy"]);
+    out.assert_code(0);
+    assert!(notes_of(&out.json()).iter().any(|n| n == "index_refresh:wiki:requested"), "{}", out.stdout);
+
+    // The child dies in `Embedder::from_config`, before it ever takes a lock:
+    // its `spawning:` ghost becomes a real backoff, named in the log.
+    wait_for_settled_stamp(&sb);
+    let stamp = stamp_text(&sb);
+    assert!(stamp.starts_with("backoff:") && stamp.ends_with(":error"), "{stamp}");
+    let log = std::fs::read_to_string(sb.index_dir.join("keen.log")).unwrap_or_default();
+    let event = log
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|ev| ev["event"] == "index_refresh_error")
+        .unwrap_or_else(|| panic!("the early failure never reached the log: {log}"));
+    assert_eq!(event["collection"], "wiki", "{event}");
+
+    // The unreadable credential is a failing check of its own, so `doctor`
+    // exits 1 here; the report it prints is what matters.
+    let lag = sb.verb("doctor", &[]);
+    let diag = lag.json()["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["component"] == "diagnostics")
+        .unwrap()
+        .clone();
+    assert_eq!(diag["degraded"], true, "{diag}");
+    assert_eq!(diag["lagging_collections"][0]["name"], "wiki", "{diag}");
+}
+
+#[test]
 fn no_embed_with_pending_vectors_does_not_clear_diaglog_lag() {
     let stub = Stub::start();
     let owned = four_notes();
     let notes: Vec<(&str, &str)> = owned.iter().map(|(p, b)| (p.as_str(), b.as_str())).collect();
-    let sb = Sandbox::build(
-        "ops5-noembed",
-        &notes,
-        &format!(
-            "[provider]\nkind = \"openai-compatible\"\nbase_url = \"{}\"\nmodel = \"stub-embed\"\n\
-             native_dims = 8\nbatch_size = 2\n[search]\nauto_sync_budget_ms = 0\n",
-            stub.url
-        ),
-    );
+    let sb = Sandbox::with_stub("ops5-noembed", &notes, &stub.url);
     sb.index(&[]);
 
-    // Search with 0ms budget triggers auto_sync_partial lag in keen.log.
-    sb.verb("search", &["--query", "ledger", "--rerank", "off"]).assert_code(0);
+    // A refresh that failed leaves the collection lagging.
+    std::fs::write(
+        sb.index_dir.join("keen.log"),
+        "{\"ts\":\"2026-01-01T00:00:00Z\",\"ts_ms\":1,\"level\":\"error\",\"event\":\"index_refresh_error\",\"collection\":\"wiki\",\"detail\":\"boom\"}\n",
+    )
+    .unwrap();
+    std::fs::write(stamp_path(&sb), "backoff:2:spawn_failed").unwrap();
     let lag_doc = sb.verb("doctor", &[]);
     lag_doc.assert_code(0);
     let diag = lag_doc.json()["checks"]
@@ -1141,7 +1717,7 @@ fn no_embed_with_pending_vectors_does_not_clear_diaglog_lag() {
     assert_eq!(diag["degraded"], true, "{diag}");
 
     // Add a new note and run `keen index --no-embed`: pending_chunks > 0, so
-    // `index_complete` must NOT be emitted and diagnostics lag stays degraded.
+    // `index_complete` must NOT be emitted and the lag stays degraded.
     std::fs::write(
         sb.root.join("vault/extra.md"),
         "# Extra\n\nThe extra procedure describes how the extra ledger is reconciled.\n",
@@ -1149,6 +1725,7 @@ fn no_embed_with_pending_vectors_does_not_clear_diaglog_lag() {
     .unwrap();
     let no_embed = sb.index(&["--no-embed"]);
     assert!(no_embed["pending_chunks"].as_u64().unwrap() > 0, "{no_embed}");
+    assert!(stamp_text(&sb).starts_with("backoff:"), "a deferred backlog is a backoff, not a clean stamp");
 
     let still_lag = sb.verb("doctor", &[]);
     still_lag.assert_code(0);

@@ -11,9 +11,7 @@ use anyhow::{bail, Context, Result};
 use ignore::overrides::{Override, OverrideBuilder};
 use ignore::{WalkBuilder, WalkState};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
-use std::time::Instant;
+use std::sync::mpsc;
 
 use crate::config::Collection;
 
@@ -95,10 +93,6 @@ pub struct ScanReport {
     /// collection with no trace. The writer reports the count and the first few
     /// paths, so "my notes disappeared" has an answer.
     pub ignored: Vec<String>,
-    /// `true` when [`scan_report_budgeted`] stopped walking early due to
-    /// `deadline` expiring; `files` is incomplete and callers must not delete
-    /// vanished documents based on it.
-    pub truncated: bool,
 }
 
 /// Compile `exclude_globs` into a matcher that treats every entry as an
@@ -137,25 +131,12 @@ pub fn scan(root: &Path, opts: &ScanOptions) -> Vec<ScannedFile> {
 /// implementation sorted by `rel` as its last step as well, so the order is
 /// unchanged, and nothing downstream depends on traversal order: the parallel
 /// walk visits directories in whatever order the worker threads reach them.
-pub fn scan_report(root: &Path, opts: &ScanOptions) -> ScanReport {
-    scan_report_budgeted(root, opts, None)
-}
-
-/// Time-budgeted [`scan_report`] used by pre-query `auto_sync`.
 ///
-/// When `deadline` expires before or during the directory walk, `truncated` is
-/// set to `true` and post-walk passes (`ignored_markdown`, `keep_latest_releases`,
-/// sorting) are skipped so callers never treat an incomplete scan as deletions.
-pub fn scan_report_budgeted(
-    root: &Path,
-    opts: &ScanOptions,
-    deadline: Option<Instant>,
-) -> ScanReport {
+/// The walk is never truncated: a refresh that reports "nothing changed" must
+/// have seen the whole vault, otherwise a missing file would look like a
+/// deletion.
+pub fn scan_report(root: &Path, opts: &ScanOptions) -> ScanReport {
     let mut report = ScanReport::default();
-    if deadline.is_some_and(|d| Instant::now() >= d) {
-        report.truncated = true;
-        return report;
-    }
     // The old walker applied the SKIP_DIRS test to the root too, so a root that
     // is itself named e.g. `target` yielded nothing. Kept as is.
     if root.file_name().is_some_and(is_skip_dir_name) {
@@ -199,22 +180,9 @@ pub fn scan_report_budgeted(
         Warning(String),
     }
     let (tx, rx) = mpsc::channel();
-    let timed_out = Arc::new(AtomicBool::new(false));
     builder.build_parallel().run(|| {
         let tx = tx.clone();
-        let timed_out = Arc::clone(&timed_out);
-        let mut seen_entries = 0usize;
         Box::new(move |entry| {
-            if timed_out.load(Ordering::Relaxed) {
-                return WalkState::Quit;
-            }
-            seen_entries += 1;
-            if let Some(d) = deadline {
-                if seen_entries % 16 == 0 && Instant::now() >= d {
-                    timed_out.store(true, Ordering::Relaxed);
-                    return WalkState::Quit;
-                }
-            }
             let found = match entry {
                 // A directory entry carries the problems met while reading the
                 // ignore files in that directory.
@@ -234,11 +202,6 @@ pub fn scan_report_budgeted(
     });
     drop(tx);
 
-    if timed_out.load(Ordering::Relaxed) || deadline.is_some_and(|d| Instant::now() >= d) {
-        report.truncated = true;
-        return report;
-    }
-
     for found in rx {
         match found {
             Found::File(f) => report.files.push(f),
@@ -246,19 +209,11 @@ pub fn scan_report_budgeted(
         }
     }
 
-    if deadline.is_none() && opts.respect_ignore && has_ignore_file(root) {
+    if opts.respect_ignore && has_ignore_file(root) {
         report.ignored = ignored_markdown(root, opts, &report.files);
-    }
-    if deadline.is_some_and(|d| Instant::now() >= d) {
-        report.truncated = true;
-        return report;
     }
     if opts.latest_release_only {
         report.files = keep_latest_releases(report.files);
-    }
-    if deadline.is_some_and(|d| Instant::now() >= d) {
-        report.truncated = true;
-        return report;
     }
     report.files.sort_by(|a, b| a.rel.cmp(&b.rel));
     report.ignored.sort();
@@ -940,27 +895,4 @@ mod tests {
         }
     }
 
-    #[test]
-    fn scan_report_budgeted_expired_deadline_sets_truncated_and_skips_ignored() {
-        let root = tree(
-            "budget-trunc",
-            &[
-                (".gitignore", "ignored.md\n"),
-                ("ignored.md", "# Ignored\n"),
-                ("kept.md", "# Kept\n"),
-            ],
-        );
-        let past = Instant::now() - std::time::Duration::from_millis(1);
-        let truncated = scan_report_budgeted(&root, &ScanOptions::default(), Some(past));
-        assert!(truncated.truncated);
-        assert!(truncated.files.is_empty());
-        assert!(truncated.ignored.is_empty());
-
-        let future = Instant::now() + std::time::Duration::from_secs(5);
-        let bounded = scan_report_budgeted(&root, &ScanOptions::default(), Some(future));
-        assert!(!bounded.truncated);
-        assert_eq!(rels(&bounded.files), ["kept.md"]);
-        // Budgeted auto_sync walk skips the second ignored_markdown pass.
-        assert!(bounded.ignored.is_empty());
-    }
 }

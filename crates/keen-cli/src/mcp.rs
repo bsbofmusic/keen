@@ -25,7 +25,7 @@ use rmcp::{tool, tool_handler, tool_router, ServerHandler, ServiceExt};
 use serde::de::{DeserializeOwned, Deserializer, Error as _};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 // `main` forwards everything after the verb unparsed.
@@ -51,7 +51,7 @@ pub fn serve(argv: &[String]) -> Result<()> {
     // unbounded number of SQLite connections and embedding requests.
     let runtime = tokio::runtime::Builder::new_current_thread().max_blocking_threads(8).enable_all().build()?;
     runtime.block_on(async {
-        let service = match Keen::new(cfg, index_dir).serve(stdio()).await {
+        let service = match Keen::new(cfg, index_dir, config_path).serve(stdio()).await {
             Ok(service) => service,
             // stdin closed before the handshake finished: no client, nothing to serve.
             Err(ServerInitializeError::ConnectionClosed(_)) => return Ok(()),
@@ -66,6 +66,9 @@ pub fn serve(argv: &[String]) -> Result<()> {
 struct Keen {
     cfg: Arc<Config>,
     index_dir: Arc<PathBuf>,
+    /// The config this session loaded. `keen_search` hands it to the detached
+    /// refresh so the child indexes exactly the collections that were searched.
+    config_path: Arc<PathBuf>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -74,14 +77,22 @@ struct Keen {
     name = "keen",
     instructions = "Read-only hybrid retrieval over the Markdown vault. \
      Use keen_search to find passages, keen_get to read them, keen_metadata to \
-     discover filterable fields. All tools are read-only; indexing is a CLI action."
+     discover filterable fields. No tool writes the vault and no tool indexes \
+     synchronously: keen_search answers from the current index immediately and \
+     may start one detached `keen index --background` refresh, which is reported \
+     in the `notes` of the response."
 )]
 impl ServerHandler for Keen {}
 
 #[tool_router]
 impl Keen {
-    fn new(cfg: Config, index_dir: PathBuf) -> Self {
-        Self { cfg: Arc::new(cfg), index_dir: Arc::new(index_dir), tool_router: Self::tool_router() }
+    fn new(cfg: Config, index_dir: PathBuf, config_path: PathBuf) -> Self {
+        Self {
+            cfg: Arc::new(cfg),
+            index_dir: Arc::new(index_dir),
+            config_path: Arc::new(config_path),
+            tool_router: Self::tool_router(),
+        }
     }
 
     /// Run `f` off the async thread (SQLite and the embedding HTTP call block)
@@ -96,10 +107,11 @@ impl Keen {
     /// never looks like an empty result.
     async fn blocking<F>(&self, f: F) -> CallToolResult
     where
-        F: FnOnce(&Config, &PathBuf) -> Result<Value> + Send + 'static,
+        F: FnOnce(&Config, &PathBuf, &PathBuf) -> Result<Value> + Send + 'static,
     {
-        let (cfg, index_dir) = (self.cfg.clone(), self.index_dir.clone());
-        let outcome = tokio::task::spawn_blocking(move || f(&cfg, &index_dir))
+        let (cfg, index_dir, config_path) =
+            (self.cfg.clone(), self.index_dir.clone(), self.config_path.clone());
+        let outcome = tokio::task::spawn_blocking(move || f(&cfg, &index_dir, &config_path))
             .await
             .map_err(|e| anyhow!("tool task failed: {e}"))
             .and_then(|r| r);
@@ -111,12 +123,12 @@ impl Keen {
 
     #[tool(
         name = "keen_search",
-        description = "Read-only hybrid retrieval over the Markdown memory vault (BM25F + optional vector + optional rerank). Returns ranked passages with path, heading, line range, score breakdown and a snippet. Never writes anything.",
+        description = "Read-only hybrid retrieval over the Markdown memory vault (BM25F + optional vector + optional rerank). Returns ranked passages with path, heading, line range, score breakdown and a snippet, answered immediately from the current index. It never writes the vault and never indexes synchronously; it may start one detached `keen index --background` refresh, reported in `notes` as `index_refresh:<collection>:...` plus one `index_refresh_reminder`.",
         input_schema = input_schema::<SearchArgs>(),
         annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true)
     )]
     async fn keen_search(&self, args: JsonObject) -> CallToolResult {
-        self.blocking(move |cfg, index_dir| search(cfg, index_dir, parse(args)?)).await
+        self.blocking(move |cfg, index_dir, config_path| search(cfg, index_dir, config_path, parse(args)?)).await
     }
 
     #[tool(
@@ -126,7 +138,7 @@ impl Keen {
         annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true)
     )]
     async fn keen_get(&self, args: JsonObject) -> CallToolResult {
-        self.blocking(move |cfg, index_dir| get(cfg, index_dir, parse(args)?)).await
+        self.blocking(move |cfg, index_dir, _| get(cfg, index_dir, parse(args)?)).await
     }
 
     #[tool(
@@ -135,7 +147,7 @@ impl Keen {
         annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true)
     )]
     async fn keen_status(&self) -> CallToolResult {
-        self.blocking(status).await
+        self.blocking(|cfg, index_dir, _| status(cfg, index_dir)).await
     }
 
     #[tool(
@@ -144,7 +156,7 @@ impl Keen {
         annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true)
     )]
     async fn keen_doctor(&self) -> CallToolResult {
-        self.blocking(doctor).await
+        self.blocking(|cfg, index_dir, _| doctor(cfg, index_dir)).await
     }
 
     #[tool(
@@ -154,7 +166,7 @@ impl Keen {
         annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true)
     )]
     async fn keen_metadata(&self, args: JsonObject) -> CallToolResult {
-        self.blocking(move |cfg, index_dir| metadata(cfg, index_dir, parse(args)?)).await
+        self.blocking(move |cfg, index_dir, _| metadata(cfg, index_dir, parse(args)?)).await
     }
 }
 
@@ -317,7 +329,7 @@ fn collection_names(given: [Option<Collections>; 2]) -> Vec<String> {
     out
 }
 
-fn search(cfg: &Config, index_dir: &PathBuf, a: SearchArgs) -> Result<Value> {
+fn search(cfg: &Config, index_dir: &Path, config_path: &Path, a: SearchArgs) -> Result<Value> {
     let query = a.query.unwrap_or_default();
     if query.trim().is_empty() {
         return Err(bad("query is required"));
@@ -334,7 +346,8 @@ fn search(cfg: &Config, index_dir: &PathBuf, a: SearchArgs) -> Result<Value> {
         return Err(bad("mode `lexical` cannot be combined with rerank = true"));
     }
     helpers::validate_search(limit, context_chunks, min_score, &lex_hints).map_err(|e| bad(format!("{e:#}")))?;
-    let response = Engine::new(cfg, index_dir.clone()).search(&SearchRequest {
+    let response = Engine::with_config_path(cfg, index_dir.to_path_buf(), config_path.to_path_buf())
+        .search(&SearchRequest {
         query: &query,
         collections: collection_names([a.collections, a.collection]),
         limit,
@@ -350,7 +363,7 @@ fn search(cfg: &Config, index_dir: &PathBuf, a: SearchArgs) -> Result<Value> {
     Ok(serde_json::to_value(&response)?)
 }
 
-fn get(cfg: &Config, index_dir: &PathBuf, a: GetArgs) -> Result<Value> {
+fn get(cfg: &Config, index_dir: &Path, a: GetArgs) -> Result<Value> {
     let path = a.path.as_deref().filter(|p| !p.trim().is_empty());
     let ids = helpers::validate_get(a.ids.unwrap_or_default(), path, a.from_line, a.max_lines)
         .map_err(|e| bad(format!("{e:#}")))?;
@@ -361,17 +374,17 @@ fn get(cfg: &Config, index_dir: &PathBuf, a: GetArgs) -> Result<Value> {
 /// Same payload as `keen status`: the CLI and the MCP tool are one report, so a
 /// capability that is off or degraded cannot look healthy to one caller and
 /// broken to the other.
-fn status(cfg: &Config, index_dir: &PathBuf) -> Result<Value> {
+fn status(cfg: &Config, index_dir: &Path) -> Result<Value> {
     Ok(helpers::status_report(cfg, index_dir))
 }
 
-fn doctor(cfg: &Config, index_dir: &PathBuf) -> Result<Value> {
+fn doctor(cfg: &Config, index_dir: &Path) -> Result<Value> {
     let checks = helpers::doctor_checks(cfg, index_dir);
     let (payload, _, _) = helpers::doctor_verdict(checks, None);
     Ok(payload)
 }
 
-fn metadata(cfg: &Config, index_dir: &PathBuf, a: MetadataArgs) -> Result<Value> {
+fn metadata(cfg: &Config, index_dir: &Path, a: MetadataArgs) -> Result<Value> {
     let collection = a.collection.filter(|c| !c.trim().is_empty()).ok_or_else(|| bad("collection is required"))?;
     helpers::metadata(cfg, index_dir, &json!({ "collection": collection, "key": a.key }))
 }
@@ -426,6 +439,10 @@ mod tests {
         let cfg = Config::default();
         let dir = PathBuf::new();
         assert_eq!(e(metadata(&cfg, &dir, parse(args(json!({}))).unwrap())), "invalid params: collection is required");
-        assert_eq!(e(search(&cfg, &dir, parse(args(json!({ "query": " " }))).unwrap())), "invalid params: query is required");
+        let config_path = PathBuf::from("config.toml");
+        assert_eq!(
+            e(search(&cfg, &dir, &config_path, parse(args(json!({ "query": " " }))).unwrap())),
+            "invalid params: query is required"
+        );
     }
 }

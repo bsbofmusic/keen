@@ -163,18 +163,6 @@ impl Embedder {
         self.embed_raw(texts, self.timeout, 3)
     }
 
-    /// Embed documents with an explicit per-request timeout and attempt count
-    /// (used by time-budgeted pre-query `auto_sync` so it never overruns its
-    /// latency budget).
-    pub fn embed_documents_bounded(
-        &self,
-        texts: &[String],
-        timeout: std::time::Duration,
-        attempts: u32,
-    ) -> Result<Vec<Vec<f32>>> {
-        self.embed_raw(texts, timeout, attempts)
-    }
-
     /// Embed one query with the optional instruction prefix.
     ///
     /// One attempt, bounded by `query_timeout_secs`: a failed query embedding

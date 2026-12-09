@@ -467,7 +467,7 @@ mod tests {
     fn filters_narrow_real_queries() {
         use crate::chunk::ChunkOptions;
         use crate::scan::ScanOptions;
-        use crate::writer::{index_collection, IndexPlan};
+        use crate::writer::{index_collection, IndexMode, IndexPlan};
         let root = std::env::temp_dir().join(format!("keen-filter-e2e-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let vault = root.join("v");
@@ -495,7 +495,7 @@ mod tests {
             provider_id: "none",
             model_id: "",
             embed: None,
-        })
+        }, IndexMode::Manual)
         .unwrap();
         let conn = crate::schema::open_ro(&db).unwrap();
         let paths = |f: &str| -> Vec<String> {

@@ -29,7 +29,7 @@ use rusqlite::types::Value;
 use rusqlite::Connection;
 use serde::Serialize;
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::Path;
 
 /// Hits the pool run asks for. When search reports more fused candidates than
 /// this, the pool run is repeated with the reported count, so it is never
@@ -75,8 +75,8 @@ pub struct MissRequest<'a> {
 /// Run the trace. A miss is an answer, not an error; errors are reserved for
 /// requests search itself would reject (unknown collection, invalid filter)
 /// and for a filter that fails to evaluate.
-pub fn analyze(cfg: &Config, index_dir: &PathBuf, req: &MissRequest<'_>) -> Result<MissReport> {
-    let engine = Engine::new(cfg, index_dir.clone());
+pub fn analyze(cfg: &Config, index_dir: &Path, req: &MissRequest<'_>) -> Result<MissReport> {
+    let engine = Engine::new(cfg, index_dir.to_path_buf());
     let names = engine.resolve_collections(&req.collections)?;
     let compiled = filter::compile(req.filter.as_deref().unwrap_or(""), "c")?;
     let real_sw = crate::switches::Switches::resolve(cfg, None, crate::switches::Mode::Hybrid);
@@ -186,7 +186,7 @@ pub fn analyze(cfg: &Config, index_dir: &PathBuf, req: &MissRequest<'_>) -> Resu
     pool_cfg.search.dedup_adjacent = false;
     pool_cfg.search.mmr = false;
     pool_cfg.search.mmr_lambda = 1.0;
-    let pool_engine = Engine::new(&pool_cfg, index_dir.clone());
+    let pool_engine = Engine::new(&pool_cfg, index_dir.to_path_buf());
     let mut pool = pool_engine.search_no_sync(&search_request(req, &names, POOL_LIMIT, 0.0))?;
     let fused = pool.routing.as_ref().map_or(0, |r| r.candidates);
     if fused > POOL_LIMIT && fused > pool.hits.len() {
@@ -375,7 +375,7 @@ pub fn analyze(cfg: &Config, index_dir: &PathBuf, req: &MissRequest<'_>) -> Resu
     let uncut: &SearchResponse = if real_sw.autocut {
         let mut uncut_cfg = materialize_switches(cfg, &real_sw);
         uncut_cfg.search.autocut_enabled = false;
-        uncut_run = Engine::new(&uncut_cfg, index_dir.clone())
+        uncut_run = Engine::new(&uncut_cfg, index_dir.to_path_buf())
             .search_no_sync(&search_request(req, &names, cfg.search.limit, floor))?;
         &uncut_run
     } else {
@@ -577,8 +577,9 @@ mod tests {
     use super::*;
     use crate::chunk::ChunkOptions;
     use crate::scan::ScanOptions;
-    use crate::writer::{index_collection, IndexPlan};
+    use crate::writer::{index_collection, IndexMode, IndexPlan};
     use std::fs;
+    use std::path::PathBuf;
 
     const QUERY: &str = "现金流";
     const MATCHING: &[&str] = &["a.md", "m1.md", "m2.md", "m3.md", "m4.md"];
@@ -617,7 +618,7 @@ mod tests {
             provider_id: "none",
             model_id: "",
             embed: None,
-        })
+        }, IndexMode::Manual)
         .unwrap();
         (root, idx, vault)
     }
@@ -639,7 +640,7 @@ include_by_default = true
         .unwrap()
     }
 
-    fn miss(cfg: &Config, idx: &PathBuf, path: &str, filter: Option<&str>) -> Result<MissReport> {
+    fn miss(cfg: &Config, idx: &Path, path: &str, filter: Option<&str>) -> Result<MissReport> {
         analyze(
             cfg,
             idx,
@@ -653,8 +654,8 @@ include_by_default = true
     }
 
     /// What a plain configured search returns, independently of `analyze`.
-    fn search_returns(cfg: &Config, idx: &PathBuf, path: &str, filter: Option<&str>) -> bool {
-        let r = Engine::new(cfg, idx.clone())
+    fn search_returns(cfg: &Config, idx: &Path, path: &str, filter: Option<&str>) -> bool {
+        let r = Engine::new(cfg, idx.to_path_buf())
             .search(&SearchRequest {
                 query: QUERY,
                 collections: Vec::new(),

@@ -51,7 +51,7 @@ pub fn rrf(input: &RrfInput) -> Vec<FusedCandidate> {
         let top_bonus = TOP1_BONUS_UNITS / (RRF_K + 1.0);
         let near_bonus = TOP2_BONUS_UNITS / (RRF_K + 1.0);
         for (cid, rank) in list {
-            let contrib = weight / (RRF_K + rank.clone() as f32);
+            let contrib = weight / (RRF_K + *rank as f32);
             let bonus = match rank {
                 1 => top_bonus,
                 2 | 3 => near_bonus,
@@ -246,7 +246,7 @@ mod tests {
     #[test]
     fn finalize_stays_in_unit_interval() {
         let (s, b) = finalize(0.55, -9.0, 0.9, 0.9, 0.25, 0.03);
-        assert!(s <= 1.0 && s >= 0.0, "{s}");
+        assert!((0.0..=1.0).contains(&s), "{s}");
         assert_eq!(b.final_score, s);
     }
 }

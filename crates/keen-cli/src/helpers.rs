@@ -209,11 +209,11 @@ pub fn doctor_checks(cfg: &Config, index_dir: &Path) -> Vec<Value> {
     });
     let mut diag_detail = if !diag_degraded {
         format!(
-            "clean (log_bytes={}, 24h: partial={} locked={} error={} slow={})",
+            "clean (log_bytes={}, 24h: requested={} running={} error={} slow={})",
             summary.log_bytes,
-            summary.counts_24h.auto_sync_partial,
-            summary.counts_24h.auto_sync_locked,
-            summary.counts_24h.auto_sync_error,
+            summary.counts_24h.index_refresh_requested,
+            summary.counts_24h.index_refresh_running,
+            summary.counts_24h.index_refresh_error,
             summary.counts_24h.slow_search,
         )
     } else {
@@ -225,11 +225,7 @@ pub fn doctor_checks(cfg: &Config, index_dir: &Path) -> Vec<Value> {
                 if !fix_names.contains(&l.name.as_str()) {
                     fix_names.push(&l.name);
                 }
-                match (&l.phase, l.remaining_est) {
-                    (Some(p), Some(r)) => format!("{}({}:{p}, rem~{r})", l.name, l.event),
-                    (Some(p), None) => format!("{}({}:{p})", l.name, l.event),
-                    _ => format!("{}({})", l.name, l.event),
-                }
+                format!("{}({})", l.name, l.event)
             })
             .collect();
         let cmd = if fix_names.len() == 1 {
@@ -330,7 +326,7 @@ fn names(cs: &[&keen_core::config::Collection]) -> String {
 /// file in its context window.
 pub fn get_windowed(
     cfg: &Config,
-    index_dir: &PathBuf,
+    index_dir: &Path,
     ids: Vec<String>,
     path: Option<&str>,
     from_line: Option<usize>,
@@ -438,7 +434,7 @@ fn find_document<'c>(
 /// Fetch indexed chunk text by ids or by path.
 pub fn get(
     cfg: &Config,
-    index_dir: &PathBuf,
+    index_dir: &Path,
     ids: Vec<String>,
     path: Option<&str>,
     collections: &[String],
@@ -485,7 +481,8 @@ pub fn get(
         )?;
         for id in &ids {
             use rusqlite::OptionalExtension;
-            let row: Option<(String, Option<String>, Option<String>, i64, i64, String)> = stmt
+            type GetRow = (String, Option<String>, Option<String>, i64, i64, String);
+            let row: Option<GetRow> = stmt
                 .query_row([id.as_str()], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
                 })
@@ -520,13 +517,13 @@ pub fn get(
 /// List frontmatter keys and their most common values in a collection.
 /// Counts are documents, not chunks: every chunk of a note carries the same
 /// `meta_json`, so counting rows made long notes look like many notes.
-pub fn metadata(cfg: &Config, index_dir: &PathBuf, args: &Value) -> Result<Value> {
+pub fn metadata(cfg: &Config, index_dir: &Path, args: &Value) -> Result<Value> {
     let name = args.get("collection").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
     if name.is_empty() {
         bail!("collection is required");
     }
     let only_key = args.get("key").and_then(|v| v.as_str());
-    Engine::new(cfg, index_dir.clone()).resolve_collections(&[name.to_string()])?;
+    Engine::new(cfg, index_dir.to_path_buf()).resolve_collections(&[name.to_string()])?;
     let db = db_path(index_dir, name);
     if !db.exists() {
         bail!("collection `{name}` is not built: run keen index --collection {name}");
@@ -595,7 +592,7 @@ pub fn metadata(cfg: &Config, index_dir: &PathBuf, args: &Value) -> Result<Value
 pub(crate) mod testutil {
     use keen_core::chunk::ChunkOptions;
     use keen_core::config::Config;
-    use keen_core::writer::{index_collection, IndexPlan};
+    use keen_core::writer::{index_collection, IndexMode, IndexPlan};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -668,7 +665,7 @@ pub(crate) mod testutil {
             model_id: "",
             embed: None,
         };
-        let r = index_collection(&plan).unwrap();
+        let r = index_collection(&plan, IndexMode::Manual).unwrap();
         assert_eq!(r.errors, 0, "{:?}", r.first_error);
     }
 }

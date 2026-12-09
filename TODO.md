@@ -119,6 +119,17 @@ exit 1 with the accepted list" cheap to enforce.
 | Bidirectional synonym groups (`[synonyms]`) | DONE | `search::v030_mechanisms` expansion + off toggle; single damped `lex`-hint channel |
 | Weekly Dependabot + PR CI | DONE | `.github/dependabot.yml` (grouped cargo minor/patch + github-actions, limit 5) + `.github/workflows/ci.yml` |
 
+## v0.4.0 (O(1) foreground gate + detached background index refresh)
+
+| area | status | evidence |
+|---|---|---|
+| O(1) gate replaces in-process `auto_sync` | DONE | `autosync::tests` (stamp round-trip, cooldown self-heal, not_built / vault_missing, backoff + `embed_deferred` bypass, crash-remnant `running:`, held lock with ETA, live/dead `spawning:`, spawn-failure rollback); the query never opens a collection database or walks the vault |
+| One detached `keen index --background` child | DONE | `cli_binary::search_answers_from_the_current_index_and_detaches_one_refresh`, `two_adjacent_searches_start_exactly_one_background_refresh`, `a_held_sync_lock_reports_a_running_refresh_with_an_eta_and_spawns_nothing`, `a_crashed_running_stamp_is_refreshed_at_once`, `an_unbuilt_collection_or_a_missing_vault_is_reported_not_refreshed`; `mcp_stdio::mcp_search_detaches_one_background_refresh_and_keeps_stdio_clean` (zero stdout/stderr pollution, zero zombies after the next gate call) |
+| `--mode lexical` refresh costs nothing | DONE | `cli_binary::a_lexical_search_refreshes_in_the_background_without_calling_the_provider` (child gets `--no-embed`, stub sees zero requests); `cli_binary::a_hybrid_search_pays_the_deferred_backlog_in_the_background` (the one backoff a hybrid search may bypass, paid by the detached child, `vectors_pending` back to 0) |
+| Stamp protocol + `prune` guard | DONE | `writer::background_refresh_tests` (clean stamp + `sync_last_secs`, busy collection skipped without a stamp, `backoff:error` / `embed_limit` / `embed_deferred`); `search` orphan pruning skips a collection whose sync lock is held |
+| Silent when switched off | DONE | `autosync::tests::a_disabled_switch_is_silent_and_never_opens_the_lock`, `cli_binary::the_background_kill_switch_keeps_the_gate_silent_and_spawns_nothing`, `mcp_stdio::mcp_search_stays_silent_when_the_background_kill_switch_is_set` |
+| `auto_sync_budget_ms` removed | DONE | `config::tests::the_removed_auto_sync_budget_key_is_rejected`, `cli_binary::the_removed_auto_sync_budget_key_is_refused` (exit 1) |
+
 ## v0.3.1 (auto_sync, targeted `--path [--force]`, structural embed guards, elegance convergence)
 
 | area | status | evidence |

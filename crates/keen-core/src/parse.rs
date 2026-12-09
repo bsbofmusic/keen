@@ -968,7 +968,7 @@ mod tests {
             out
         };
         let take = |v: &mut Pairs, pred: &dyn Fn(&(String, String)) -> bool| -> Option<(String, String)> {
-            v.iter().position(|p| pred(p)).map(|i| v.remove(i))
+            v.iter().position(pred).map(|i| v.remove(i))
         };
 
         let mut classes: BTreeMap<&str, (usize, Vec<String>)> = BTreeMap::new();

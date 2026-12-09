@@ -283,13 +283,13 @@ pub fn global(cfg: &Config) -> Vec<Mechanism> {
         enabled: sw.auto_sync,
         value: if sw.auto_sync {
             format!(
-                "cooldown={}s, budget={}ms (non-blocking lock)",
-                cfg.search.auto_sync_cooldown_secs, cfg.search.auto_sync_budget_ms
+                "cooldown={}s, mode=detached-background, lock=nonblocking",
+                cfg.search.auto_sync_cooldown_secs
             )
         } else {
             "off".into()
         },
-        note: "throttled pre-query incremental catch-up inside the search process; strictly read-only on the vault and silent on stdout".into(),
+        note: "O(1) pre-query gate that detaches one `keen index --background` child (setsid, null stdio); strictly read-only on the vault and silent on stdout".into(),
     });
 
     // --- model / corpus dependent layer --------------------------------

@@ -1,9 +1,9 @@
 //! Bounded, lock-free-on-contention JSONL diagnostic log (`<index_dir>/keen.log`).
 //!
-//! Records structured operational anomalies (`auto_sync_partial`,
-//! `auto_sync_locked`, `auto_sync_error`, `auto_sync_skipped`, `slow_search`)
-//! and full-build completions (`index_complete`) without ever blocking searches
-//! or printing to stdout/stderr.
+//! Records structured operational anomalies (`index_refresh_requested`,
+//! `index_refresh_running`, `index_refresh_error`, `slow_search`) and full-build
+//! completions (`index_complete`) without ever blocking searches or printing to
+//! stdout/stderr.
 //!
 //! Disk footprint is strictly capped by single-backup rotation:
 //! - Active log: `keen.log` up to [`MAX_LOG_BYTES`] (1 MiB)
@@ -35,13 +35,7 @@ pub struct LogEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub collection: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub phase: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub budget_ms: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub remaining_est: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }
@@ -57,10 +51,7 @@ impl LogEvent {
             level: level.into(),
             event: event.into(),
             collection: None,
-            phase: None,
             elapsed_ms: None,
-            budget_ms: None,
-            remaining_est: None,
             detail: None,
         }
     }
@@ -70,23 +61,8 @@ impl LogEvent {
         self
     }
 
-    pub fn with_phase(mut self, phase: impl Into<String>) -> Self {
-        self.phase = Some(phase.into());
-        self
-    }
-
     pub fn with_elapsed_ms(mut self, elapsed_ms: u64) -> Self {
         self.elapsed_ms = Some(elapsed_ms);
-        self
-    }
-
-    pub fn with_budget_ms(mut self, budget_ms: u64) -> Self {
-        self.budget_ms = Some(budget_ms);
-        self
-    }
-
-    pub fn with_remaining_est(mut self, remaining_est: usize) -> Self {
-        self.remaining_est = Some(remaining_est);
         self
     }
 
@@ -98,9 +74,9 @@ impl LogEvent {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct Counts24h {
-    pub auto_sync_partial: usize,
-    pub auto_sync_locked: usize,
-    pub auto_sync_error: usize,
+    pub index_refresh_requested: usize,
+    pub index_refresh_running: usize,
+    pub index_refresh_error: usize,
     pub slow_search: usize,
 }
 
@@ -108,11 +84,7 @@ pub struct Counts24h {
 pub struct LaggingCollection {
     pub name: String,
     pub event: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub phase: Option<String>,
     pub ts: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub remaining_est: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }
@@ -258,7 +230,7 @@ fn same_file_identity(_fmeta: &fs::Metadata, path: &Path) -> bool {
 fn encode_event_line(mut event: LogEvent) -> std::io::Result<String> {
     let mut s = serde_json::to_string(&event)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    if s.len() + 1 <= MAX_LINE_BYTES {
+    if s.len() < MAX_LINE_BYTES {
         s.push('\n');
         return Ok(s);
     }
@@ -272,7 +244,7 @@ fn encode_event_line(mut event: LogEvent) -> std::io::Result<String> {
             event.detail = Some(truncated);
             s = serde_json::to_string(&event)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            if s.len() + 1 <= MAX_LINE_BYTES {
+            if s.len() < MAX_LINE_BYTES {
                 s.push('\n');
                 return Ok(s);
             }
@@ -290,7 +262,6 @@ fn encode_event_line(mut event: LogEvent) -> std::io::Result<String> {
     }
 
     if s.len() + 1 > MAX_LINE_BYTES {
-        event.phase = None;
         event.collection = event.collection.map(|c| floor_char_slice(&c, 64).to_string());
         s = serde_json::to_string(&event)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -356,9 +327,9 @@ pub fn summarize(index_dir: &Path, collections: &[String]) -> DiagSummary {
     for ev in &events {
         if ev.ts_ms >= cutoff_ms {
             match ev.event.as_str() {
-                "auto_sync_partial" => counts_24h.auto_sync_partial += 1,
-                "auto_sync_locked" => counts_24h.auto_sync_locked += 1,
-                "auto_sync_error" => counts_24h.auto_sync_error += 1,
+                "index_refresh_requested" => counts_24h.index_refresh_requested += 1,
+                "index_refresh_running" => counts_24h.index_refresh_running += 1,
+                "index_refresh_error" => counts_24h.index_refresh_error += 1,
                 "slow_search" => counts_24h.slow_search += 1,
                 _ => {}
             }
@@ -377,29 +348,37 @@ pub fn summarize(index_dir: &Path, collections: &[String]) -> DiagSummary {
         let mut last_issue: Option<(usize, &LogEvent)> = None;
         let mut last_complete: Option<(usize, &LogEvent)> = None;
         for (idx, ev) in events.iter().enumerate() {
-            if ev.collection.as_deref() != Some(c.as_str()) {
+            let mine = ev.collection.as_deref() == Some(c.as_str());
+            // A detached child that died before it named a collection still
+            // failed every collection it was sent for.
+            let applies = mine
+                || (ev.event == "index_refresh_error"
+                    && (ev.collection.is_none() || ev.collection.as_deref() == Some("all")));
+            if !applies {
                 continue;
             }
             match ev.event.as_str() {
-                "auto_sync_partial" | "auto_sync_error" => last_issue = Some((idx, ev)),
-                "index_complete" => last_complete = Some((idx, ev)),
+                "index_refresh_error" => last_issue = Some((idx, ev)),
+                "index_complete" if mine => last_complete = Some((idx, ev)),
                 _ => {}
             }
         }
         if let Some((issue_idx, issue)) = last_issue {
             let resolved_by_index = last_complete.is_some_and(|(comp_idx, _)| comp_idx > issue_idx);
             let sync_stamp_path = crate::autosync::lock_path(index_dir, c);
+            // Only a clean stamp resolves the lag: `running:`, `spawning:` and
+            // `backoff:` all say the collection is still not caught up.
             let resolved_by_sync = fs::read_to_string(&sync_stamp_path)
                 .ok()
-                .and_then(|s| s.trim().parse::<u128>().ok())
-                .is_some_and(|ts| ts > u128::from(issue.ts_ms));
+                .and_then(|s| crate::autosync::parse_stamp(&s))
+                .is_some_and(|stamp| {
+                    matches!(stamp, crate::autosync::SyncStamp::Clean(ts) if ts > u128::from(issue.ts_ms))
+                });
             if !resolved_by_index && !resolved_by_sync {
                 lagging_collections.push(LaggingCollection {
                     name: c.clone(),
                     event: issue.event.clone(),
-                    phase: issue.phase.clone(),
                     ts: issue.ts.clone(),
-                    remaining_est: issue.remaining_est,
                     detail: issue.detail.clone(),
                 });
             }
@@ -413,6 +392,30 @@ pub fn summarize(index_dir: &Path, collections: &[String]) -> DiagSummary {
                 large_wals.push(LargeWal {
                     collection: c.clone(),
                     bytes: meta.len(),
+                });
+            }
+        }
+    }
+
+    // With no collection configured there is nothing to attribute the failure
+    // to, so an unresolved anonymous error is reported as `all`.
+    if collections.is_empty() {
+        let mut last_issue: Option<(usize, &LogEvent)> = None;
+        let mut last_complete: Option<usize> = None;
+        for (idx, ev) in events.iter().enumerate() {
+            match ev.event.as_str() {
+                "index_refresh_error" if ev.collection.is_none() => last_issue = Some((idx, ev)),
+                "index_complete" => last_complete = Some(idx),
+                _ => {}
+            }
+        }
+        if let Some((issue_idx, issue)) = last_issue {
+            if !last_complete.is_some_and(|idx| idx > issue_idx) {
+                lagging_collections.push(LaggingCollection {
+                    name: "all".into(),
+                    event: issue.event.clone(),
+                    ts: issue.ts.clone(),
+                    detail: issue.detail.clone(),
                 });
             }
         }
@@ -488,27 +491,58 @@ mod tests {
     }
 
     #[test]
+    fn collection_less_error_flags_collections_until_resolved() {
+        let dir = tmpdir("collectionless");
+        // A detached child that died before it named a collection: one event,
+        // no `collection` field at all.
+        record(&dir, LogEvent::new("error", "index_refresh_error").with_detail("boom"));
+        let names = vec!["wiki".to_string(), "brain".to_string()];
+
+        let named: Vec<String> = summarize(&dir, &names)
+            .lagging_collections
+            .iter()
+            .map(|l| l.name.clone())
+            .collect();
+        assert_eq!(named, vec!["wiki", "brain"]);
+
+        // With nothing configured there is nothing to attribute it to.
+        let all = summarize(&dir, &[]);
+        assert_eq!(all.lagging_collections.len(), 1);
+        assert_eq!(all.lagging_collections[0].name, "all");
+
+        // A later `index_complete` resolves the collection it names, and only
+        // that one.
+        record(&dir, LogEvent::new("info", "index_complete").with_collection("wiki").with_detail("ok"));
+        let named: Vec<String> = summarize(&dir, &names)
+            .lagging_collections
+            .iter()
+            .map(|l| l.name.clone())
+            .collect();
+        assert_eq!(named, vec!["brain"]);
+        assert!(summarize(&dir, &[]).lagging_collections.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn record_and_summarize_roundtrip_and_utf8_truncation() {
         let dir = tmpdir("roundtrip");
         let long_detail = "中文长错误".repeat(1500);
         record(
             &dir,
-            LogEvent::new("warn", "auto_sync_partial")
+            LogEvent::new("error", "index_refresh_error")
                 .with_collection("wiki")
-                .with_phase("write")
                 .with_elapsed_ms(2400)
-                .with_budget_ms(2500)
-                .with_remaining_est(12)
                 .with_detail(long_detail),
         );
         record(
             &dir,
-            LogEvent::new("warn", "auto_sync_locked").with_collection("notes"),
+            LogEvent::new("warn", "index_refresh_running").with_collection("notes"),
         );
 
         let raw = fs::read_to_string(dir.join(LOG_FILE)).unwrap();
         let first_line = raw.lines().next().unwrap();
-        assert!(first_line.len() + 1 <= MAX_LINE_BYTES);
+        assert!(first_line.len() < MAX_LINE_BYTES);
         let parsed: LogEvent = serde_json::from_str(first_line).unwrap();
         assert!(parsed.detail.as_deref().unwrap().ends_with("..."));
 
@@ -520,11 +554,10 @@ mod tests {
         }
 
         let summary = summarize(&dir, &["wiki".into(), "notes".into()]);
-        assert_eq!(summary.counts_24h.auto_sync_partial, 1);
-        assert_eq!(summary.counts_24h.auto_sync_locked, 1);
+        assert_eq!(summary.counts_24h.index_refresh_error, 1);
+        assert_eq!(summary.counts_24h.index_refresh_running, 1);
         assert_eq!(summary.lagging_collections.len(), 1);
         assert_eq!(summary.lagging_collections[0].name, "wiki");
-        assert_eq!(summary.lagging_collections[0].remaining_est, Some(12));
         assert_eq!(summary.recent_events.len(), 2);
 
         let _ = fs::remove_dir_all(&dir);
@@ -537,7 +570,7 @@ mod tests {
         for i in 0..30 {
             record_with_cap(
                 &dir,
-                LogEvent::new("warn", "auto_sync_partial")
+                LogEvent::new("error", "index_refresh_error")
                     .with_collection("wiki")
                     .with_detail(format!("entry-{i:02}-{}", "x".repeat(60))),
                 cap,
@@ -552,7 +585,7 @@ mod tests {
 
         let summary = summarize(&dir, &["wiki".into()]);
         assert_eq!(summary.log_bytes, active_len + backup_len);
-        assert!(summary.counts_24h.auto_sync_partial > 5);
+        assert!(summary.counts_24h.index_refresh_error > 5);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -572,7 +605,7 @@ mod tests {
         content.push_str("{broken json line\n");
         content.push_str(
             &serde_json::to_string(
-                &LogEvent::new("error", "auto_sync_error")
+                &LogEvent::new("error", "index_refresh_error")
                     .with_collection("wiki")
                     .with_detail("bad utf8"),
             )
@@ -583,7 +616,7 @@ mod tests {
 
         let summary = summarize(&dir, &["wiki".into()]);
         assert_eq!(summary.lagging_collections.len(), 1);
-        assert_eq!(summary.lagging_collections[0].event, "auto_sync_error");
+        assert_eq!(summary.lagging_collections[0].event, "index_refresh_error");
         assert!(summary.counts_24h.slow_search > 0);
         assert!(summary.recent_events.len() <= RECENT_EVENT_LIMIT);
         let _ = fs::remove_dir_all(&dir);
@@ -594,15 +627,15 @@ mod tests {
         let dir = tmpdir("resolve");
         fs::create_dir_all(dir.join("collections")).unwrap();
 
-        let mut issue_a = LogEvent::new("warn", "auto_sync_partial").with_collection("a");
+        let mut issue_a = LogEvent::new("error", "index_refresh_error").with_collection("a");
         issue_a.ts_ms = 1_000_000;
         record(&dir, issue_a);
 
-        let mut issue_b = LogEvent::new("error", "auto_sync_error").with_collection("b");
+        let mut issue_b = LogEvent::new("error", "index_refresh_error").with_collection("b");
         issue_b.ts_ms = 2_000_000;
         record(&dir, issue_b);
 
-        let mut issue_c = LogEvent::new("warn", "auto_sync_partial").with_collection("c");
+        let mut issue_c = LogEvent::new("error", "index_refresh_error").with_collection("c");
         issue_c.ts_ms = 3_000_000;
         record(&dir, issue_c);
 
@@ -651,7 +684,7 @@ mod tests {
         for i in 0..2 {
             record_with_cap(
                 &dir,
-                LogEvent::new("warn", "auto_sync_partial")
+                LogEvent::new("error", "index_refresh_error")
                     .with_collection("wiki")
                     .with_detail(format!("seed-{i}-{}", "x".repeat(60))),
                 cap,
@@ -666,7 +699,7 @@ mod tests {
         for i in 0..5 {
             record_with_cap(
                 &dir,
-                LogEvent::new("warn", "auto_sync_partial")
+                LogEvent::new("error", "index_refresh_error")
                     .with_collection("wiki")
                     .with_detail(format!("contended-{i}-{}", "y".repeat(80))),
                 cap,
@@ -701,9 +734,8 @@ mod tests {
 
     #[test]
     fn encode_event_line_caps_oversized_event_and_collection_fields() {
-        let mut ev = LogEvent::new("warn".repeat(2000), "auto_sync_partial".repeat(500))
+        let mut ev = LogEvent::new("warn".repeat(2000), "index_refresh_error".repeat(500))
             .with_collection("c".repeat(8192))
-            .with_phase("p".repeat(4096))
             .with_detail("d".repeat(8192));
         ev.ts = "2026-01-01T00:00:00Z".repeat(400);
         let line = encode_event_line(ev).unwrap();
@@ -722,27 +754,37 @@ mod tests {
         let mut early_complete = LogEvent::new("info", "index_complete").with_collection("ahead");
         early_complete.ts_ms = 5_000_000;
         record(&dir, early_complete);
-        let mut later_issue = LogEvent::new("warn", "auto_sync_partial").with_collection("ahead");
+        let mut later_issue = LogEvent::new("error", "index_refresh_error").with_collection("ahead");
         later_issue.ts_ms = 4_000_000;
         record(&dir, later_issue);
 
         // 2. Later index_complete with rolled-back clock (-60s) DOES clear earlier issue.
-        let mut early_issue = LogEvent::new("warn", "auto_sync_partial").with_collection("rollback");
+        let mut early_issue = LogEvent::new("error", "index_refresh_error").with_collection("rollback");
         early_issue.ts_ms = 5_000_000;
         record(&dir, early_issue);
         let mut later_complete = LogEvent::new("info", "index_complete").with_collection("rollback");
         later_complete.ts_ms = 4_000_000;
         record(&dir, later_complete);
 
-        // 3. backoff:<future_ts>:scan in .sync must NOT clear lag.
-        let mut backed_off_issue = LogEvent::new("warn", "auto_sync_partial").with_collection("backoff");
-        backed_off_issue.ts_ms = 1_000_000;
-        record(&dir, backed_off_issue);
-        fs::write(dir.join("collections/backoff.sqlite.sync"), "backoff:9999999999999:scan").unwrap();
+        // 3. Only a clean stamp clears lag: backoff, running and spawning all
+        // mean the collection is still not caught up.
+        for (name, stamp) in [
+            ("backoff", "backoff:9999999999999:scan"),
+            ("running", "running:9999999999999:30"),
+            ("spawning", "spawning:9999999999999:4242"),
+        ] {
+            let mut issue = LogEvent::new("error", "index_refresh_error").with_collection(name);
+            issue.ts_ms = 1_000_000;
+            record(&dir, issue);
+            fs::write(dir.join(format!("collections/{name}.sqlite.sync")), stamp).unwrap();
+        }
 
-        let summary = summarize(&dir, &["ahead".into(), "rollback".into(), "backoff".into()]);
+        let summary = summarize(
+            &dir,
+            &["ahead".into(), "rollback".into(), "backoff".into(), "running".into(), "spawning".into()],
+        );
         let names: Vec<&str> = summary.lagging_collections.iter().map(|l| l.name.as_str()).collect();
-        assert_eq!(names, vec!["ahead", "backoff"], "{summary:?}");
+        assert_eq!(names, vec!["ahead", "backoff", "running", "spawning"], "{summary:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

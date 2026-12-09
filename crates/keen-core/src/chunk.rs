@@ -1464,9 +1464,12 @@ mod linear_index_oracle {
          ## 三\n\n检索底座的向量分层决定回填成本。\n",
     ];
 
+    /// A heading CommonMark finds: (line start byte, level, label).
+    pub(super) type EdgeHeading = (usize, usize, &'static str);
+
     /// Documents on which they disagree, with the headings CommonMark finds as
     /// (line start byte, level, label).
-    pub(super) const EDGE_CHANGED: &[(&str, &[(usize, usize, &str)])] = &[
+    pub(super) const EDGE_CHANGED: &[(&str, &[EdgeHeading])] = &[
         // `#tag` lines are text.
         ("#a\n##b\n###c\n", &[]),
         // A closing sequence is not part of the label; an empty heading is
@@ -1575,7 +1578,7 @@ mod linear_index_oracle {
     /// The path only feeds chunk_id; alternate it instead of doubling the
     /// (quadratic) reference work.
     fn path_for(i: usize) -> &'static str {
-        if i % 2 == 0 {
+        if i.is_multiple_of(2) {
             ""
         } else {
             "notes/日志.md"
@@ -1900,7 +1903,10 @@ mod markdown_strategy {
         }
     }
 
-    fn keys(chunks: &[Chunk]) -> Vec<(String, usize, usize, usize, Option<String>, String, String)> {
+    /// Everything that identifies a chunk for a comparison.
+    type ChunkKey = (String, usize, usize, usize, Option<String>, String, String);
+
+    fn keys(chunks: &[Chunk]) -> Vec<ChunkKey> {
         chunks
             .iter()
             .map(|c| {

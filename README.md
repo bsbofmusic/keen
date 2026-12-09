@@ -72,7 +72,7 @@ Upstream dependencies are tracked automatically via **weekly Dependabot PRs** (`
 | `rerank` | Cross-encoder reranking over top candidates | On (when reranker configured) |
 | `margin_bypass` | Skip reranker call when #1 already leads #2 decisively | On |
 | `query_cache` | Local LRU cache for query embeddings (`query_cache.db`) | On |
-| `auto_sync` | Throttled in-process incremental catch-up before querying (no daemon) | On |
+| `auto_sync` | O(1) pre-query gate that detaches one `keen index --background` refresh (no daemon, no waiting) | On |
 | `backlink_boost` | Log-damped tiebreaker bonus for notes linked by `[[wikilinks]]` / `sources` | On |
 | `query_operators` | `"exact phrase"` and `-exclusion` enforced on both lexical & vector arms | On |
 | `synonyms` | Config-driven personal synonym groups injected as damped `lex` hints | On (when `[synonyms].groups` set) |
@@ -107,7 +107,7 @@ Upstream dependencies are tracked automatically via **weekly Dependabot PRs** (`
 13. **Opt-In Spend Guard** (`embed_limit = 0` off by default; `--embed-limit N` / `--no-embed` on demand)
 14. **184x Header-Only Diff Refresh** (`chunk_id` diff touches zero vectors when only frontmatter changes)
 15. **Surgical Single-File Re-Index** (`keen index --collection X --path file.md --force`)
-16. **Throttled In-Process `auto_sync`** (full-stage time budget + `mtime`-storm tolerance + soft lag reminders, 0 MB idle RAM)
+16. **O(1) `auto_sync` Gate + Detached Refresh** (two stats + one non-blocking lock per collection, then one `setsid` child; the query never waits)
 17. **Backlink Graph Boost** (`[[wikilinks]]` + `sources` in-degree, `+0.05` cap, zero re-embedding)
 18. **Business-Date Recency Decay** (prefers frontmatter `date`/`started_at`/`created` over `mtime`)
 19. **Vector Search (`sqlite-vec`)** (single-file ACID, embed/BM25F overlap & parallel KNN behind a swappable adapter)
@@ -176,7 +176,7 @@ include_by_default = true
 
 ```bash
 keen index                                                               # Build index (vault stays 100% read-only)
-keen search --query "memory architecture" --filter "status == 'stable'"  # Hybrid search (auto_sync keeps it fresh)
+keen search --query "memory architecture" --filter "status == 'stable'"  # Hybrid search; a detached refresh keeps it fresh
 keen search --query '"exact phrase" -draft' --mode lexical               # Instant $0 lexical search + operators
 keen index --collection notes --path concepts/example.md --force         # Surgical single-file re-index
 keen status && keen doctor                                               # Inspect all 18 switches & health

@@ -135,7 +135,7 @@ impl Operators {
                         continue;
                     }
                     let lower = term.to_lowercase();
-                    if !excluded.iter().any(|e| *e == lower) {
+                    if !excluded.contains(&lower) {
                         excluded.push(lower);
                     }
                     at_token_start = true;

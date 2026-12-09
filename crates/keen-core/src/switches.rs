@@ -189,7 +189,17 @@ impl Switches {
         let backlink_boost = push("backlink_boost", s.backlink_boost, true, false);
         let query_operators = push("query_operators", s.query_operators, true, false);
         let synonyms = push("synonyms", cfg.synonyms.enabled && syn_available, syn_available, false);
-        let auto_sync = push("auto_sync", s.auto_sync, true, false);
+        // `auto_sync` is a process-spawning kill switch that already defaults to
+        // `true`: unlike retrieval mechanisms, `full_blood = true` must never
+        // silently re-enable an explicit `auto_sync = false`.
+        let auto_sync = s.auto_sync;
+        states.push(SwitchState {
+            name: "auto_sync",
+            configured: s.auto_sync,
+            effective: auto_sync,
+            overridden: false,
+            available: true,
+        });
 
         Switches {
             full_blood: full,
@@ -403,14 +413,17 @@ groups = [["K8s", "Kubernetes"]]
     }
 
     #[test]
-    fn auto_sync_follows_full_blood_and_sub_switch() {
-        let c = cfg("[provider]\nkind = \"none\"\n[search]\nfull_blood = false\nauto_sync = 0\n");
-        let sw_off = Switches::resolve(&c, None, Mode::Hybrid);
-        assert!(!sw_off.auto_sync);
-        assert!(sw_off.states.iter().any(|s| s.name == "auto_sync" && !s.effective));
-
-        let sw_fb = Switches::resolve(&c, Some(true), Mode::Hybrid);
-        assert!(sw_fb.auto_sync, "full_blood=true overrides auto_sync=0");
-        assert!(sw_fb.overridden_names().contains(&"auto_sync"));
+    fn auto_sync_is_not_overridden_by_full_blood() {
+        // `full_blood` defaults to true and forces retrieval mechanisms on; the
+        // background gate spawns processes, so an explicit `false` must survive
+        // both the default and an explicit `--full-blood on`.
+        let c = cfg("[provider]\nkind = \"none\"\n[search]\nauto_sync = 0\n");
+        for full_blood in [None, Some(true)] {
+            let sw = Switches::resolve(&c, full_blood, Mode::Hybrid);
+            assert!(!sw.auto_sync, "full_blood={full_blood:?} must not re-enable auto_sync=0");
+            let state = sw.states.iter().find(|s| s.name == "auto_sync").unwrap();
+            assert!(!state.effective && !state.overridden, "{state:?}");
+            assert!(!sw.overridden_names().contains(&"auto_sync"));
+        }
     }
 }

@@ -185,10 +185,12 @@ pub fn match_exprs_tiered(query: &str) -> ((Option<String>, Option<String>), Opt
     match_exprs_tiered_with_pairs(query).0
 }
 
+/// `(phrase, segment)` for tiers 1 and 2, plus the tier-3 bigram pairs.
+pub type TieredExprs = ((Option<String>, Option<String>), Option<String>);
+pub type TieredExprsWithPairs = (TieredExprs, Option<Vec<String>>);
+
 /// Like [`match_exprs_tiered`], but also returns the individual tier-3 pairs.
-pub fn match_exprs_tiered_with_pairs(
-    query: &str,
-) -> (((Option<String>, Option<String>), Option<String>), Option<Vec<String>>) {
+pub fn match_exprs_tiered_with_pairs(query: &str) -> TieredExprsWithPairs {
     match_exprs_tiered_with_pairs_and_opts(query, TokenizeOptions::default())
 }
 
@@ -209,7 +211,7 @@ pub fn match_exprs_tiered_with_opts(
 pub fn match_exprs_tiered_with_pairs_and_opts(
     query: &str,
     opts: TokenizeOptions,
-) -> (((Option<String>, Option<String>), Option<String>), Option<Vec<String>>) {
+) -> TieredExprsWithPairs {
     let mut phrases: Vec<String> = Vec::new();
     let mut segments: Vec<String> = Vec::new();
     for seg in query.split_whitespace() {
