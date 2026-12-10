@@ -9,24 +9,24 @@
 [![Release](https://img.shields.io/github/v/release/bsbofmusic/keen?style=flat-square&color=ea580c)](https://github.com/bsbofmusic/keen/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-3fb950?style=flat-square)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.90%2B-58a6ff?style=flat-square&logo=rust)](Cargo.toml)
-[![MCP](https://img.shields.io/badge/MCP-stdio%20ready-a371f7?style=flat-square)](#connect-to-your-ai-agent-mcp)
+[![MCP](https://img.shields.io/badge/MCP-stdio%20ready-a371f7?style=flat-square)](#3-connect-to-your-ai-agent-mcp)
 
-**English** · [简体中文](README.zh-CN.md) · [Architecture & Deep Reference](docs/ARCHITECTURE.md)
+**English** · [简体中文](README.zh-CN.md) · [Architecture & Full Reference](docs/ARCHITECTURE.md)
 
 </div>
 
-Plain-text search (`grep`, `ripgrep`) only matches exact words, so it misses notes the moment you forget how you phrased them. Heavy RAG stacks and memory servers fix that, but ask you to babysit Docker, PostgreSQL, or background daemons that eat gigabytes of RAM.
+Plain-text search (`grep`, `ripgrep`) only matches exact words, so it misses a note the moment you forget how you phrased it. Heavy RAG stacks and memory servers fix that, but force you to run Docker, PostgreSQL, or background daemons that eat gigabytes of RAM.
 
 **`keen` sits cleanly in between.** Point it at any folder of `.md` files (an Obsidian vault, project docs, or exported chat logs) and search them from your terminal or inside your AI coding agent via MCP.
 
 - **Your files stay yours:** 100% read-only over plain Markdown. Indexes are disposable local SQLite caches you can delete and rebuild anytime.
-- **Zero daemon, zero idle RAM:** One ~14 MB native binary for Linux, macOS, and Windows. Runs on demand, exits immediately.
-- **Free offline, or full hybrid:** Works out of the box with no API key (`lexical` keyword + metadata search), or plugs into any OpenAI-compatible embedding/rerank endpoint (cloud or local Ollama/vLLM) for semantic search.
-- **Built for AI agents, not competing with them:** `keen` never bundles a heavy local LLM to "think" for you. Your main agent handles reasoning and query expansion; `keen` focuses strictly on fast, grounded retrieval.
+- **One binary, zero daemon:** A ~14 MB native executable for Linux, macOS, and Windows. Runs on demand, exits immediately (**0 MB idle RAM**).
+- **Free offline, or full hybrid:** Works out of the box with no API key (keyword + phrase + YAML metadata search), or plugs into any OpenAI-compatible embedding/rerank endpoint (cloud or local Ollama/vLLM) for semantic search.
+- **Built for AI agents, never competing with them:** `keen` never bundles a heavy local LLM to "think" for you. Your main agent handles reasoning and query expansion; `keen` focuses strictly on fast, grounded retrieval and returns clean JSON on every command.
 
 ---
 
-## Quick Start (30 Seconds)
+## Quick Start (3 Steps)
 
 ### 1. Install
 
@@ -42,20 +42,36 @@ Windows (x86-64 PowerShell):
 irm https://github.com/bsbofmusic/keen/releases/latest/download/keen-cli-installer.ps1 | iex
 ```
 
-Prebuilt packages with SHA-256 checksums for Linux (`x86_64` / `aarch64` static musl), macOS (`x86_64` / Apple Silicon), and Windows (`x86_64`) are on the [latest release page](https://github.com/bsbofmusic/keen/releases/latest). You can also build from source with `cargo install --locked --path crates/keen-cli` (Rust 1.90+).
+Prebuilt packages with SHA-256 checksums for Linux (`x86_64` / `aarch64` static musl), macOS (`x86_64` / Apple Silicon), and Windows (`x86_64`) are on the [latest release page](https://github.com/bsbofmusic/keen/releases/latest). Open a new shell if your terminal has not picked up `~/.local/bin`. You can also build from source with `cargo install --locked --path crates/keen-cli` (Rust 1.90+ and a C toolchain).
 
 ### 2. Point it at a folder and search
 
 ```bash
 keen init --path "$HOME/notes"
-keen search --query "cashflow"
+keen search --query "cashflow" --limit 3
 ```
 
-`keen init` creates your config and builds an offline keyword index right away. Running it again on the same folder is safe and incremental.
+`keen init` writes your config and builds an offline keyword index right away (re-running it on the same folder is safe and incremental). Every command outputs clean JSON ready for scripts or AI agents:
+
+```json
+{
+  "hits": [
+    {
+      "collection": "notes",
+      "path": "concepts/cashflow.md",
+      "heading": "Cashflow > Operating Margin",
+      "line_start": 12,
+      "line_end": 28,
+      "score": 0.9118,
+      "snippet": "..."
+    }
+  ]
+}
+```
 
 ### 3. Connect to your AI agent (MCP)
 
-`keen mcp` exposes 5 read-only tools (`keen_search`, `keen_get`, `keen_metadata`, `keen_status`, `keen_doctor`) over clean `stdio` using the official Rust MCP SDK (`rmcp`). Add it to Claude Code, Cursor, Codex, or any MCP host:
+`keen mcp` runs over clean `stdio` via the official Rust MCP SDK (`rmcp`) with zero stderr noise. Add it to Claude Code, Cursor, Codex, or any MCP host:
 
 ```json
 {
@@ -68,58 +84,118 @@ keen search --query "cashflow"
 }
 ```
 
-*(If your MCP host does not inherit your shell `PATH`, use the absolute path to the `keen` binary.)*
+*(If your MCP host does not inherit your shell `PATH`, pass the absolute path to the `keen` binary.)*
+
+The server exposes 5 read-only tools designed to work together:
+
+| MCP Tool | What your agent uses it for |
+| :--- | :--- |
+| `keen_search` | Hybrid or lexical search across collections; returns ranked snippets with file paths and line ranges, and can trigger a detached background index refresh without blocking. |
+| `keen_get` | Fetch indexed chunks by ID, or read an exact line window (`from_line` / `max_lines`) straight from the current Markdown file (flags `stale: true` if the file changed since indexing). |
+| `keen_metadata` | Inspect which YAML frontmatter fields and values exist in a collection so the agent writes accurate `--filter` queries without guessing. |
+| `keen_status` | Fast snapshot of document, chunk, and vector counts per collection. |
+| `keen_doctor` | Health check covering credentials, provider reachability, and index integrity. |
 
 ---
 
 ## Two Ways to Run `keen`
 
-Switch anytime in config or per query with `--mode`:
+Switch anytime in `config.toml` or per query with `--mode`:
 
 | | Offline Mode (`--mode lexical`) | Full Hybrid Mode (`full_blood = true`) |
 | :--- | :--- | :--- |
-| **Cost & setup** | **$0**, no API key, works fully offline | Any OpenAI-compatible embedding/rerank API (cloud or local Ollama) |
-| **What it feels like** | `ripgrep` with a brain: exact phrases (`"C++"`), exclusions (`-draft`), YAML frontmatter filters, `[[wikilink]]` boosts | Finds the right concept note even when you remember the idea but not the exact wording, reranks top hits, and flags off-topic queries |
-| **Speed (21k docs / 458k chunks)** | **17 ms** single query · **16.1 MB** peak RSS | **556 ms p50** under 4-thread concurrency |
+| **Cost & setup** | **$0**, no API key, works fully offline | Any OpenAI-compatible embedding/rerank endpoint (cloud or local Ollama/vLLM) |
+| **What it feels like** | `ripgrep` with a brain: exact phrases (`"C++"`), exclusions (`-draft`), YAML frontmatter filters, `[[wikilink]]` boosts, business-date recency | Finds the right concept note even when you forget the exact wording, reranks top hits, deduplicates overlapping chunks, and flags off-topic queries |
+| **Measured speed (21k docs / 458k chunks)** | **17 ms** single query · **355 ms p50** (8-thread) · **16.1 MB** peak RSS | **556 ms p50** (4-thread concurrent, all switches ON) · **0 MB** idle RAM |
 
 ---
 
-## Everyday Commands
+## Configuration (Offline to Full-Blood)
 
-```bash
-# Search with YAML frontmatter filters (pushed natively into sqlite-vec)
-keen search --query "architecture" --filter "status == 'stable' && has:tags"
+Default paths: `~/.config/keen/config.toml` and `~/.local/state/keen` on Linux/macOS (`%APPDATA%\keen` and `%LOCALAPPDATA%\keen` on Windows). Override with `KEEN_CONFIG` and `KEEN_INDEX_DIR`.
 
-# Exact phrase matching and exclusions (verified against original text)
-keen search --query '"C++" -draft' --mode lexical
-
-# Re-index a single edited file surgically
-keen index --collection notes --path concepts/example.md --force
-
-# Check index health, vector coverage, and active switches
-keen status && keen doctor
-```
-
----
-
-## Simple Config
-
-Default locations: `~/.config/keen/config.toml` and `~/.local/state/keen` on Linux/macOS (`%APPDATA%\keen` and `%LOCALAPPDATA%\keen` on Windows). Override with `KEEN_CONFIG` and `KEEN_INDEX_DIR`.
+Here is a complete, ready-to-edit `config.toml`. Start with `kind = "none"` for offline use, or fill in `[provider]` and `[reranker]` for full semantic hybrid search:
 
 ```toml
 [provider]
-kind = "none"          # Free offline mode; set to "openai-compatible" for semantic + rerank
+# Offline: kind = "none"
+# Hybrid:  kind = "openai-compatible"
+kind = "openai-compatible"
+base_url = "https://api.openai.com/v1"     # Or local Ollama: http://127.0.0.1:11434/v1
+model = "text-embedding-3-large"           # Or bge-m3 / Qwen3-Embedding
+native_dims = 3072                         # Must match your model's output dimensions
+api_key_file = "~/.config/keen/api.key"    # Omit for keyless local servers like Ollama
+
+[reranker]
+enabled = false                            # Set true with any compatible /rerank endpoint
+base_url = "https://api.siliconflow.cn/v1"
+model = "Qwen/Qwen3-Reranker-4B"
+endpoint_path = "/rerank"                  # DashScope uses "/reranks"
+api_key_file = "~/.config/keen/api.key"
 
 [search]
-full_blood = true      # true = turn on every wired retrieval mechanism; false = tune 18 switches individually
+full_blood = true   # true = enable every wired retrieval mechanism; false = tune 18 switches individually
+limit = 10
+context_chunks = 0  # Set to 1 or 2 to include neighboring chunks around each hit
+auto_sync = true    # Detached, windowless background refresh after search (never blocks your query)
 
 [[collections]]
 name = "notes"
 path = "/path/to/your/markdown-vault"
 include_by_default = true
+quantization = "int8"                      # "int8" (4x smaller, default) or "f32"
 ```
 
-Want to fine-tune chunking, quantization (`int8` / `f32`), recency half-life, synonyms, or all 18 independent switches? See **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
+After switching from offline to `openai-compatible`, run `keen index` once to embed your chunks (unchanged paragraphs reuse existing vectors automatically).
+
+<details>
+<summary>What <code>full_blood = true</code> turns on (and where to tune all 18 switches)</summary>
+
+With `full_blood = true` (default), `keen` automatically activates every wired mechanism without faking missing credentials: BM25F field weighting, CJK/identifier tokenization, exact phrase & exclusion operators, YAML frontmatter pre-filtering inside `sqlite-vec`, `[[wikilink]]` backlink boost, business-date recency decay, RRF fusion, MMR diversity, per-document quota, adjacent-chunk dedup, AutoCut tail trimming, off-topic safety signaling, query cache, bounded parallel search, and detached background auto-sync.
+
+Every switch can be toggled independently when `full_blood = false`. See **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** for all 18 switches, multi-vendor endpoint examples (OpenAI, DashScope, SiliconFlow, Ollama), and design invariants.
+
+</details>
+
+---
+
+## Command Reference
+
+Every CLI command outputs JSON to `stdout` and structured errors (`{"ok":false,"error":"..."}`) to `stderr` (exit codes: `0` ok, `1` runtime error, `2` usage error):
+
+| Command | Purpose |
+| :--- | :--- |
+| `keen init --path <dir>` | Create config for a Markdown folder and build its initial keyword index (idempotent). |
+| `keen search --query <text>` | Search indexed collections (`--mode`, `--filter`, `--lex`, `--collections`, `--context-chunks`, `--explain`). |
+| `keen get` | Read exact lines of a note (`--collection <c> --path <p> --from-line 1 --max-lines 80`) or fetch chunks by ID. |
+| `keen index` | Build or incrementally refresh indexes (`--collection all`, or surgical `--path <file> --force`). |
+| `keen miss` | Explain exactly why a specific note did not appear in a query's results (filtered out, excluded, unindexed, or ranked below cutoff). |
+| `keen status` | Per-collection document, chunk, and vector counts plus profile hash. |
+| `keen doctor` | Verify config, credentials, provider health, and index integrity (supports `--smoke-query`). |
+| `keen prune` | List (and with `--apply` remove) orphaned SQLite files left behind by deleted collections. |
+| `keen mcp` | Start the read-only MCP server over `stdio`. |
+
+Everyday examples:
+
+```bash
+# Search with YAML frontmatter filters (pushed natively into sqlite-vec KNN)
+keen search --query "architecture" --filter "status == 'stable' && has:tags"
+
+# Exact phrase & exclusion verified against original text ("C++" never matches plain "C")
+keen search --query '"C++" -draft' --mode lexical
+
+# Pass extra lexical hints (synonyms or translations) alongside your main query
+keen search --query "cashflow" --lex "现金流" --lex "working capital"
+
+# Read lines 1..80 of a matched note directly from disk
+keen get --collection notes --path concepts/cashflow.md --from-line 1 --max-lines 80
+
+# Debug why a note didn't show up for a query
+keen miss --collection notes --path concepts/cashflow.md --query "margin"
+
+# Check health with a live end-to-end smoke query
+keen doctor --smoke-query "cashflow"
+```
 
 ---
 
