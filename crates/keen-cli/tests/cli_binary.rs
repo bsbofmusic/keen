@@ -243,7 +243,11 @@ fn help_exits_zero_with_clap_help_on_stdout() {
             let out = sb.run(&args);
             out.assert_code(0);
             assert_eq!(out.stderr, "", "{args:?}");
-            assert!(out.stdout.contains(&format!("Usage: keen {verb}")), "{args:?}: {}", out.stdout);
+            let usage = out.stdout.lines().find_map(|line| line.strip_prefix("Usage: "))
+                .unwrap_or_else(|| panic!("{args:?}: {}", out.stdout));
+            let mut words = usage.split_whitespace();
+            assert!(matches!(words.next(), Some("keen" | "keen.exe")), "{usage}");
+            assert_eq!(words.next(), Some(verb), "{usage}");
         }
     }
 }
@@ -800,9 +804,10 @@ impl StubGate {
         let (guard, _) = cv
             .wait_timeout_while(guard, timeout, |s| !s.0)
             .unwrap_or_else(|e| e.into_inner());
-        let arrived = guard.0;
+        let (arrived, released) = *guard;
         drop(guard);
         assert!(arrived, "timed out waiting for stub request matching {:?}", self.needle);
+        assert!(!released, "the foreground response did not return while the background worker was blocked");
     }
 
     fn release(&self) {
@@ -923,7 +928,14 @@ fn serve(
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             guard.0 = true;
             cv.notify_all();
-            let _ = cv.wait_timeout_while(guard, std::time::Duration::from_secs(30), |s| !s.1);
+            let (mut guard, timeout) = cv
+                .wait_timeout_while(guard, std::time::Duration::from_secs(30), |s| !s.1)
+                .unwrap_or_else(|e| e.into_inner());
+            if timeout.timed_out() {
+                // Release the whole fixture if a regression holds up the client.
+                guard.1 = true;
+                cv.notify_all();
+            }
         }
     }
     seen.lock().unwrap().extend(texts.iter().cloned());

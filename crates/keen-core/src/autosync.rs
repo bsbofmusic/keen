@@ -16,7 +16,7 @@
 //!    expired).
 //! 3. **One merged child.** Every eligible collection goes to a single
 //!    `keen index --background --collections a,b,c`, detached with platform APIs and
-//!    null stdio, so the MCP JSON-RPC channel and the caller's stdout stay
+//!    disconnected stdio, so the MCP JSON-RPC channel and the caller's stdout stay
 //!    untouched and the query never waits for indexing.
 //!
 //! Two hard invariants:
@@ -31,7 +31,11 @@ use anyhow::{Context, Result};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+#[cfg(windows)]
+use std::os::windows::io::OwnedHandle;
+use std::process::Command;
+#[cfg(not(windows))]
+use std::process::{Child as RefreshChild, Stdio};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -256,8 +260,21 @@ fn spawning_is_live(stamp: Option<&SyncStamp>, now_ms: u128) -> bool {
 
 /// A detached refresh this process launched and has not reaped yet.
 struct TrackedChild {
-    child: Child,
+    child: RefreshChild,
     collections: Vec<String>,
+}
+
+#[cfg(windows)]
+struct RefreshChild {
+    pid: u32,
+    handle: OwnedHandle,
+}
+
+#[cfg(windows)]
+impl RefreshChild {
+    fn id(&self) -> u32 {
+        self.pid
+    }
 }
 
 static TRACKED: Mutex<Vec<TrackedChild>> = Mutex::new(Vec::new());
@@ -275,7 +292,8 @@ fn reap_tracked() {
 /// Whether a tracked child is still running. `ECHILD` means someone else
 /// already reaped it, which is as finished as it gets; any other error is
 /// transient, so the entry is kept and retried instead of leaking a zombie.
-fn child_still_running(child: &mut Child) -> bool {
+#[cfg(not(windows))]
+fn child_still_running(child: &mut RefreshChild) -> bool {
     match child.try_wait() {
         Ok(None) => true,
         Ok(Some(_)) => false,
@@ -284,6 +302,16 @@ fn child_still_running(child: &mut Child) -> bool {
         #[cfg(not(unix))]
         Err(_) => true,
     }
+}
+
+#[cfg(windows)]
+fn child_still_running(child: &mut RefreshChild) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+    // SAFETY: the owned process handle is live, and a zero timeout never waits.
+    (unsafe { WaitForSingleObject(child.handle.as_raw_handle(), 0) }) != WAIT_OBJECT_0
 }
 
 /// A detached child that died before it ever took a collection's lock leaves a
@@ -516,7 +544,7 @@ fn spawn_refresh(
     index_dir: &Path,
     config_path: Option<&Path>,
     want_embed: bool,
-) -> Result<Option<Child>> {
+) -> Result<Option<RefreshChild>> {
     // A unit-test harness is not `keen`: re-executing it would fork-bomb the
     // test run. The gate itself stays fully exercised; the real child is
     // covered end to end by the `keen-cli` black-box tests.
@@ -538,6 +566,7 @@ fn spawn_refresh(
     if !want_embed {
         cmd.arg("--no-embed");
     }
+    #[cfg(not(windows))]
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     #[cfg(unix)]
     {
@@ -567,15 +596,89 @@ fn spawn_refresh(
             });
         }
     }
+    #[cfg(not(windows))]
+    let child = cmd.spawn();
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::System::Threading::{
-            BELOW_NORMAL_PRIORITY_CLASS, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS,
-        };
-        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | BELOW_NORMAL_PRIORITY_CLASS);
+    let child = spawn_detached_windows(&cmd);
+    child.map(Some).context("spawn the background refresh")
+}
+
+#[cfg(windows)]
+fn spawn_detached_windows(cmd: &Command) -> std::io::Result<RefreshChild> {
+    use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
+    use std::ptr::null;
+    use windows_sys::Win32::System::Threading::{
+        CreateProcessW, BELOW_NORMAL_PRIORITY_CLASS, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS,
+        PROCESS_INFORMATION, STARTUPINFOW,
+    };
+
+    let mut exe: Vec<_> = cmd.get_program().encode_wide().collect();
+    let mut command_line = Vec::new();
+    append_windows_arg(&mut command_line, exe.iter().copied());
+    for arg in cmd.get_args() {
+        command_line.push(b' ' as u16);
+        append_windows_arg(&mut command_line, arg.encode_wide());
     }
-    cmd.spawn().map(Some).context("spawn the background refresh")
+    if command_line.contains(&0) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in refresh command"));
+    }
+    exe.push(0);
+    command_line.push(0);
+
+    let startup = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, ..Default::default() };
+    let mut process = PROCESS_INFORMATION::default();
+    let flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | BELOW_NORMAL_PRIORITY_CLASS;
+    // std::process::Command inherits all inheritable Windows handles even when
+    // stdio is set to NUL. Disable inheritance so the worker cannot keep a
+    // caller's pipes open. Without STARTF_USESTDHANDLES the detached worker
+    // has no console stdio.
+    // SAFETY: both UTF-16 buffers are NUL-terminated, the command line is mutable,
+    // and the initialized structures remain valid for the duration of the call.
+    let started = unsafe {
+        CreateProcessW(
+            exe.as_ptr(),
+            command_line.as_mut_ptr(),
+            null(),
+            null(),
+            0, // bInheritHandles
+            flags,
+            null(),
+            null(),
+            &startup,
+            &mut process,
+        )
+    };
+    if started == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: CreateProcessW returned both handles to this process on success.
+    let handle = unsafe {
+        drop(OwnedHandle::from_raw_handle(process.hThread));
+        OwnedHandle::from_raw_handle(process.hProcess)
+    };
+    Ok(RefreshChild { pid: process.dwProcessId, handle })
+}
+
+#[cfg(any(windows, test))]
+fn append_windows_arg(line: &mut Vec<u16>, arg: impl IntoIterator<Item = u16>) {
+    // The CRT collapses backslash pairs before a quote. Escape literal quotes
+    // and double any trailing backslashes before the closing quote.
+    const QUOTE: u16 = b'"' as u16;
+    const BACKSLASH: u16 = b'\\' as u16;
+    line.push(QUOTE);
+    let mut backslashes = 0;
+    for ch in arg {
+        if ch == BACKSLASH {
+            backslashes += 1;
+            continue;
+        }
+        let escaped = if ch == QUOTE { 2 * backslashes + 1 } else { backslashes };
+        line.extend(std::iter::repeat_n(BACKSLASH, escaped));
+        line.push(ch);
+        backslashes = 0;
+    }
+    line.extend(std::iter::repeat_n(BACKSLASH, 2 * backslashes));
+    line.push(QUOTE);
 }
 
 #[cfg(test)]
@@ -583,6 +686,21 @@ mod tests {
     use super::*;
     use crate::switches::Mode;
     use std::fs;
+
+    #[test]
+    fn windows_arguments_keep_spaces_quotes_and_trailing_backslashes() {
+        for (arg, want) in [
+            ("", "\"\""),
+            ("中文 脚本", r#""中文 脚本""#),
+            (r"C:\vault space\", r#""C:\vault space\\""#),
+            (r#"note"quote"#, r#""note\"quote""#),
+            (r#"note\"quote"#, r#""note\\\"quote""#),
+        ] {
+            let mut line = Vec::new();
+            append_windows_arg(&mut line, arg.encode_utf16());
+            assert_eq!(String::from_utf16(&line).unwrap(), want);
+        }
+    }
 
     struct Fixture {
         root: PathBuf,
