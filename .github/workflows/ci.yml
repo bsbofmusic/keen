@@ -31,3 +31,16 @@ jobs:
 
       - name: Test workspace
         run: cargo test --workspace --locked
+
+  required-tests:
+    # Keep the existing required check name for the whole native matrix.
+    name: test
+    if: ${{ always() }}
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Require every native platform
+        env:
+          TEST_RESULT: ${{ needs.test.result }}
+        run: test "$TEST_RESULT" = success
