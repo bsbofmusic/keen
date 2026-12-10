@@ -55,6 +55,17 @@ flowchart LR
 
 仓库已启用 **每周 Dependabot 自动巡检**（`.github/dependabot.yml`），自动分组提 PR 并跑 CI 单测跟踪上游稳定版。
 
+### 待公版优化上线与退役清单
+
+当前残留的自研胶水与构建垫片均已挂单追踪上游，公版稳定后按清单逐项退役，持续做减法：
+
+1. **退役 musl 静态编译垫片（`scripts/musl-compat.h`）**：追踪 [`asg017/sqlite-vec#314`](https://github.com/asg017/sqlite-vec/issues/314)。待上游修复内嵌 SQLite 在 musl 下缺失 BSD `u_int*_t` 宏的问题后，直接删除垫片与构建期 force-include。
+2. **切换上游高精度余弦距离与归一化**：追踪已提交的 [`asg017/sqlite-vec#376`](https://github.com/asg017/sqlite-vec/pull/376)。待上游合入并发布稳定版后直接升级依赖，原生获得 `f64` 累加精度。
+3. **突破百万级向量线性扫描上限（启用 `rescore` / `DiskANN`）**：追踪 [`asg017/sqlite-vec` `v0.1.10+` 正式版](https://github.com/asg017/sqlite-vec/releases)（关注 [#308](https://github.com/asg017/sqlite-vec/issues/308) 等 alpha 缺陷收口）。转正后通过 `vector.rs` 适配器平滑启用原生粗排精排或 `DiskANN`，零常驻进程破百万向量。
+4. **退役自研默认滑窗分块器（`chunk.rs`）**：追踪 [`benbrandt/text-splitter#1434`](https://github.com/benbrandt/text-splitter/issues/1434)。待上游补齐行号/偏移友好映射与更轻量的 CJK 特性裁剪后，评估收敛至公版分块并退役自研滑窗逻辑。
+5. **退役自研 CJK 混合分词器（`tokenize.rs`）**：追踪 [`lindera/lindera-sqlite#91`](https://github.com/lindera/lindera-sqlite/issues/91)。待上游解决嵌入式轻量词典与静态跨平台编译体积问题后，评估替换自研分词层。
+6. **解除 `cargo-dist` 版本锁定（`dist-workspace.toml`）**：待 `cargo-dist 0.34.1+` 修复生成非法 `$/.github` reusable workflow 路径的 bug 后，解除 `0.33.0` 临时锁定。
+
 ---
 
 ## 真·全动态可控：一键满血总开关 + 18 项独立小开关

@@ -55,6 +55,17 @@ You don't need an API key or GPU to start. Pick the mode that fits your moment, 
 
 Upstream dependencies are tracked automatically via **weekly Dependabot PRs** (`.github/dependabot.yml`) verified by GitHub Actions CI.
 
+### Upstream Roadmap: Retiring Remaining Shims
+
+The remaining custom glue and build shims are explicitly scheduled for retirement as upstream public crates ship stable fixes:
+
+1. **Retire `scripts/musl-compat.h` musl build shim** ([`asg017/sqlite-vec#314`](https://github.com/asg017/sqlite-vec/issues/314)): Remove the musl BSD `u_int*_t` compatibility header and force-include once upstream fixes the embedded SQLite header build on musl.
+2. **Adopt upstream `f64` cosine/normalization accuracy** ([`asg017/sqlite-vec#376`](https://github.com/asg017/sqlite-vec/pull/376)): Upgrade `sqlite-vec` once our precision fix for `float32` scalar cosine distance and `vec_normalize` merges and ships in a stable release.
+3. **Scale past linear KNN to million-vector collections via `rescore` / `DiskANN`** ([`asg017/sqlite-vec` releases](https://github.com/asg017/sqlite-vec/releases), tracking [#308](https://github.com/asg017/sqlite-vec/issues/308)): Once `v0.1.10+` leaves alpha, switch `vector.rs` to native `rescore` (binary/int8 coarse scan + rescore) or `DiskANN` without adding a daemon or C++ FFI.
+4. **Retire the default custom window chunker (`chunk.rs`)** ([`benbrandt/text-splitter#1434`](https://github.com/benbrandt/text-splitter/issues/1434)): Converge default chunking onto `text-splitter` once upstream exposes line/offset-friendly Markdown splitting with lighter CJK packaging.
+5. **Retire the custom CJK/mixed tokenizer (`tokenize.rs`)** ([`lindera/lindera-sqlite#91`](https://github.com/lindera/lindera-sqlite/issues/91)): Replace the lightweight custom FTS5 tokenizer once upstream supports lean, statically linkable dictionaries without bloating the single binary.
+6. **Unpin `cargo-dist` (`dist-workspace.toml`)**: Remove the `0.33.0` version pin once `cargo-dist 0.34.1+` fixes the invalid `$/.github` reusable workflow path bug.
+
 ---
 
 ## Dynamic Control: One Master Switch or 18 Independent Knobs
