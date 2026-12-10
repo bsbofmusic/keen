@@ -59,8 +59,8 @@ impl Env {
         std::fs::write(
             &config,
             format!(
-                "[provider]\nkind = \"none\"\n{search}\n[[collections]]\nname = \"wiki\"\npath = \"{}\"\ninclude_by_default = true\n",
-                vault.display()
+                "[provider]\nkind = \"none\"\n{search}\n[[collections]]\nname = \"wiki\"\npath = {}\ninclude_by_default = true\n",
+                serde_json::json!(vault)
             ),
         )
         .unwrap();
@@ -273,7 +273,7 @@ fn lock_is_free(path: &std::path::Path) -> bool {
 }
 
 /// `(pid, state)` of every process whose parent is `parent`.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn procs_of(parent: u32) -> Vec<(u32, char)> {
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir("/proc") else { return out };
@@ -768,6 +768,7 @@ fn mcp_search_detaches_one_background_refresh_and_keeps_stdio_clean() {
     // zombies, and nothing it ran may touch the JSON-RPC stream.
     wait_for_settled_stamp(&env.index_dir);
     let _ = payload(&c.call("keen_search", json!({ "query": "zebra" })));
+    #[cfg(target_os = "linux")]
     assert!(procs_of(c.child.id()).iter().all(|(_, state)| *state != 'Z'), "no zombie children");
     assert!(c.finish().success(), "keen mcp exits zero on stdin EOF");
     // Only now is stderr at EOF: reading it while the server still runs would
@@ -775,6 +776,7 @@ fn mcp_search_detaches_one_background_refresh_and_keeps_stdio_clean() {
     assert_eq!(c.stderr_text(), "", "MCP stdio must emit zero stderr");
 }
 
+#[cfg(unix)]
 #[test]
 fn mcp_search_reports_a_running_refresh_with_an_eta_and_launches_nothing() {
     let env = Env::with_search("auto_sync_cooldown_secs = 0");
@@ -794,6 +796,7 @@ fn mcp_search_reports_a_running_refresh_with_an_eta_and_launches_nothing() {
         "{notes:?}"
     );
     assert!(!notes.iter().any(|n| n == "index_refresh:wiki:requested"), "{notes:?}");
+    #[cfg(target_os = "linux")]
     assert!(procs_of(c.child.id()).is_empty(), "a busy collection must not start a second refresh");
     drop(holder);
 }
@@ -818,11 +821,14 @@ fn mcp_search_never_trusts_a_running_stamp_when_the_lock_is_free() {
 
     // The gate reaps whatever finished, so a later search leaves neither a
     // running child nor a zombie behind (a fresh stamp keeps it silent).
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !procs_of(c.child.id()).is_empty() {
-        assert!(Instant::now() < deadline, "a detached refresh was never reaped");
-        let _ = payload(&c.call("keen_search", json!({ "query": "zebra" })));
-        std::thread::sleep(Duration::from_millis(50));
+    #[cfg(target_os = "linux")]
+    {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !procs_of(c.child.id()).is_empty() {
+            assert!(Instant::now() < deadline, "a detached refresh was never reaped");
+            let _ = payload(&c.call("keen_search", json!({ "query": "zebra" })));
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 }
 
@@ -841,6 +847,7 @@ fn mcp_search_stays_silent_when_the_background_kill_switch_is_set() {
         notes.iter().all(|n| !n.starts_with("index_refresh")),
         "a switched-off gate must not add notes: {notes:?}"
     );
+    #[cfg(target_os = "linux")]
     assert!(procs_of(c.child.id()).is_empty(), "no child may be detached");
 }
 

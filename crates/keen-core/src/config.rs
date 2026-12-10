@@ -618,18 +618,33 @@ impl Config {
 }
 
 pub fn expand_home(s: &str) -> String {
+    #[cfg(windows)]
+    if s != "~" && !s.starts_with("~/") && !s.starts_with(r"~\") {
+        return s.to_string();
+    }
     let home = std::env::var("HOME").ok();
+    #[cfg(windows)]
+    let home = home.filter(|h| !h.trim().is_empty()).or_else(|| {
+        dirs::home_dir().and_then(|p| p.into_os_string().into_string().ok())
+    });
     expand_home_with(s, home.as_deref())
 }
 
 fn expand_home_with(s: &str, home: Option<&str>) -> String {
     let home = home.filter(|h| !h.trim().is_empty());
+    #[cfg(windows)]
+    if let (Some(h), Some(rest)) = (home, s.strip_prefix(r"~\")) {
+        return format!("{}\\{rest}", h.trim_end_matches(['/', '\\']));
+    }
     if s == "~" {
         if let Some(h) = home {
             return h.to_string();
         }
     } else if let Some(rest) = s.strip_prefix("~/") {
         if let Some(h) = home {
+            #[cfg(windows)]
+            let trimmed = h.trim_end_matches(['/', '\\']);
+            #[cfg(not(windows))]
             let trimmed = h.trim_end_matches('/');
             return if trimmed.is_empty() {
                 format!("/{rest}")
@@ -647,13 +662,11 @@ pub fn default_config_path() -> PathBuf {
             return PathBuf::from(p);
         }
     }
-    // Never hardcode a user directory: an unset or blank HOME falls back to a
-    // neutral relative root, and KEEN_CONFIG / `--config` still win over it.
-    let home = std::env::var("HOME")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| ".".into());
-    PathBuf::from(home).join(".config/keen/config.toml")
+    #[cfg(windows)]
+    let root = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    #[cfg(not(windows))]
+    let root = posix_home().join(".config");
+    root.join("keen").join("config.toml")
 }
 
 pub fn default_index_dir() -> PathBuf {
@@ -662,12 +675,20 @@ pub fn default_index_dir() -> PathBuf {
             return PathBuf::from(p);
         }
     }
-    // Same rule as `default_config_path`: no personal path baked into the binary.
-    let home = std::env::var("HOME")
+    #[cfg(windows)]
+    let root = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
+    #[cfg(not(windows))]
+    let root = posix_home().join(".local/state");
+    root.join("keen")
+}
+
+#[cfg(not(windows))]
+fn posix_home() -> PathBuf {
+    // Blank or unset HOME keeps these defaults relative to the caller.
+    std::env::var("HOME")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| ".".into());
-    PathBuf::from(home).join(".local/state/keen")
+        .map_or_else(|| PathBuf::from("."), PathBuf::from)
 }
 
 #[cfg(test)]
@@ -837,5 +858,37 @@ mrl_dimensions = 512
         assert_eq!(expand_home_with("~bob/notes", Some("/home/alice")), "~bob/notes");
         assert_eq!(expand_home_with("/abs/notes", Some("/home/alice")), "/abs/notes");
         assert_eq!(expand_home_with("rel/notes", Some("")), "rel/notes");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn expand_home_accepts_a_windows_separator() {
+        assert_eq!(expand_home_with(r"~\notes", Some(r"C:\Users\Alice\")), r"C:\Users\Alice\notes");
+        assert_eq!(expand_home_with(r"~\notes", Some(r"C:\")), r"C:\notes");
+        assert_eq!(expand_home_with(r"~\notes", None), r"~\notes");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_defaults_use_roaming_config_and_local_index() {
+        const PROBE: &str = "KEEN_TEST_WINDOWS_DEFAULTS";
+        if std::env::var_os(PROBE).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "config::tests::windows_defaults_use_roaming_config_and_local_index"])
+                .env(PROBE, "1")
+                .env("HOME", r"C:\FakeHome")
+                .env("KEEN_CONFIG", " ")
+                .env_remove("KEEN_INDEX_DIR")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+
+        let roaming = dirs::config_dir().unwrap();
+        let local = dirs::data_local_dir().unwrap();
+        assert_eq!(default_config_path(), roaming.join(r"keen\config.toml"));
+        assert_eq!(default_index_dir(), local.join("keen"));
     }
 }

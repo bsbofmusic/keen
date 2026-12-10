@@ -144,12 +144,9 @@ pub const MAX_QUERY_BYTES: usize = 2048;
 /// each hint becomes its own BM25F sub-query.
 pub const MAX_LEX_HINT_BYTES: usize = 512;
 
-/// How many nearest neighbours to fetch before a metadata filter is applied.
-///
-/// sqlite-vec cannot evaluate the filter inside the KNN scan (chunk metadata is
-/// not a vec0 column), so the arm over-fetches and post-filters. Without the
-/// post-filter a filtered query mixed unfiltered vector hits into the answer.
-const FILTERED_KNN_K: usize = 400;
+/// How many nearest neighbours to fetch when query operators require checking
+/// the original fields after KNN.
+const OPERATOR_KNN_K: usize = 400;
 /// Candidates each arm contributes per collection.
 const ARM_K: usize = 80;
 
@@ -1515,15 +1512,20 @@ impl<'a> Engine<'a> {
         let mut slot = std::mem::take(&mut *slots[idx].lock().unwrap_or_else(|e| e.into_inner()));
         if let Some(conn) = slot.conn.take() {
             if let (Some(qv), true) = (query_vec, slot.has_vectors) {
-                let k = if ctx.filter_sql.is_some() || !ctx.ops.is_plain() {
-                    FILTERED_KNN_K
-                } else {
+                let k = if ctx.ops.is_plain() {
                     ARM_K
+                } else {
+                    OPERATOR_KNN_K
                 };
-                let vec_result = vector::knn(&conn, qv, slot.dims, &collection.quantization, k)
-                    .and_then(|rows| {
-                        resolve_vector_rows(&conn, rows, ctx.filter_sql, ctx.ops, ctx.tok_opts, ARM_K)
-                    });
+                let vec_result = vector::knn_with_filter(
+                    &conn,
+                    qv,
+                    slot.dims,
+                    &collection.quantization,
+                    k,
+                    ctx.filter_sql,
+                )
+                .and_then(|rows| resolve_vector_rows(&conn, rows, ctx.ops, ctx.tok_opts, ARM_K));
                 match vec_result {
                     Ok(rows) => {
                         if !rows.is_empty() {
@@ -1625,7 +1627,7 @@ impl<'a> Engine<'a> {
         let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open(&path) else {
             return false;
         };
-        matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+        matches!(crate::autosync::try_lock(&file), Err(std::fs::TryLockError::WouldBlock))
     }
 
     /// Per-collection statistics, for `keen status`.
@@ -1892,56 +1894,34 @@ fn apply_autocut(hits: &mut Vec<Hit>, opts: &crate::autocut::AutoCutOptions) -> 
     before - hits.len()
 }
 
-/// Map KNN rows to chunk ids, applying both the metadata filter and query
-/// operators (`"exact phrase"`, `-exclusion`), keeping `want`.
+/// Map KNN rows that already satisfy the metadata filter to chunk ids. Verify
+/// query operators (`"exact phrase"`, `-exclusion`) on the original fields.
 ///
-/// The filter and operators are the same constraints the lexical arm enforces,
-/// so both arms answer the same question; ranks are positions among the
-/// surviving rows. When `ops.is_plain()` no text is read from disk.
+/// Ranks are positions among the surviving rows. A plain query does not load
+/// the fields inspected by query operators.
 fn resolve_vector_rows(
     conn: &rusqlite::Connection,
     rows: Vec<(i64, f32)>,
-    filter_sql: Option<&filter::CompiledFilter>,
     ops: &crate::query::Operators,
     tok_opts: crate::tokenize::TokenizeOptions,
     want: usize,
 ) -> Result<Vec<(String, String, f32)>> {
     let check_ops = !ops.is_plain();
     let quoted = crate::query::QuotedClauses::new(ops);
-    let sql = match (filter_sql, check_ops) {
-        (Some(f), true) => format!(
-            "SELECT c.chunk_id, c.path, COALESCE(d.title, ''), COALESCE(c.heading, ''), c.text, c.meta_json \
-             FROM vectors v \
-             JOIN chunks c ON c.chunk_id = v.chunk_id \
-             LEFT JOIN docs d ON d.path = c.path \
-             WHERE v.rowid = ?1 AND ({})",
-            f.sql_at(1)
-        ),
-        (None, true) => {
-            "SELECT c.chunk_id, c.path, COALESCE(d.title, ''), COALESCE(c.heading, ''), c.text, c.meta_json \
-             FROM vectors v \
-             JOIN chunks c ON c.chunk_id = v.chunk_id \
-             LEFT JOIN docs d ON d.path = c.path \
-             WHERE v.rowid = ?1"
-                .to_string()
-        }
-        (Some(f), false) => format!(
-            "SELECT c.chunk_id, c.path FROM vectors v JOIN chunks c ON c.chunk_id = v.chunk_id \
-             WHERE v.rowid = ?1 AND ({})",
-            f.sql_at(1)
-        ),
-        (None, false) => "SELECT v.chunk_id, COALESCE(c.path, '') FROM vectors v \
-             LEFT JOIN chunks c ON c.chunk_id = v.chunk_id WHERE v.rowid = ?1"
-            .to_string(),
+    let sql = if check_ops {
+        "SELECT c.chunk_id, c.path, COALESCE(d.title, ''), COALESCE(c.heading, ''), c.text, c.meta_json
+         FROM vectors v
+         JOIN chunks c ON c.chunk_id = v.chunk_id
+         LEFT JOIN docs d ON d.path = c.path
+         WHERE v.rowid = ?1"
+    } else {
+        "SELECT v.chunk_id, COALESCE(c.path, '') FROM vectors v
+         LEFT JOIN chunks c ON c.chunk_id = v.chunk_id WHERE v.rowid = ?1"
     };
-    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut stmt = conn.prepare_cached(sql)?;
     let mut out = Vec::new();
     for (rowid, distance) in rows {
-        let mut args: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::Integer(rowid)];
-        if let Some(f) = filter_sql {
-            args.extend(f.args.iter().cloned());
-        }
-        let mut q = stmt.query(rusqlite::params_from_iter(args.iter()))?;
+        let mut q = stmt.query([rowid])?;
         if let Some(r) = q.next()? {
             let cid: String = r.get(0)?;
             let path: String = r.get(1)?;
@@ -2021,10 +2001,10 @@ kind = "none"
 
 [[collections]]
 name = "wiki"
-path = "{}"
+path = {}
 include_by_default = true
 "#,
-            vault.display()
+            serde_json::json!(vault)
         ))
         .unwrap();
         (idx, cfg)
@@ -2253,10 +2233,10 @@ kind = "none"
 
 [[collections]]
 name = "c"
-path = "{}"
+path = {}
 include_by_default = true
 "#,
-            vault.display()
+            serde_json::json!(vault)
         ))
         .unwrap();
         (idx, cfg)
@@ -2363,11 +2343,11 @@ kind = "none"
 
 [[collections]]
 name = "c"
-path = "{}"
+path = {}
 include_by_default = true
 recency_half_life_days = 365
 "#,
-            vault.display()
+            serde_json::json!(vault)
         ))
         .unwrap();
         (idx, cfg)
@@ -2475,11 +2455,11 @@ kind = "none"
 
 [[collections]]
 name = "c"
-path = "{}"
+path = {}
 include_by_default = true
 {}
 "#,
-            vault.display(),
+            serde_json::json!(vault),
             hl
         ))
         .unwrap();
@@ -2564,10 +2544,10 @@ max_per_path = 0
 
 [[collections]]
 name = "wiki"
-path = "{}"
+path = {}
 include_by_default = true
 "#,
-            vault.display()
+            serde_json::json!(vault)
         ))
         .unwrap()
     }
@@ -2866,15 +2846,16 @@ native_dims = 8
 
 [[collections]]
 name = "a"
-path = "{v}/a"
+path = {a}
 include_by_default = true
 
 [[collections]]
 name = "b"
-path = "{v}/b"
+path = {b}
 include_by_default = true
 "#,
-            v = vault.display()
+            a = serde_json::json!(vault.join("a")),
+            b = serde_json::json!(vault.join("b")),
         ))
         .unwrap()
     }
@@ -3011,11 +2992,11 @@ native_dims = 8
 
 [[collections]]
 name = "a"
-path = "{}/a"
+path = {}
 include_by_default = true
 "#,
             f.url,
-            f.vault.display()
+            serde_json::json!(f.vault.join("a"))
         ))
         .unwrap();
         let e = Engine::new(&cfg, f.idx.clone());
@@ -3031,7 +3012,7 @@ include_by_default = true
             .truncate(false)
             .open(f.idx.join("collections/b.sqlite.sync"))
             .unwrap();
-        holder.try_lock().unwrap();
+        crate::autosync::try_lock(&holder).unwrap();
 
         assert!(e.prune_orphans().unwrap().is_empty(), "a collection a refresh owns is never deleted");
         assert!(orphan.exists(), "the running refresh keeps its database");
@@ -3062,11 +3043,11 @@ query_cache_enabled = false
 
 [[collections]]
 name = "a"
-path = "{}/a"
+path = {}
 include_by_default = true
 "#,
             f.url,
-            f.vault.display()
+            serde_json::json!(f.vault.join("a"))
         ))
         .unwrap();
         fs::write(f.idx.join("query_cache.db"), b"x").unwrap();
@@ -3177,10 +3158,10 @@ kind = "none"
 
 [[collections]]
 name = "wiki"
-path = "{}"
+path = {}
 include_by_default = true
 "#,
-            vault.display(),
+            serde_json::json!(vault),
             synonyms = r#"[synonyms]
 groups = [["K8s", "Kubernetes"]]"#,
         ))
@@ -3549,22 +3530,22 @@ groups = [["现金流", "同义词测试"]]
 
 [[collections]]
 name = "alpha"
-path = "{}"
+path = {}
 include_by_default = true
 
 [[collections]]
 name = "beta"
-path = "{}"
+path = {}
 include_by_default = true
 
 [[collections]]
 name = "gamma"
-path = "{}"
+path = {}
 include_by_default = true
 "#,
-                v_a.display(),
-                v_b.display(),
-                v_c.display()
+                serde_json::json!(v_a),
+                serde_json::json!(v_b),
+                serde_json::json!(v_c)
             ))
             .unwrap()
         };
@@ -3705,10 +3686,10 @@ full_blood = false
 
 [[collections]]
 name = "wiki"
-path = "{}"
+path = {}
 include_by_default = true
 "#,
-            vault.display()
+            serde_json::json!(vault)
         ))
         .unwrap();
         let engine = Engine::new(&cfg, idx);
@@ -3775,10 +3756,10 @@ native_dims = 8
 
 [[collections]]
 name = "wiki"
-path = "{}"
+path = {}
 include_by_default = true
 "#,
-            vault.display()
+            serde_json::json!(vault)
         ))
         .unwrap();
         let emb = crate::provider::Embedder::from_config(&cfg).unwrap().unwrap();

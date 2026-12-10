@@ -1,0 +1,10 @@
+- name: Set musl C flags for sqlite-vec
+  if: contains(matrix.targets, 'x86_64-unknown-linux-musl') || contains(matrix.targets, 'aarch64-unknown-linux-musl')
+  shell: bash
+  run: |
+    target="$(uname -m)_unknown_linux_musl"
+    {
+      echo "CC_$target=musl-gcc"
+      echo "CC_SHELL_ESCAPED_FLAGS=1"
+      echo "CFLAGS_$target=-include \"$GITHUB_WORKSPACE/scripts/musl-compat.h\""
+    } >> "$GITHUB_ENV"

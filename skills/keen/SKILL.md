@@ -9,6 +9,12 @@ description: "Use keen for semantic and hybrid recall over a local Markdown vaul
 recall router, not as a fact source: it returns ranked passages with path,
 heading, line range and score, and never quotes verbatim for you from memory.
 
+For a fresh installation, use the [release installers](https://github.com/bsbofmusic/keen/releases/latest)
+and run `keen init --path <notes-directory>`. It builds a keyword index you
+can query immediately. Repeating the command for the same collection keeps
+your config and indexes incrementally. Add a provider and explicitly run
+`keen index` when you want to embed. Existing v0.4.5 indexes are compatible.
+
 ## When to use
 
 Reach for `keen` when the user remembers the *meaning* but not the *wording*:
@@ -37,7 +43,7 @@ Use `keen_search` (MCP) or `keen search --query …` (CLI). Useful arguments:
 - `filter`: `path startswith 'concepts/'`, `status == 'stable'`,
   `type == 'concept'`, `started_at startswith '2026-11'`, `tag == 'rust'`,
   `has:created`. Any frontmatter key `keen_metadata` lists is filterable; the
-  filter narrows both the BM25F and the vector arm.
+  filter narrows both arms, including the eligible rows before vector top‑k.
 - `keen_get {path, from_line, max_lines}` returns exact source lines of an
   indexed note (≤ 2000); `stale: true` means the file changed since indexing.
 
@@ -150,8 +156,8 @@ catch up through `auto_sync` (`[search].auto_sync = true`,
 `auto_sync_cooldown_secs = 60`): a search runs an O(1) gate *after* the answer is
 built — two stats and one non-blocking lock per collection, no vault walk and no
 database open — and when something needs work it detaches one
-`keen index --background` child (`setsid()`, `nice +10`, null stdio, reaped by
-the parent on the next gate call). The query
+`keen index --background` child with null stdio (a separate session on Unix,
+no console window on Windows). The query
 answers immediately from the current index and never waits; vault files are
 never written, and a `--mode lexical` search passes `--no-embed` to that child,
 so a lexical refresh costs zero vectors and zero provider requests. To rebuild
@@ -211,7 +217,7 @@ Read `notes[]` before trusting a thin or empty result:
 | `query_cache_hit` | the query embedding came from the LRU cache | informational. The key includes endpoint, model, dims and instruction |
 | `index_refresh:<coll>:requested` | the O(1) gate found the collection outside its cooldown and detached one `keen index --background` for it; the hits above come from the index as it was | retry the search shortly; the refresh is already running |
 | `index_refresh:<coll>:running` / `index_refresh:<coll>:running:eta~<n>s` | another refresh holds the collection's sync lock (the ETA comes from the last run's `sync_last_secs`); no second child was started | retry after the estimate; nothing to do |
-| `index_refresh:<coll>:skipped:<reason>` | `not_built` (run `keen index` once), `vault_missing` (the collection path is gone), `backoff` (the last run stopped early: `error`, `embed_limit` or `embed_deferred`), `lock_error`, `spawn_failed`, `unsupported_platform` (non-Unix: no detached refresh) | for `backoff`/`spawn_failed` inspect `keen doctor` `diagnostics` and run `keen index --collection <coll>` |
+| `index_refresh:<coll>:skipped:<reason>` | `not_built` (run `keen index` once), `vault_missing` (the collection path is gone), `backoff` (the last run stopped early: `error`, `embed_limit` or `embed_deferred`), `lock_error`, `spawn_failed` | for `backoff`/`spawn_failed` inspect `keen doctor` `diagnostics` and run `keen index --collection <coll>` |
 | `index_refresh_reminder: …` | at least one refresh is running or was just triggered; results came from the current index, so the newest edits may be missing | retry the search shortly |
 
 `--explain` also gives `routing.alpha` (`0.0` = pure BM25: no provider, or an

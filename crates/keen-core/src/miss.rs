@@ -714,11 +714,11 @@ kind = "none"
 
 [[collections]]
 name = "wiki"
-path = "{}"
+path = {}
 include_by_default = true
 {extra}
 "#,
-            vault.display()
+            serde_json::json!(vault)
         ))
         .unwrap()
     }
@@ -921,15 +921,15 @@ include_by_default = true
             r#"
 [[collections]]
 name = "ghost"
-path = "{v}"
+path = {v}
 include_by_default = true
 
 [[collections]]
 name = "broken"
-path = "{v}"
+path = {v}
 include_by_default = true
 "#,
-            v = vault.display()
+            v = serde_json::json!(vault)
         );
         let cfg = config(&vault, &extra);
         let r = miss(&cfg, &idx, "a.md", None).unwrap();

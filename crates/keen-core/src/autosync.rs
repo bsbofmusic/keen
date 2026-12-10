@@ -15,7 +15,7 @@
 //!    Every time difference self-heals a future timestamp (`ts > now` counts as
 //!    expired).
 //! 3. **One merged child.** Every eligible collection goes to a single
-//!    `keen index --background --collections a,b,c`, detached with `setsid` and
+//!    `keen index --background --collections a,b,c`, detached with platform APIs and
 //!    null stdio, so the MCP JSON-RPC channel and the caller's stdout stay
 //!    untouched and the query never waits for indexing.
 //!
@@ -123,6 +123,57 @@ fn read_stamp(file: &mut File) -> Option<SyncStamp> {
     parse_stamp(&text)
 }
 
+#[cfg(not(windows))]
+pub(crate) fn lock(file: &File) -> std::io::Result<()> {
+    file.lock()
+}
+
+#[cfg(windows)]
+pub(crate) fn lock(file: &File) -> std::io::Result<()> {
+    lock_windows(file, 0)
+}
+
+pub(crate) fn try_lock(file: &File) -> Result<(), TryLockError> {
+    #[cfg(not(windows))]
+    {
+        file.try_lock()
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
+        use windows_sys::Win32::Storage::FileSystem::LOCKFILE_FAIL_IMMEDIATELY;
+
+        lock_windows(file, LOCKFILE_FAIL_IMMEDIATELY).map_err(|err| {
+            if err.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32) {
+                TryLockError::WouldBlock
+            } else {
+                TryLockError::Error(err)
+            }
+        })
+    }
+}
+
+#[cfg(windows)]
+fn lock_windows(file: &File, flags: u32) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{LockFileEx, LOCKFILE_EXCLUSIVE_LOCK};
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+
+    // Windows byte locks are mandatory. Lock at 4 GiB so even a buffered
+    // read of the short stamp cannot overlap the locked byte.
+    let mut offset = OVERLAPPED::default();
+    offset.Anonymous.Anonymous.OffsetHigh = 1;
+    // SAFETY: the handle is valid for this call and was opened synchronously.
+    // Closing the file releases the lock.
+    let ok = unsafe {
+        LockFileEx(file.as_raw_handle(), flags | LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &mut offset)
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// The stamp as it is on disk right now, without taking the lock. Only good
 /// enough to tell a hand-off window from a real refresh in progress.
 pub(crate) fn stamp_on_disk(path: &Path) -> Option<SyncStamp> {
@@ -151,7 +202,27 @@ fn pid_alive(pid: u32) -> bool {
     rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn pid_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: only request wait access and close the handle after the probe.
+    unsafe {
+        let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if process.is_null() {
+            return std::io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED as i32);
+        }
+        let alive = WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+        CloseHandle(process);
+        alive
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn pid_alive(_pid: u32) -> bool {
     false
 }
@@ -225,15 +296,11 @@ pub fn mark_background_error(index_dir: &Path, name: &str) {
     else {
         return;
     };
-    // The parent re-stamps `spawning:` microseconds after `spawn()`, and this
-    // child can fail inside that very window (a missing credential dies before
-    // it ever indexes anything). One `try_lock` therefore makes the
-    // ghost-into-backoff hand-off a coin flip: lose it and a dead `spawning:`
-    // stamp outlives the failure, the next search waits on nothing, and
-    // `keen doctor` never sees the lag. Retry across the parent's write instead.
+    // A child can fail while the parent still has the lock to publish its pid.
+    // Retry across that hand-off and update only our own spawn marker.
     for attempt in 0..40 {
-        if file.try_lock().is_ok() {
-            if matches!(read_stamp(&mut file), Some(SyncStamp::Spawning { .. })) {
+        if try_lock(&file).is_ok() {
+            if matches!(read_stamp(&mut file), Some(SyncStamp::Spawning { pid, .. }) if pid == std::process::id()) {
                 let _ = write_stamp(&mut file, &stamp_backoff(now_millis(), "error"));
             }
             return;
@@ -257,7 +324,7 @@ enum Decision {
     /// A refresh is already in flight, with an ETA when one is known.
     Running(Option<u64>),
     /// Refresh this collection now.
-    Request,
+    Request(File),
 }
 
 fn skipped(name: &str, reason: &str) -> Decision {
@@ -277,7 +344,7 @@ fn decide(
     if !sw.auto_sync || bg_spawn_disabled() {
         return Decision::Silent;
     }
-    if !cfg!(unix) {
+    if !cfg!(any(unix, windows)) {
         return skipped(name, "unsupported_platform");
     }
     let Some(c) = cfg.collection(name) else {
@@ -296,7 +363,7 @@ fn decide(
         Ok(f) => f,
         Err(_) => return skipped(name, "lock_error"),
     };
-    match file.try_lock() {
+    match try_lock(&file) {
         Err(TryLockError::WouldBlock) => Decision::Running(running_eta(read_stamp(&mut file), now_ms)),
         Err(TryLockError::Error(_)) => skipped(name, "lock_error"),
         Ok(()) => {
@@ -316,11 +383,12 @@ fn decide(
                     skipped(name, "backoff")
                 }
                 _ => {
-                    // Close the window between releasing this lock and the child
-                    // taking it: another process that wins the race sees a live
-                    // `spawning:` pid and waits instead of launching a second run.
-                    let _ = write_stamp(&mut file, &stamp_spawning(now_ms, std::process::id()));
-                    Decision::Request
+                    // Clear any stale `running:` stamp before the child can
+                    // observe it. Keep the lock until its pid is published.
+                    if write_stamp(&mut file, &stamp_spawning(now_ms, std::process::id())).is_err() {
+                        return skipped(name, "lock_error");
+                    }
+                    Decision::Request(file)
                 }
             }
         }
@@ -360,7 +428,7 @@ pub fn request_background_refresh(
     let cooldown_ms = u128::from(cfg.search.auto_sync_cooldown_secs).saturating_mul(1000);
 
     let mut notes: Vec<String> = Vec::new();
-    let mut requested: Vec<String> = Vec::new();
+    let mut requested = Vec::new();
     let mut active: Vec<(String, Option<u64>)> = Vec::new();
 
     for name in names {
@@ -381,23 +449,31 @@ pub fn request_background_refresh(
                 notes.push(note);
                 active.push((name.clone(), eta));
             }
-            Decision::Request => requested.push(name.clone()),
+            Decision::Request(file) => requested.push((name.clone(), file)),
         }
     }
 
     if !requested.is_empty() {
         match spawn_refresh(&requested, index_dir, config_path, sw.vectors) {
-            Ok(()) => {
-                for name in &requested {
+            Ok(child) => {
+                if let Some(child) = child {
+                    let stamp = stamp_spawning(now_millis(), child.id());
+                    for (_, file) in &mut requested {
+                        let _ = write_stamp(file, &stamp);
+                    }
+                    let collections = requested.iter().map(|(name, _)| name.clone()).collect();
+                    tracked().push(TrackedChild { child, collections });
+                }
+                for name in release_requests(requested) {
                     diaglog::record(
                         index_dir,
-                        LogEvent::new("info", "index_refresh_requested").with_collection(name),
+                        LogEvent::new("info", "index_refresh_requested").with_collection(&name),
                     );
                     notes.push(format!("index_refresh:{name}:requested"));
-                    active.push((name.clone(), None));
+                    active.push((name, None));
                 }
             }
-            Err(err) => record_spawn_failure(&requested, index_dir, format!("{err:#}"), &mut notes),
+            Err(err) => record_spawn_failure(requested, index_dir, format!("{err:#}"), &mut notes),
         }
     }
 
@@ -406,28 +482,28 @@ pub fn request_background_refresh(
     notes
 }
 
+fn release_requests(requested: Vec<(String, File)>) -> Vec<String> {
+    requested.into_iter().map(|(name, _)| name).collect()
+}
+
 /// The child never started: hand every collection back to the gate as a
 /// `backoff:` instead of leaving a `spawning:` stamp that a search inside the
 /// 2 s window would read as "a refresh is running".
 fn record_spawn_failure(
-    collections: &[String],
+    mut requested: Vec<(String, File)>,
     index_dir: &Path,
     detail: String,
     notes: &mut Vec<String>,
 ) {
-    let me = std::process::id();
-    for name in collections {
-        if let Ok(mut file) = OpenOptions::new().read(true).write(true).open(lock_path(index_dir, name)) {
-            if file.try_lock().is_ok()
-                && matches!(read_stamp(&mut file), Some(SyncStamp::Spawning { pid, .. }) if pid == me)
-            {
-                let _ = write_stamp(&mut file, &stamp_backoff(now_millis(), "spawn_failed"));
-            }
-        }
+    let stamp = stamp_backoff(now_millis(), "spawn_failed");
+    for (_, file) in &mut requested {
+        let _ = write_stamp(file, &stamp);
+    }
+    for name in release_requests(requested) {
         diaglog::record(
             index_dir,
             LogEvent::new("error", "index_refresh_error")
-                .with_collection(name)
+                .with_collection(&name)
                 .with_detail(detail.clone()),
         );
         notes.push(format!("index_refresh:{name}:skipped:spawn_failed"));
@@ -436,19 +512,20 @@ fn record_spawn_failure(
 
 /// Launch one detached `keen index --background` for every requested collection.
 fn spawn_refresh(
-    collections: &[String],
+    requested: &[(String, File)],
     index_dir: &Path,
     config_path: Option<&Path>,
     want_embed: bool,
-) -> Result<()> {
+) -> Result<Option<Child>> {
     // A unit-test harness is not `keen`: re-executing it would fork-bomb the
     // test run. The gate itself stays fully exercised; the real child is
     // covered end to end by the `keen-cli` black-box tests.
     if cfg!(test) {
-        return Ok(());
+        return Ok(None);
     }
     let exe = std::env::current_exe().context("resolve the keen executable")?;
     let mut cmd = Command::new(exe);
+    let collections: Vec<_> = requested.iter().map(|(name, _)| name.as_str()).collect();
     cmd.arg("index")
         .arg("--background")
         .arg("--collections")
@@ -490,29 +567,15 @@ fn spawn_refresh(
             });
         }
     }
-    let child = cmd.spawn().context("spawn the background refresh")?;
-    restamp_spawning(collections, index_dir, child.id());
-    tracked().push(TrackedChild { child, collections: collections.to_vec() });
-    Ok(())
-}
-
-/// Point the `spawning:` stamps at the child now that its pid is known — but
-/// only while they still hold this process's marker, because the child may
-/// already have taken the lock and written `running:`.
-fn restamp_spawning(collections: &[String], index_dir: &Path, child_pid: u32) {
-    let me = std::process::id();
-    for name in collections {
-        let Ok(mut file) = OpenOptions::new().read(true).write(true).open(lock_path(index_dir, name))
-        else {
-            continue;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::{
+            BELOW_NORMAL_PRIORITY_CLASS, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS,
         };
-        if file.try_lock().is_err() {
-            continue;
-        }
-        if matches!(read_stamp(&mut file), Some(SyncStamp::Spawning { pid, .. }) if pid == me) {
-            let _ = write_stamp(&mut file, &stamp_spawning(now_millis(), child_pid));
-        }
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | BELOW_NORMAL_PRIORITY_CLASS);
     }
+    cmd.spawn().map(Some).context("spawn the background refresh")
 }
 
 #[cfg(test)]
@@ -546,7 +609,7 @@ mod tests {
         }
         let cfg: Config = toml::from_str(&format!(
             "[provider]\nkind = \"none\"\n[search]\nauto_sync_cooldown_secs = 60\n\
-             [[collections]]\nname = \"wiki\"\npath = \"{}\"\ninclude_by_default = true\n",
+             [[collections]]\nname = \"wiki\"\npath = '{}'\ninclude_by_default = true\n",
             vault.display()
         ))
         .unwrap();
@@ -638,12 +701,9 @@ mod tests {
     #[test]
     fn a_disabled_switch_is_silent_and_never_opens_the_lock() {
         let f = fixture("disabled", true);
-        let cfg: Config = toml::from_str(&format!(
-            "[provider]\nkind = \"none\"\n[search]\nfull_blood = false\nauto_sync = false\n\
-             [[collections]]\nname = \"wiki\"\npath = \"{}\"\ninclude_by_default = true\n",
-            f.root.join("vault").display()
-        ))
-        .unwrap();
+        let mut cfg = f.cfg.clone();
+        cfg.search.full_blood = false;
+        cfg.search.auto_sync = false;
         let sw = switches(&cfg);
         assert!(matches!(decide_now(&f, &sw), Decision::Silent));
         assert!(notes(&f, &sw).is_empty(), "a switched-off gate says nothing at all");
@@ -655,20 +715,18 @@ mod tests {
         let f = fixture("spawnfail", true);
         let sw = switches(&f.cfg);
         // The gate stamps `spawning:` before it lets go of the lock.
-        assert!(matches!(decide_now(&f, &sw), Decision::Request));
+        let Decision::Request(file) = decide_now(&f, &sw) else {
+            panic!("refresh was not requested");
+        };
 
         let mut notes = Vec::new();
-        record_spawn_failure(&["wiki".to_string()], &f.index_dir, "boom".into(), &mut notes);
+        record_spawn_failure(vec![("wiki".into(), file)], &f.index_dir, "boom".into(), &mut notes);
         assert_eq!(notes, vec!["index_refresh:wiki:skipped:spawn_failed".to_string()]);
         assert!(
             matches!(stamp_of(&f), Some(SyncStamp::Backoff { phase, .. }) if phase == "spawn_failed"),
             "{:?}",
             stamp_of(&f)
         );
-        // A stamp that is not ours is never rewritten: another process owns it.
-        write(&f, &stamp_spawning(now_millis(), 1));
-        record_spawn_failure(&["wiki".to_string()], &f.index_dir, "boom".into(), &mut Vec::new());
-        assert!(matches!(stamp_of(&f), Some(SyncStamp::Spawning { pid: 1, .. })), "{:?}", stamp_of(&f));
     }
 
     #[test]
@@ -688,7 +746,7 @@ mod tests {
         cfg.provider.model = "stub".into();
         cfg.provider.native_dims = 8;
         let hybrid = switches(&cfg);
-        assert!(matches!(decide_now(&f, &hybrid), Decision::Request));
+        assert!(matches!(decide_now(&f, &hybrid), Decision::Request(_)));
         // The hybrid gate just stamped `spawning:`; an offline search must read
         // the same backoff again rather than that stamp.
         write(&f, &stamp_backoff(now_millis(), "embed_deferred"));
@@ -702,7 +760,7 @@ mod tests {
         let sw = switches(&f.cfg);
         // No process holds the lock: the stamp is a crash remnant, so refresh.
         write(&f, &stamp_running(now_millis(), 900));
-        assert!(matches!(decide_now(&f, &sw), Decision::Request));
+        assert!(matches!(decide_now(&f, &sw), Decision::Request(_)));
         assert!(
             matches!(parse_stamp(&fs::read_to_string(lock_path(&f.index_dir, "wiki")).unwrap()),
                 Some(SyncStamp::Spawning { .. })),
@@ -714,21 +772,21 @@ mod tests {
     fn a_held_lock_reports_running_with_a_usable_eta() {
         let f = fixture("held", true);
         let sw = switches(&f.cfg);
-        let holder = OpenOptions::new()
+        let mut holder = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(lock_path(&f.index_dir, "wiki"))
             .unwrap();
-        holder.try_lock().unwrap();
-        write(&f, &stamp_running(now_millis(), 30));
+        try_lock(&holder).unwrap();
+        write_stamp(&mut holder, &stamp_running(now_millis(), 30)).unwrap();
         assert!(matches!(decide_now(&f, &sw), Decision::Running(Some(rem)) if rem > 0 && rem <= 30));
 
         // An expired or unknown estimate degrades to a plain `running`.
-        write(&f, &stamp_running(now_millis() - 60_000, 30));
+        write_stamp(&mut holder, &stamp_running(now_millis() - 60_000, 30)).unwrap();
         assert!(matches!(decide_now(&f, &sw), Decision::Running(None)));
-        write(&f, &stamp_running(now_millis(), 0));
+        write_stamp(&mut holder, &stamp_running(now_millis(), 0)).unwrap();
         assert!(matches!(decide_now(&f, &sw), Decision::Running(None)));
         drop(holder);
     }
@@ -742,11 +800,11 @@ mod tests {
 
         // This process is alive, so a stale timestamp must still heal.
         write(&f, &stamp_spawning(now_millis() - 10_000, std::process::id()));
-        assert!(matches!(decide_now(&f, &sw), Decision::Request));
+        assert!(matches!(decide_now(&f, &sw), Decision::Request(_)));
 
-        // pid 1 exists but is not ours; a pid that cannot exist is dead.
+        // A pid that cannot exist is dead.
         write(&f, &stamp_spawning(now_millis(), u32::MAX - 1));
-        assert!(matches!(decide_now(&f, &sw), Decision::Request));
+        assert!(matches!(decide_now(&f, &sw), Decision::Request(_)));
     }
 
     #[cfg(unix)]
@@ -756,6 +814,15 @@ mod tests {
             assert!(!pid_alive(pid), "invalid pid {pid}");
         }
         assert!(pid_alive(std::process::id()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_terminated_windows_process_is_not_live_even_with_an_open_handle() {
+        // 259 is a valid exit code as well as the Win32 STILL_ACTIVE sentinel.
+        let mut child = Command::new("cmd.exe").args(["/C", "exit", "259"]).spawn().unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(259));
+        assert!(!pid_alive(child.id()));
     }
 
     #[test]
@@ -780,9 +847,9 @@ mod tests {
     fn mark_background_error_retries_across_transient_lock_contention() {
         let f = fixture("err-retry", true);
         let p = lock_path(&f.index_dir, "wiki");
-        write(&f, &stamp_spawning(now_millis(), 9999));
+        write(&f, &stamp_spawning(now_millis(), std::process::id()));
         let holder = OpenOptions::new().read(true).write(true).open(&p).unwrap();
-        holder.try_lock().unwrap();
+        try_lock(&holder).unwrap();
         let releaser = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(30));
             drop(holder);
@@ -794,5 +861,15 @@ mod tests {
             "transient parent lock must not leave a dead spawning stamp: {:?}",
             stamp_of(&f)
         );
+    }
+
+    #[test]
+    fn an_old_child_cannot_overwrite_a_new_spawn() {
+        let f = fixture("err-stale", true);
+        write(&f, &stamp_spawning(now_millis(), 0));
+
+        mark_background_error(&f.index_dir, "wiki");
+
+        assert!(matches!(stamp_of(&f), Some(SyncStamp::Spawning { pid: 0, .. })));
     }
 }

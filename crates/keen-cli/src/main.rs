@@ -1,7 +1,7 @@
 //! `keen` command line interface.
 //!
 //! Nine verbs:
-//!   init    create the initial config
+//!   init    create the config and build the initial keyword index
 //!   index   build/refresh the derived index
 //!   search  query
 //!   get     fetch chunk text by id or by path
@@ -15,13 +15,13 @@
 //!
 //! Everything prints JSON on stdout. Nothing here ever writes to the vault.
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use clap::builder::{OsStringValueParser, TypedValueParser as _};
 use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand};
 use keen_core::config::{default_config_path, default_index_dir, Config};
 use keen_core::search::{Engine, SearchRequest};
-use keen_core::writer::{index_collection, index_paths, EmbedPass, IndexPlan};
+use keen_core::writer::{index_collection, index_paths, EmbedPass, IndexPlan, ManualIndexLock};
 use keen_core::{chunk::ChunkOptions, scan::ScanOptions};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -64,7 +64,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Generate a ready-to-run full-blood config file for a Markdown directory
+    /// Configure a Markdown directory and build its keyword index
     Init(InitArgs),
     /// Build or refresh the derived index
     Index(IndexArgs),
@@ -142,10 +142,10 @@ struct PruneArgs {
 #[derive(Args, Debug)]
 #[command(args_override_self = true, allow_negative_numbers = true)]
 struct Common {
-    /// Config file [default: $KEEN_CONFIG or ~/.config/keen/config.toml]
+    /// Config file [default: $KEEN_CONFIG or the platform's Keen config directory]
     #[arg(long, value_name = "PATH", value_parser = OsStringValueParser::new().map(PathBuf::from))]
     config: Option<PathBuf>,
-    /// Index directory [default: $KEEN_INDEX_DIR or ~/.local/state/keen]
+    /// Index directory [default: $KEEN_INDEX_DIR or the platform's Keen index directory]
     #[arg(long, value_name = "DIR", value_parser = OsStringValueParser::new().map(PathBuf::from))]
     index_dir: Option<PathBuf>,
     /// Accepted for compatibility; output is always JSON
@@ -469,6 +469,21 @@ fn print_json(v: &Value) {
 
 fn cmd_index(args: IndexArgs) -> Result<()> {
     let (cfg, index_dir) = load_config(&args.common)?;
+    let background = args.background;
+    let reports = run_index(args, &cfg, &index_dir, None)?;
+    // Detached refreshes report failures through the diagnostic log.
+    if background {
+        return Ok(());
+    }
+    print_index_result(json!({}), reports)
+}
+
+fn run_index(
+    args: IndexArgs,
+    cfg: &Config,
+    index_dir: &std::path::Path,
+    mut manual_lock: Option<&mut ManualIndexLock<'_>>,
+) -> Result<Vec<Value>> {
     let max_pending = helpers::embed_budget(args.embed_all, args.embed_limit, cfg.index.embed_limit);
 
     // `all` is a keyword, not a collection name; keep it spelled the same way
@@ -516,7 +531,7 @@ fn cmd_index(args: IndexArgs) -> Result<()> {
     let embedder = if args.no_embed {
         None
     } else {
-        keen_core::provider::Embedder::from_config(&cfg)?
+        keen_core::provider::Embedder::from_config(cfg)?
     };
     let mut reports = Vec::new();
 
@@ -553,7 +568,7 @@ fn cmd_index(args: IndexArgs) -> Result<()> {
         let held = match prelock {
             PreLock::SkippedBusy => continue,
             PreLock::Err(detail) => {
-                refresh_error(&index_dir, name, detail);
+                refresh_error(index_dir, name, detail);
                 continue;
             }
             PreLock::Held(lock) => Some(lock),
@@ -572,8 +587,8 @@ fn cmd_index(args: IndexArgs) -> Result<()> {
         let dims = match helpers::storage_dims(cfg.dims_for(c), profile_has_vectors && c.embed, name) {
             Ok(dims) => dims,
             Err(e) if args.background => {
-                refresh_error(&index_dir, name, format!("{e:#}"));
-                keen_core::autosync::mark_background_error(&index_dir, name);
+                refresh_error(index_dir, name, format!("{e:#}"));
+                keen_core::autosync::mark_background_error(index_dir, name);
                 continue;
             }
             Err(e) => return Err(e),
@@ -582,11 +597,11 @@ fn cmd_index(args: IndexArgs) -> Result<()> {
         if !vault.is_dir() {
             if args.background {
                 refresh_error(
-                    &index_dir,
+                    index_dir,
                     name,
                     format!("collection `{name}` path is not a directory: {}", c.path),
                 );
-                keen_core::autosync::mark_background_error(&index_dir, name);
+                keen_core::autosync::mark_background_error(index_dir, name);
                 continue;
             }
             bail!("collection `{name}` path is not a directory: {}", c.path);
@@ -624,13 +639,16 @@ fn cmd_index(args: IndexArgs) -> Result<()> {
         let index_started = std::time::Instant::now();
         let outcome = match (held, args.paths.is_empty()) {
             (Some(lock), true) => keen_core::writer::index_collection_with_lock(&plan, lock),
-            (None, true) => index_collection(&plan, mode),
+            (None, true) => match manual_lock.as_deref_mut() {
+                Some(lock) => lock.index(&plan),
+                None => index_collection(&plan, mode),
+            },
             (_, false) => index_paths(&plan, &args.paths, args.force),
         };
         let report = match outcome {
             Ok(report) => report,
             Err(e) if args.background => {
-                refresh_error(&index_dir, name, format!("{e:#}"));
+                refresh_error(index_dir, name, format!("{e:#}"));
                 continue;
             }
             Err(e) => return Err(e),
@@ -640,7 +658,7 @@ fn cmd_index(args: IndexArgs) -> Result<()> {
         // line `keen doctor` reads to name the collection.
         if args.background && report.errors > 0 {
             refresh_error(
-                &index_dir,
+                index_dir,
                 name,
                 report
                     .first_error
@@ -655,7 +673,7 @@ fn cmd_index(args: IndexArgs) -> Result<()> {
                 format!("{} ({} total)", report.scan_warnings[0], report.scan_warnings.len())
             };
             keen_core::diaglog::record(
-                &index_dir,
+                index_dir,
                 keen_core::diaglog::LogEvent::new("warn", "scan_warning")
                     .with_collection(name)
                     .with_detail(detail),
@@ -670,7 +688,7 @@ fn cmd_index(args: IndexArgs) -> Result<()> {
             && !(c.embed && profile_has_vectors && report.pending_chunks > 0)
         {
             keen_core::diaglog::record(
-                &index_dir,
+                index_dir,
                 keen_core::diaglog::LogEvent::new("info", "index_complete")
                     .with_collection(name)
                     .with_elapsed_ms(index_started.elapsed().as_millis() as u64)
@@ -717,39 +735,30 @@ fn cmd_index(args: IndexArgs) -> Result<()> {
         }
         reports.push(entry);
     }
+    Ok(reports)
+}
 
-    // Every collection a detached refresh could not refresh is already in the
-    // diagnostic log under its own name, so it ends here: `main()` would
-    // otherwise add one collection-less error on top of them.
-    if args.background {
-        return Ok(());
-    }
+fn index_error_count(reports: &[Value]) -> u64 {
+    reports.iter().map(|r| r["errors"].as_u64().unwrap_or(0)).sum()
+}
 
-    // Print partial results in full, then point stderr to the relevant details.
-    let errors: usize = reports.iter().map(|r| r["errors"].as_u64().unwrap_or(0) as usize).sum();
-    let ok = errors == 0;
-    // The detached child has no console: its report would land in the parent's
-    // stdout (or, over MCP, in the JSON-RPC stream).
-    print_json(&json!({
-        "ok": ok,
-        "partial": !ok,
-        "errors": errors,
-        "reports": reports,
-    }));
-    if !ok {
-        let failed_documents: usize = reports.iter()
-            .filter_map(|r| r["failed_documents"].as_array())
-            .map(Vec::len)
-            .sum();
-        if failed_documents == 0 {
-            bail!("index: {errors} error(s); see reports[].first_error and reports[].embed_skipped");
-        }
-        if errors > failed_documents {
-            bail!("index: {errors} error(s), including {failed_documents} failed document(s); see reports[].failed_documents, reports[].first_error and reports[].embed_skipped");
-        }
-        bail!("index: {failed_documents} document(s) could not be indexed; see reports[].failed_documents");
+fn print_index_result(mut output: Value, reports: Vec<Value>) -> Result<()> {
+    let errors = index_error_count(&reports);
+    let failed_documents: usize = reports.iter()
+        .filter_map(|r| r["failed_documents"].as_array())
+        .map(Vec::len)
+        .sum();
+    output["ok"] = json!(errors == 0);
+    output["partial"] = json!(errors > 0);
+    output["errors"] = json!(errors);
+    output["reports"] = json!(reports);
+    print_json(&output);
+    match errors {
+        0 => Ok(()),
+        _ if failed_documents == 0 => bail!("index: {errors} error(s); see reports[].first_error and reports[].embed_skipped"),
+        _ if errors > failed_documents as u64 => bail!("index: {errors} error(s), including {failed_documents} failed document(s); see reports[].failed_documents, reports[].first_error and reports[].embed_skipped"),
+        _ => bail!("index: {failed_documents} document(s) could not be indexed; see reports[].failed_documents"),
     }
-    Ok(())
 }
 
 /// What a detached batch's pre-lock pass decided for one collection.
@@ -880,9 +889,8 @@ fn sanitize_collection_name(raw: Option<&str>, dir: &std::path::Path) -> Result<
     })
 }
 
-/// Write a clean, full-blood `config.toml` pointing at an existing Markdown
-/// directory. Refuses to overwrite an existing file unless `--force` is set,
-/// and validates the generated file through `Config::load` before returning.
+/// Create or reuse the collection's config and run the normal indexing path
+/// with embeddings disabled, including when a provider is configured.
 fn cmd_init(args: InitArgs) -> Result<()> {
     let vault_meta = std::fs::metadata(&args.path)
         .map_err(|e| anyhow::anyhow!("vault path `{}` is not readable: {e}", args.path.display()))?;
@@ -891,7 +899,7 @@ fn cmd_init(args: InitArgs) -> Result<()> {
     }
     let abs_vault = std::fs::canonicalize(&args.path)
         .map_err(|e| anyhow::anyhow!("resolve `{}`: {e}", args.path.display()))?;
-    let vault_str = abs_vault.to_string_lossy();
+    let vault_str = abs_vault.to_str().context("vault path is not valid UTF-8")?;
     let collection = sanitize_collection_name(args.name.as_deref(), &abs_vault)?;
 
     let has_any_provider = args.base_url.is_some() || args.model.is_some() || args.dims.is_some();
@@ -921,76 +929,188 @@ fn cmd_init(args: InitArgs) -> Result<()> {
     };
 
     let config_path = config_path_of(&args.common);
-    if let Ok(meta) = std::fs::symlink_metadata(&config_path) {
-        if meta.file_type().is_symlink() {
-            bail!("refusing to overwrite symlinked config path {}", config_path.display());
+    let index_dir = index_dir_of(&args.common);
+    let db = index_dir.join("collections").join(format!("{collection}.sqlite"));
+    let mut lock = ManualIndexLock::acquire(&db)?;
+    let config_exists = match std::fs::symlink_metadata(&config_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            bail!("refusing symlinked config path {}", config_path.display());
         }
-        if !args.force {
-            bail!(
-                "config already exists at {}; pass --force to overwrite",
-                config_path.display()
-            );
-        }
-    }
-    if let Some(parent) = config_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| anyhow::anyhow!("create {}: {e}", parent.display()))?;
-        }
-    }
-
-    let mut toml = String::new();
-    toml.push_str("# keen — read-only hybrid retrieval over Markdown\n\n[provider]\n");
-    if let Some((ref base_url, ref model, dims)) = hybrid {
-        toml.push_str("kind = \"openai-compatible\"\n");
-        toml.push_str(&format!("base_url = {}\n", toml_str(base_url)));
-        toml.push_str(&format!("model = {}\n", toml_str(model)));
-        toml.push_str(&format!("native_dims = {dims}\n"));
-        if let Some(ref key_file) = args.api_key_file {
-            toml.push_str(&format!("api_key_file = {}\n", toml_str(&key_file.to_string_lossy())));
+        Ok(meta) if !meta.is_file() => bail!("config path {} is not a file", config_path.display()),
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e).with_context(|| format!("stat {}", config_path.display())),
+    };
+    let previous = if config_exists {
+        match Config::load(&config_path) {
+            Ok(cfg) => Some(cfg),
+            Err(_) if args.force => None,
+            Err(err) => return Err(err),
         }
     } else {
-        toml.push_str("kind = \"none\"\n");
-    }
-    toml.push_str("\n[search]\nfull_blood = true\n\n[[collections]]\n");
-    toml.push_str(&format!("name = {}\n", toml_str(&collection)));
-    toml.push_str(&format!("path = {}\n", toml_str(&vault_str)));
-    toml.push_str("include_by_default = true\n");
-    toml.push_str(&format!("embed = {}\n", hybrid.is_some()));
-
-    let tmp_path = config_path.with_extension(format!("toml.tmp.{}", std::process::id()));
-    // O_CREAT | O_EXCL (`create_new`) refuses to follow a pre-planted symlink
-    // or clobber an existing file at the temp path (TOCTOU defence).
-    {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-            .map_err(|e| anyhow::anyhow!("create {}: {e}", tmp_path.display()))?;
-        if let Err(e) = std::io::Write::write_all(&mut f, toml.as_bytes()) {
-            drop(f);
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(anyhow::anyhow!("write {}: {e}", tmp_path.display()));
+        None
+    };
+    // Index rows use vault-relative paths. Reuse requires a matching vault in
+    // the current config. The collection lock also serializes competing inits.
+    let db_exists = db.try_exists()?;
+    if db_exists {
+        let indexed_root = previous.as_ref().and_then(|cfg| cfg.collection(&collection))
+            .and_then(|c| std::fs::canonicalize(&c.path).ok());
+        if indexed_root.as_deref() != Some(abs_vault.as_path()) {
+            bail!("collection `{collection}` already has an index without a matching vault; choose a different --name or --index-dir");
         }
     }
-    if let Err(e) = Config::load(&tmp_path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    std::fs::rename(&tmp_path, &config_path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp_path);
-        anyhow::anyhow!("install {}: {e}", config_path.display())
-    })?;
+    let key_file = args.api_key_file.as_deref().map(|path| {
+        path.to_str().context("API key file path is not valid UTF-8")
+    }).transpose()?;
+    let (cfg, staged) = if config_exists && !args.force {
+        let cfg = previous.context("existing config could not be loaded")?;
+        let configured = cfg.collection(&collection).with_context(|| {
+            format!("{} has no collection `{collection}`; choose its --name or use --force to replace it", config_path.display())
+        })?;
+        if std::fs::canonicalize(&configured.path)? != abs_vault {
+            bail!("collection `{collection}` already points to {}; pass --force to replace the config", configured.path);
+        }
+        if let Some((base_url, model, dims)) = &hybrid {
+            let p = &cfg.provider;
+            if p.kind != "openai-compatible" || p.base_url != *base_url
+                || p.model != *model || p.native_dims != *dims || p.api_key_file.as_deref() != key_file
+            {
+                bail!("the supplied provider differs from {}; pass --force to replace the config", config_path.display());
+            }
+        }
+        (cfg, None)
+    } else {
+        let mut toml = String::from("# keen — read-only hybrid retrieval over Markdown\n\n[provider]\n");
+        if let Some((base_url, model, dims)) = &hybrid {
+            toml.push_str(&format!(
+                "kind = \"openai-compatible\"\nbase_url = {}\nmodel = {}\nnative_dims = {dims}\n",
+                toml_str(base_url), toml_str(model),
+            ));
+            if let Some(key_file) = key_file {
+                toml.push_str(&format!("api_key_file = {}\n", toml_str(key_file)));
+            }
+        } else {
+            toml.push_str("kind = \"none\"\n");
+        }
+        toml.push_str(&format!(
+            "\n[search]\nfull_blood = true\n\n[[collections]]\nname = {}\npath = {}\ninclude_by_default = true\nembed = {}\n",
+            toml_str(&collection), toml_str(vault_str), hybrid.is_some(),
+        ));
+        let staged = stage_init_config(&config_path, &toml)?;
+        (Config::load(&staged.0)?, Some(staged))
+    };
 
-    print_json(&json!({
-        "ok": true,
+    let hybrid = cfg.vectors_enabled() && cfg.collection(&collection).is_some_and(|c| c.embed);
+    let mut next = vec![format!("keen search --collection {collection} --query \"...\""), "keen doctor".to_string()];
+    if hybrid {
+        next.push(format!("keen index --collection {collection}"));
+    }
+    let output = json!({
         "config": config_path.to_string_lossy(),
         "collection": collection,
         "path": vault_str,
-        "mode": if hybrid.is_some() { "hybrid" } else { "offline" },
-        "next": ["keen index", "keen search --query \"...\"", "keen doctor"],
-    }));
-    Ok(())
+        "mode": if hybrid { "hybrid" } else { "offline" },
+        "next": next,
+    });
+    let mut fresh_db = if staged.is_some() && !db_exists {
+        Some(FreshInitIndex::new(&db)?)
+    } else {
+        None
+    };
+    let reports = run_index(IndexArgs {
+        collections: vec![collection],
+        paths: Vec::new(),
+        force: false,
+        no_embed: true,
+        embed_limit: None,
+        embed_all: false,
+        background: false,
+        common: args.common,
+    }, &cfg, &index_dir, Some(&mut lock))?;
+    // Keep the current config usable until the new collection is ready.
+    if index_error_count(&reports) == 0 {
+        if let Some(staged) = staged {
+            staged.publish(&config_path, args.force)?;
+        }
+        if let Some(fresh_db) = &mut fresh_db {
+            fresh_db.published = true;
+        }
+    }
+    print_index_result(output, reports)
+}
+
+/// Roll back an unpublished index created by this init while its lock is held.
+struct FreshInitIndex {
+    paths: [PathBuf; 3],
+    published: bool,
+}
+
+impl FreshInitIndex {
+    fn new(db: &std::path::Path) -> Result<Self> {
+        let paths = ["", "-wal", "-shm"].map(|suffix| {
+            let mut path = db.as_os_str().to_owned();
+            path.push(suffix);
+            PathBuf::from(path)
+        });
+        for path in &paths {
+            match std::fs::symlink_metadata(path) {
+                Ok(_) => bail!("found an existing index file {}; choose a different --name or --index-dir", path.display()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err).with_context(|| format!("stat {}", path.display())),
+            }
+        }
+        Ok(Self { paths, published: false })
+    }
+}
+
+impl Drop for FreshInitIndex {
+    fn drop(&mut self) {
+        if !self.published {
+            for path in &self.paths {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
+struct StagedInitConfig(PathBuf);
+
+impl StagedInitConfig {
+    fn publish(self, config_path: &std::path::Path, force: bool) -> Result<()> {
+        if force {
+            std::fs::rename(&self.0, config_path)
+        } else {
+            // Publish a complete file without replacing a concurrent init.
+            std::fs::hard_link(&self.0, config_path)
+        }
+        .with_context(|| format!("install {}", config_path.display()))
+    }
+}
+
+impl Drop for StagedInitConfig {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn stage_init_config(config_path: &std::path::Path, toml: &str) -> Result<StagedInitConfig> {
+    if let Some(parent) = config_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    }
+    let tmp_path = config_path.with_extension(format!("toml.tmp.{}", std::process::id()));
+    // O_CREAT | O_EXCL (`create_new`) refuses to follow a pre-planted symlink
+    // or clobber an existing file at the temp path (TOCTOU defence).
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .with_context(|| format!("create {}", tmp_path.display()))?;
+    let staged = StagedInitConfig(tmp_path);
+    let result = std::io::Write::write_all(&mut file, toml.as_bytes());
+    drop(file);
+    result.with_context(|| format!("write {}", staged.0.display()))?;
+    Ok(staged)
 }
 
 /// List, and with `--apply` delete, derived index files that no configured
@@ -1575,7 +1695,7 @@ mod offline_tests {
             force: true,
             common: Common {
                 config: Some(cfg_path.clone()),
-                index_dir: None,
+                index_dir: Some(root.join("index")),
                 json: false,
             },
         })

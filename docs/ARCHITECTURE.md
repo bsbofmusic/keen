@@ -56,15 +56,8 @@ can be traced to its input instead of guessed at.
 
 ## Install
 
-Release builds are fully static `x86_64-unknown-linux-musl` binaries (no ELF
-interpreter, no shared libraries), built and smoke-tested on Ubuntu, Debian,
-Rocky and Alpine by `.github/workflows/release.yml`:
-
-```bash
-v=v0.4.5; base=https://github.com/bsbofmusic/keen/releases/download/$v
-curl -fsSLO $base/keen-linux-x86_64 -fsSLO $base/keen-linux-x86_64.sha256
-sha256sum -c keen-linux-x86_64.sha256 && install -m 0755 keen-linux-x86_64 ~/.local/bin/keen
-```
+See the [Quick Start](../README.md#quick-start-3-steps) for the cargo-dist
+installers. Linux release binaries are static musl builds on x86‑64 and ARM64.
 
 From source (Rust >= 1.90, a C compiler for the bundled SQLite; no C++ runtime):
 
@@ -82,8 +75,11 @@ CFLAGS_x86_64_unknown_linux_musl="-include $PWD/scripts/musl-compat.h" \
 
 ## Config
 
-`~/.config/keen/config.toml` (`--config` / `$KEEN_CONFIG`); indexes at
-`~/.local/state/keen/collections/<name>.sqlite` (`--index-dir` / `$KEEN_INDEX_DIR`).
+On Linux and macOS the default config is `~/.config/keen/config.toml` and the
+index directory is `~/.local/state/keen`. Windows uses `%APPDATA%\keen\config.toml`
+and `%LOCALAPPDATA%\keen`. The collection databases are under `collections/`
+in the index directory. Set `--config` / `KEEN_CONFIG` and `--index-dir` /
+`KEEN_INDEX_DIR` to use other locations.
 Defaults are "offline, nothing enabled": every model-dependent knob is opt-in.
 
 ```toml
@@ -175,7 +171,7 @@ not the whole read budget; a query never waits longer than
 Nine verbs, all JSON on stdout, all flags `--kebab-case`.
 
 ```bash
-keen init   --path ~/notes                # write an initial offline config
+keen init   --path ~/notes                # configure and build the keyword index
 keen index  --collection wiki            # full incremental pass
 keen index  --collection wiki --path concepts/现金流.md [--force]  # targeted single-file refresh / forced rebuild
 keen search --query "现金流 时间序列" --limit 5 --explain
@@ -227,8 +223,9 @@ typed frontmatter keys (`status`, `confidence`, `source_type`, `date`, `updated`
 `valid_from`, `valid_until`), `tag`/`tags`, and **any other frontmatter key**
 (`type`, `created`, `started_at`, …) — exactly the fields `keen_metadata`
 reports. The compiled fragment is bound after each statement's own parameters
-and applied to both arms: the vector arm over-fetches 400 neighbours and keeps
-the first 80 that pass.
+and applied to both arms. The vector arm passes eligible rowids to sqlite-vec
+before it selects the nearest 80. Queries with phrases or exclusions fetch up
+to 400 eligible neighbours and check the original fields before keeping 80.
 
 `keen status` lists every mechanism it can see — **34** — as `name` /
 `layer` (`default-on` for pure mechanics, `configured` when a model or corpus

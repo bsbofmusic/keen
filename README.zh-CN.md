@@ -149,23 +149,29 @@ flowchart LR
 
 ### 1. 安装
 
-```bash
-curl -fsSL https://github.com/bsbofmusic/keen/releases/latest/download/keen-linux-x86_64 -o ~/.local/bin/keen
-chmod +x ~/.local/bin/keen
-keen --version
-```
-
-或源码编译（Rust 1.90+）：`cargo install --path crates/keen-cli`
-
-### 2. 一键初始化（`~/.config/keen/config.toml`）
-
-一行命令生成开箱即用的满血配置（默认零费用离线 BM25F；加上 `--base-url`、`--model`、`--dims` 即切混合向量满血模式）：
+macOS 或 Linux 上运行：
 
 ```bash
-keen init --path ~/notes
+curl --proto '=https' --tlsv1.2 -fsSL https://github.com/bsbofmusic/keen/releases/latest/download/keen-cli-installer.sh | sh
 ```
 
-也可以直接手写 `~/.config/keen/config.toml`：
+Windows x86‑64 上使用 PowerShell：
+
+```powershell
+irm https://github.com/bsbofmusic/keen/releases/latest/download/keen-cli-installer.ps1 | iex
+```
+
+[发行页](https://github.com/bsbofmusic/keen/releases/latest)提供 Windows x86‑64、macOS x86‑64/ARM64、Linux x86‑64/ARM64 静态包和 SHA‑256 校验文件。如果当前终端还找不到 `keen`，打开一个新终端。也可用 `cargo install --locked --path crates/keen-cli` 从源码编译，需要 Rust 1.90+ 和 C 工具链。
+
+### 2. 初始化并建索引
+
+```bash
+keen init --path "$HOME/notes"
+```
+
+Bash 和 PowerShell 都可用这条命令。它生成配置并建好离线关键词索引。用相同目录和集合名重跑会沿用配置并增量建索引。需要语义检索时，初始化加 `--base-url`、`--model` 和 `--dims`，待嵌入服务就绪后运行 `keen index`。
+
+Linux 和 macOS 的配置、索引目录分别为 `~/.config/keen`、`~/.local/state/keen`。Windows 使用 `%APPDATA%\keen` 和 `%LOCALAPPDATA%\keen`。`KEEN_CONFIG` 和 `KEEN_INDEX_DIR` 可覆盖默认路径。若手写配置，运行 `keen index` 建索引。
 
 ```toml
 [provider]
@@ -183,8 +189,7 @@ include_by_default = true
 ### 3. 开跑
 
 ```bash
-keen index                                                               # 建索引（原笔记 100% 只读）
-keen search --query "记忆库架构" --filter "status == 'stable'"           # 满血混合检索（脱钩后台刷新自动追平新笔记）
+keen search --query "记忆库架构" --filter "status == 'stable'"           # init 后即可查询
 keen search --query '"记忆生命周期" -草稿' --mode lexical                 # 极速 0 费用纯机械 + 精确短语/排除
 keen index --collection notes --path concepts/example.md --force         # 单文件定向重算（不连坐同库）
 keen status && keen doctor                                               # 查看 18 项开关真态与健康检查
@@ -198,16 +203,24 @@ keen status && keen doctor                                               # 查�
 {
   "mcpServers": {
     "keen": {
-      "command": "/home/user/.local/bin/keen",
+      "command": "keen",
       "args": ["mcp"]
     }
   }
 }
 ```
 
+如果 MCP 宿主没有继承终端的 `PATH`，把 `command` 设为可执行文件的绝对路径。
+
 完整配置参数、中文分词细节与架构不变量详见 **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**。
 
 ## 更新日志
+
+### v0.5.0
+
+- 在 sqlite-vec 内筛选元数据，再对合格片段取最近邻。v0.4.5 的索引可直接使用。
+- 支持 Windows 原生目录和无窗口后台刷新。Linux、macOS、Windows 均运行全量测试。
+- 通过 cargo-dist 发布五种原生包、安装器及 SHA‑256 校验文件。`keen init` 自动建关键词索引，同一集合可重复执行。
 
 ### v0.4.5
 
@@ -215,7 +228,7 @@ keen status && keen doctor                                               # 查�
 - **按原文匹配引号短语。** 词法和向量检索都对照索引中的原文核验引号短语与引号排除项。搜索 `"C++"` 不再命中只写了 `C` 的笔记。若短语全为标点，查询中还需包含可索引词。
 - **处理异常模型返回。** 拒绝返回位置重复的嵌入、截短后不可用的向量，以及缺失或非有限的重排分数。搜索仍返回可用结果。坏的缓存向量会在下次成功请求后替换。`keen doctor --smoke-query` 按生效的检索设置绕过缓存实测，若服务出错但仍有命中则报告 `degraded`。
 - **修复索引刷新。** 检测同一秒内的等长编辑。目录遍历失败时保留现有索引，根目录的 `releases/` 也按配置保留最新版本。旧索引首次刷新会核对笔记哈希并补写时间戳，内容未变时复用分块和向量。
-- **修正工具与过滤行为。** 五个 MCP 工具均拒绝未知参数。多值元数据字段有值且没有任何一项等于操作数时才满足 `!=`。`keen miss` 指出命中的排除词，`keen get` 限制源文件读取，过滤器报出具体的无效运算符。仅配置重排阈值仍默认启用 margin bypass，`keen init` 对 `all` 保留字忽略大小写。
+- **修正工具与过滤行为。** 五个 MCP 工具均拒绝未知参数。自定义多值 frontmatter 字段有值且没有任何一项等于操作数时才满足 `!=`。`keen miss` 指出命中的排除词，`keen get` 限制源文件读取，过滤器报出具体的无效运算符。仅配置重排阈值仍默认启用 margin bypass，`keen init` 对 `all` 保留字忽略大小写。
 
 ### v0.4.4
 

@@ -3,7 +3,7 @@ members = ["crates/keen-core", "crates/keen-cli"]
 resolver = "2"
 
 [workspace.package]
-version = "0.4.5"
+version = "0.5.0"
 edition = "2021"
 license = "MIT"
 rust-version = "1.90"
@@ -36,3 +36,6 @@ codegen-units = 1
 panic = "abort"
 strip = true
 opt-level = 3
+
+[profile.dist]
+inherits = "release"

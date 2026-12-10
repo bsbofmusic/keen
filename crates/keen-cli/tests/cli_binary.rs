@@ -115,8 +115,8 @@ impl Sandbox {
         std::fs::write(
             &config,
             format!(
-                "{provider}\n[[collections]]\nname = \"wiki\"\npath = \"{}\"\ninclude_by_default = true\n",
-                vault.display()
+                "{provider}\n[[collections]]\nname = \"wiki\"\npath = {}\ninclude_by_default = true\n",
+                serde_json::json!(vault)
             ),
         )
         .unwrap();
@@ -1437,22 +1437,30 @@ fn a_hybrid_search_pays_the_deferred_backlog_in_the_background() {
 
 #[test]
 fn a_held_sync_lock_reports_a_running_refresh_with_an_eta_and_spawns_nothing() {
+    let (stub, gate) = Stub::start_gated("An extra note");
     let sb = Sandbox::build(
         "bg-busy",
         &notes(),
-        "[provider]\nkind = \"none\"\n[search]\nauto_sync_cooldown_secs = 0\n",
+        &format!(
+            "[provider]\nkind = \"openai-compatible\"\nbase_url = \"{}\"\nmodel = \"stub-embed\"\n\
+             native_dims = 8\n[search]\nauto_sync_cooldown_secs = 0\n",
+            stub.url
+        ),
     );
-    sb.index(&[]);
+    sb.index(&["--no-embed"]);
+    // Seed a previous duration so even a fast fixture has an estimate.
+    {
+        let db = sb.index_dir.join("collections/wiki.sqlite");
+        let conn = keen_core::schema::open_rw(&db, 8, "int8").unwrap();
+        keen_core::schema::upsert_meta(&conn, "sync_last_secs", "30").unwrap();
+    }
+    std::fs::write(sb.root.join("vault/extra.md"), "# Extra\n\nAn extra note about the extra ledger.\n").unwrap();
+    let first = sb.verb("search", &["--query", "zymurgy"]);
+    first.assert_code(0);
+    assert!(notes_of(&first.json()).iter().any(|n| n == "index_refresh:wiki:requested"));
+    gate.wait_arrived(std::time::Duration::from_secs(10));
 
-    let holder = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(stamp_path(&sb))
-        .unwrap();
-    holder.try_lock().unwrap();
-    std::fs::write(stamp_path(&sb), format!("running:{}:30", now_ms())).unwrap();
-
-    let out = sb.verb("search", &["--query", "zymurgy"]);
+    let out = sb.verb("search", &["--query", "zymurgy", "--mode", "lexical"]);
     out.assert_code(0);
     let json = out.json();
     assert!(!hit_paths(&json).is_empty(), "the current index still answers: {json}");
@@ -1462,9 +1470,10 @@ fn a_held_sync_lock_reports_a_running_refresh_with_an_eta_and_spawns_nothing() {
         "{notes:?}"
     );
     assert!(!notes.iter().any(|n| n == "index_refresh:wiki:requested"), "{notes:?}");
-    assert_eq!(diag_events(&sb, "index_refresh_requested"), 0, "no child may be started");
+    assert_eq!(diag_events(&sb, "index_refresh_requested"), 1, "no second child may be started");
     assert_eq!(diag_events(&sb, "index_refresh_running"), 1);
-    drop(holder);
+    gate.release();
+    wait_for_settled_stamp(&sb);
 }
 
 #[test]
@@ -1517,10 +1526,10 @@ fn an_unbuilt_collection_or_a_missing_vault_is_reported_not_refreshed() {
     std::fs::write(
         &sb.config,
         format!(
-            "{cfg}\n[[collections]]\nname = \"ghost\"\npath = \"{}\"\ninclude_by_default = true\n\
-             [[collections]]\nname = \"gone\"\npath = \"{}\"\ninclude_by_default = true\n",
-            sb.root.join("ghost").display(),
-            sb.root.join("gone").display()
+            "{cfg}\n[[collections]]\nname = \"ghost\"\npath = {}\ninclude_by_default = true\n\
+             [[collections]]\nname = \"gone\"\npath = {}\ninclude_by_default = true\n",
+            serde_json::json!(sb.root.join("ghost")),
+            serde_json::json!(sb.root.join("gone"))
         ),
     )
     .unwrap();
@@ -1771,11 +1780,11 @@ fn multi_collection_background_refresh_does_not_duplicate_when_first_is_slow() {
         format!(
             "[provider]\nkind = \"openai-compatible\"\nbase_url = \"{}\"\nmodel = \"stub-embed\"\n\
              native_dims = 8\nbatch_size = 1\nconcurrency = 1\n[search]\nauto_sync_cooldown_secs = 0\n\
-             [[collections]]\nname = \"big\"\npath = \"{}\"\ninclude_by_default = true\n\
-             [[collections]]\nname = \"small\"\npath = \"{}\"\nembed = false\ninclude_by_default = true\n",
+             [[collections]]\nname = \"big\"\npath = {}\ninclude_by_default = true\n\
+             [[collections]]\nname = \"small\"\npath = {}\nembed = false\ninclude_by_default = true\n",
             stub.url,
-            sb.root.join("big").display(),
-            sb.root.join("small").display(),
+            serde_json::json!(sb.root.join("big")),
+            serde_json::json!(sb.root.join("small")),
         ),
     )
     .unwrap();
@@ -1957,34 +1966,45 @@ fn no_embed_with_pending_vectors_does_not_clear_diaglog_lag() {
 
 #[test]
 fn init_offline_creates_valid_config_and_runs_end_to_end() {
-    let sb = Sandbox::offline("init-offline", &[("hello.md", "# Local Search\n\nZero-config markdown recall works out of the box.\n")]);
+    let sb = Sandbox::offline("init-offline", &[]);
     let cfg_path = sb.root.join("fresh/config.toml");
-    let vault_path = sb.root.join("vault");
-
-    let out = sb.run(&[
+    let vault_path = sb.root.join("笔记 vault");
+    std::fs::create_dir(&vault_path).unwrap();
+    let note = "# Local Search\n\n复利按期累计。Zero-config markdown recall works.\n";
+    std::fs::write(vault_path.join("hello.md"), note).unwrap();
+    let init = [
         "init",
         "--path",
         vault_path.to_str().unwrap(),
         "--config",
         cfg_path.to_str().unwrap(),
-    ]);
+    ];
+    let out = sb.run(&init);
     out.assert_code(0);
     let v = out.json();
     assert_eq!(v["ok"], true);
     assert_eq!(v["mode"], "offline");
     assert_eq!(v["collection"], "vault");
-    assert!(cfg_path.is_file());
 
-    // Re-running without --force must fail loudly.
-    let dup = sb.run(&[
-        "init",
-        "--path",
-        vault_path.to_str().unwrap(),
-        "--config",
-        cfg_path.to_str().unwrap(),
+    // The first search needs no separate `index` invocation.
+    let search = sb.run(&["search", "--query", "复利", "--config", cfg_path.to_str().unwrap()]);
+    search.assert_code(0);
+    assert_eq!(hit_paths(&search.json()), ["hello.md"]);
+    assert_eq!(std::fs::read_to_string(vault_path.join("hello.md")).unwrap(), note);
+
+    let config = std::fs::read_to_string(&cfg_path).unwrap() + "\n# user comment\n";
+    std::fs::write(&cfg_path, &config).unwrap();
+    let dup = sb.run(&init);
+    dup.assert_code(0);
+    assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), config);
+    assert_eq!(dup.json()["reports"][0]["chunks_written"], 0);
+
+    let other = sb.run(&[
+        "init", "--path", sb.root.join("vault").to_str().unwrap(),
+        "--config", cfg_path.to_str().unwrap(),
     ]);
-    dup.assert_code(1);
-    assert!(dup.error().contains("--force"));
+    other.assert_code(1);
+    assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), config);
 
     // --force overwrites cleanly with a custom collection name.
     let forced = sb.run(&[
@@ -1999,16 +2019,6 @@ fn init_offline_creates_valid_config_and_runs_end_to_end() {
     ]);
     forced.assert_code(0);
     assert_eq!(forced.json()["collection"], "my_notes");
-
-    // Full pipeline works immediately with the generated config.
-    let idx = sb.run(&[
-        "index",
-        "--config",
-        cfg_path.to_str().unwrap(),
-        "--index-dir",
-        sb.index_dir.to_str().unwrap(),
-    ]);
-    idx.assert_code(0);
 
     let srch = sb.run(&[
         "search",
@@ -2034,8 +2044,103 @@ fn init_offline_creates_valid_config_and_runs_end_to_end() {
 }
 
 #[test]
+fn init_does_not_publish_config_when_indexing_cannot_start() {
+    let sb = Sandbox::offline("init-index-error", &notes());
+    sb.index(&[]);
+    let original_config = std::fs::read(&sb.config).unwrap();
+    let invalid_index = sb.root.join("state-is-a-file");
+    std::fs::write(&invalid_index, b"not a directory").unwrap();
+
+    let out = sb.run(&[
+        "init", "--path", sb.root.join("vault").to_str().unwrap(),
+        "--name", "replacement", "--force", "--config", sb.config.to_str().unwrap(),
+        "--index-dir", invalid_index.to_str().unwrap(),
+    ]);
+    out.assert_code(1);
+    assert_eq!(std::fs::read(&sb.config).unwrap(), original_config);
+
+    let other_vault = sb.root.join("other vault");
+    std::fs::create_dir(&other_vault).unwrap();
+    std::fs::write(other_vault.join("new.md"), "# New\n\nThere are other notes here.\n").unwrap();
+    let switch = sb.run(&[
+        "init", "--path", other_vault.to_str().unwrap(), "--name", "wiki", "--force",
+    ]);
+    switch.assert_code(1);
+    assert!(switch.error().contains("--index-dir"));
+    assert_eq!(std::fs::read(&sb.config).unwrap(), original_config);
+
+    let search = sb.verb("search", &["--query", "zymurgy"]);
+    search.assert_code(0);
+    assert!(!hit_paths(&search.json()).is_empty());
+
+    // A partial scan is also an indexing failure, even though it has a report.
+    let fresh_config = sb.root.join("fresh.toml");
+    std::fs::write(sb.root.join("vault/broken.md"), [0xff, 0xfe]).unwrap();
+    let partial = sb.run(&[
+        "init", "--path", sb.root.join("vault").to_str().unwrap(),
+        "--name", "fresh", "--config", fresh_config.to_str().unwrap(),
+    ]);
+    partial.assert_code(1);
+    assert_eq!(partial.json()["partial"], true);
+    assert!(!fresh_config.exists());
+    std::fs::write(sb.root.join("vault/broken.md"), "# Repaired\n\nThis note is readable.\n").unwrap();
+    sb.run(&[
+        "init", "--path", sb.root.join("vault").to_str().unwrap(),
+        "--name", "fresh", "--config", fresh_config.to_str().unwrap(),
+    ]).assert_code(0);
+}
+
+#[test]
+fn init_cannot_reuse_an_index_owned_by_another_config() {
+    let sb = Sandbox::offline("init-index-owner", &notes());
+    sb.index(&[]);
+    let other = sb.root.join("another vault");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(other.join("other.md"), "# Other\n\nZymurgy from a different vault.\n").unwrap();
+    let cfg = sb.root.join("other.toml");
+    let out = sb.run(&[
+        "init", "--path", other.to_str().unwrap(), "--name", "wiki",
+        "--config", cfg.to_str().unwrap(),
+    ]);
+    out.assert_code(1);
+    assert!(out.error().contains("--index-dir"));
+    assert!(!cfg.exists());
+    let search = sb.verb("search", &["--query", "zymurgy"]);
+    search.assert_code(0);
+    assert!(!hit_paths(&search.json()).iter().any(|path| path == "other.md"));
+}
+
+#[test]
+fn concurrent_init_only_indexes_the_published_vault() {
+    let sb = Sandbox::offline("init-concurrent", &[]);
+    let left = sb.root.join("left/notes");
+    let right = sb.root.join("right/notes");
+    for (vault, note) in [(&left, "left.md"), (&right, "right.md")] {
+        std::fs::create_dir_all(vault).unwrap();
+        std::fs::write(vault.join(note), "# Ledger\n\nA ledger note.\n").unwrap();
+    }
+    let cfg = sb.root.join("new.toml");
+    let run_init = |vault: &std::path::Path| {
+        sb.run(&["init", "--path", vault.to_str().unwrap(), "--config", cfg.to_str().unwrap()])
+    };
+    let (a, b) = std::thread::scope(|s| {
+        let t = s.spawn(|| run_init(&left));
+        let b = run_init(&right);
+        (t.join().unwrap(), b)
+    });
+    let expected = match (a.code, b.code) {
+        (0, 1) => "left.md",
+        (1, 0) => "right.md",
+        pair => panic!("expected one successful init, got {pair:?}"),
+    };
+    let search = sb.run(&["search", "--query", "ledger", "--config", cfg.to_str().unwrap()]);
+    search.assert_code(0);
+    assert_eq!(hit_paths(&search.json()), [expected]);
+}
+
+#[test]
 fn init_validates_provider_completeness_and_inputs() {
-    let sb = Sandbox::offline("init-validate", &[("a.md", "# A\n")]);
+    let sb = Sandbox::offline("init-validate", &[("a.md", "# A\n\nA ledger note that can be indexed.\n")]);
     let cfg_path = sb.root.join("hybrid/config.toml");
     let vault_path = sb.root.join("vault");
 
@@ -2074,22 +2179,33 @@ fn init_validates_provider_completeness_and_inputs() {
     ]);
     bad_name.assert_code(1);
 
-    // Complete hybrid flags succeed.
-    let ok = sb.run(&[
+    // Hybrid setup builds the keyword index without contacting the provider.
+    let init = [
         "init",
         "--path",
         vault_path.to_str().unwrap(),
         "--base-url",
-        "http://127.0.0.1:11434/v1",
+        "http://127.0.0.1:1/v1",
         "--model",
         "bge-m3",
         "--dims",
         "1024",
         "--config",
         cfg_path.to_str().unwrap(),
-    ]);
+    ];
+    let ok = sb.run(&init);
     ok.assert_code(0);
     assert_eq!(ok.json()["mode"], "hybrid");
+    assert_eq!(ok.json()["reports"][0]["pending_chunks"], 1);
+    assert_eq!(ok.json()["reports"][0]["embedded"], 0);
+    sb.run(&init).assert_code(0);
+    let mut mismatch = init;
+    mismatch[6] = "incompatible-model";
+    let config = std::fs::read(&cfg_path).unwrap();
+    let refused = sb.run(&mismatch);
+    refused.assert_code(1);
+    assert!(refused.error().contains("provider differs"));
+    assert_eq!(std::fs::read(&cfg_path).unwrap(), config);
 }
 
 #[test]
@@ -2104,7 +2220,6 @@ fn init_handles_reserved_all_dir_spaces_blank_env_and_symlinks() {
     let out = sb.run(&["init", "--path", all_dir.to_str().unwrap(), "--config", all_cfg.to_str().unwrap()]);
     out.assert_code(0);
     assert_eq!(out.json()["collection"], "notes");
-    sb.run(&["index", "--config", all_cfg.to_str().unwrap(), "--index-dir", sb.index_dir.to_str().unwrap()]).assert_code(0);
     let srch = sb.run(&["search", "--query", "Reserved directory", "--config", all_cfg.to_str().unwrap(), "--index-dir", sb.index_dir.to_str().unwrap()]);
     srch.assert_code(0);
     assert!(!srch.json()["hits"].as_array().unwrap().is_empty());
@@ -2122,41 +2237,37 @@ fn init_handles_reserved_all_dir_spaces_blank_env_and_symlinks() {
     explicit_all.assert_code(1);
     assert!(explicit_all.error().contains("reserved"), "{}", explicit_all.stderr);
 
-    // 3. Directory with spaces sanitizes cleanly and runs under blank KEEN_CONFIG / KEEN_INDEX_DIR.
-    let clean_home = sb.root.join("clean-home");
-    let space_dir = clean_home.join("my notes");
-    std::fs::create_dir_all(&space_dir).unwrap();
-    std::fs::write(space_dir.join("sp.md"), "# Space Vault\n\nBlank env vars fall back to HOME.\n").unwrap();
-    let run_clean = |args: &[&str]| -> Out {
-        let out = Command::new(env!("CARGO_BIN_EXE_keen"))
-            .args(args)
-            .env("HOME", &clean_home)
-            .env("KEEN_CONFIG", "")
-            .env("KEEN_INDEX_DIR", "")
-            .output()
-            .expect("spawn keen");
-        Out {
-            code: out.status.code().unwrap_or(-1),
-            stdout: String::from_utf8(out.stdout).unwrap(),
-            stderr: String::from_utf8(out.stderr).unwrap(),
-        }
-    };
-    let init_sp = run_clean(&["init", "--path", space_dir.to_str().unwrap()]);
-    init_sp.assert_code(0);
-    assert_eq!(init_sp.json()["collection"], "my-notes");
-    assert!(clean_home.join(".config/keen/config.toml").is_file());
-    run_clean(&["index"]).assert_code(0);
-    assert!(clean_home.join(".local/state/keen/collections/my-notes.sqlite").is_file());
-    let srch_sp = run_clean(&["search", "--query", "Blank env vars"]);
-    srch_sp.assert_code(0);
-    assert!(!srch_sp.json()["hits"].as_array().unwrap().is_empty());
-    let doc_sp = run_clean(&["doctor"]);
-    doc_sp.assert_code(0);
-    assert_eq!(doc_sp.json()["ok"], true);
-
-    // 4. Symlinked target config path is rejected even with `--force`.
+    // Windows uses the OS known folders, so a temporary HOME isolates only Unix.
     #[cfg(unix)]
     {
+        let clean_home = sb.root.join("clean-home");
+        let space_dir = clean_home.join("my notes");
+        std::fs::create_dir_all(&space_dir).unwrap();
+        std::fs::write(space_dir.join("sp.md"), "# Space Vault\n\nBlank env vars fall back to HOME.\n").unwrap();
+        let run_clean = |args: &[&str]| -> Out {
+            let out = Command::new(env!("CARGO_BIN_EXE_keen"))
+                .args(args)
+                .env("HOME", &clean_home)
+                .env("KEEN_CONFIG", "")
+                .env("KEEN_INDEX_DIR", "")
+                .output()
+                .expect("spawn keen");
+            Out {
+                code: out.status.code().unwrap_or(-1),
+                stdout: String::from_utf8(out.stdout).unwrap(),
+                stderr: String::from_utf8(out.stderr).unwrap(),
+            }
+        };
+        let init_sp = run_clean(&["init", "--path", space_dir.to_str().unwrap()]);
+        init_sp.assert_code(0);
+        assert_eq!(init_sp.json()["collection"], "my-notes");
+        assert!(clean_home.join(".config/keen/config.toml").is_file());
+        assert!(clean_home.join(".local/state/keen/collections/my-notes.sqlite").is_file());
+        let srch_sp = run_clean(&["search", "--query", "Blank env vars"]);
+        srch_sp.assert_code(0);
+        assert_eq!(hit_paths(&srch_sp.json()), ["sp.md"]);
+
+        // A symlinked target config is rejected even with `--force`.
         let victim = sb.root.join("victim.toml");
         std::fs::write(&victim, "keep-me").unwrap();
         let sym_cfg = sb.root.join("link.toml");

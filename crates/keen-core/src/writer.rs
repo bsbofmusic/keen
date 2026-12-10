@@ -381,7 +381,7 @@ fn open_sync_lock(db_path: &Path) -> Result<File> {
 /// and skipping it silently would look like a successful build.
 fn lock_blocking(db_path: &Path) -> Result<File> {
     let file = open_sync_lock(db_path)?;
-    file.lock()
+    crate::autosync::lock(&file)
         .with_context(|| format!("acquire index lock {}", crate::autosync::sync_lock_path(db_path).display()))?;
     Ok(file)
 }
@@ -401,7 +401,7 @@ fn lock_background(db_path: &Path) -> Result<Option<File>> {
     let path = crate::autosync::sync_lock_path(db_path);
     for _ in 0..HANDOFF_TRIES {
         let file = open_sync_lock(db_path)?;
-        match file.try_lock() {
+        match crate::autosync::try_lock(&file) {
             Ok(()) => return Ok(Some(file)),
             Err(TryLockError::WouldBlock) => {
                 // Only `running:` proves another refresh owns the collection.
@@ -632,7 +632,32 @@ pub fn index_paths(
 /// concurrent readers are never blocked. In both modes, scan problems are
 /// returned in [`IndexReport::scan_warnings`] with no stderr side effects.
 pub fn index_collection(plan: &IndexPlan<'_>, mode: IndexMode) -> Result<IndexReport> {
-    index_collection_locked(plan, mode, None)
+    let lock = match mode {
+        IndexMode::Manual => Some(lock_blocking(plan.db_path)?),
+        IndexMode::Background => lock_background(plan.db_path)?,
+    };
+    match lock {
+        Some(mut file) => index_collection_locked(plan, mode, &mut file),
+        None => Ok(IndexReport { skipped: true, ..Default::default() }),
+    }
+}
+
+/// Hold the normal collection lock while checking index ownership and
+/// publishing its config as part of `keen init`.
+pub struct ManualIndexLock<'a> {
+    db_path: &'a Path,
+    file: File,
+}
+
+impl<'a> ManualIndexLock<'a> {
+    pub fn acquire(db_path: &'a Path) -> Result<Self> {
+        Ok(Self { db_path, file: lock_blocking(db_path)? })
+    }
+
+    pub fn index(&mut self, plan: &IndexPlan<'_>) -> Result<IndexReport> {
+        anyhow::ensure!(plan.db_path == self.db_path, "collection lock does not match index path");
+        index_collection_locked(plan, IndexMode::Manual, &mut self.file)
+    }
 }
 
 /// A collection's sync lock, already taken for a detached batch that will
@@ -654,32 +679,21 @@ pub fn try_acquire_background_lock(db_path: &Path) -> Result<Option<BackgroundLo
 }
 
 /// Index a collection whose lock [`try_acquire_background_lock`] already took.
-pub fn index_collection_with_lock(plan: &IndexPlan<'_>, lock: BackgroundLock) -> Result<IndexReport> {
-    index_collection_locked(plan, IndexMode::Background, Some(lock))
+pub fn index_collection_with_lock(plan: &IndexPlan<'_>, mut lock: BackgroundLock) -> Result<IndexReport> {
+    index_collection_locked(plan, IndexMode::Background, &mut lock.file)
 }
 
 fn index_collection_locked(
     plan: &IndexPlan<'_>,
     mode: IndexMode,
-    held: Option<BackgroundLock>,
+    lock: &mut File,
 ) -> Result<IndexReport> {
     use crate::autosync::{now_millis, stamp_backoff, stamp_clean, stamp_running, write_stamp};
 
-    let lock = match held {
-        Some(BackgroundLock { file }) => Some(file),
-        None => match mode {
-            IndexMode::Manual => lock_blocking(plan.db_path).map(Some)?,
-            IndexMode::Background => lock_background(plan.db_path)?,
-        },
-    };
-    let Some(mut lock) = lock else {
-        return Ok(IndexReport { skipped: true, ..Default::default() });
-    };
-
     let started = Instant::now();
     // Stamped again here, so a pre-locked collection restarts its own ETA when
-    // its turn begins, and the lock drops as soon as this collection is done.
-    write_stamp(&mut lock, &stamp_running(now_millis(), last_sync_secs(plan.db_path)))?;
+    // its turn begins.
+    write_stamp(lock, &stamp_running(now_millis(), last_sync_secs(plan.db_path)))?;
 
     let outcome = run_full_index(plan);
     let stamp = match &outcome {
@@ -696,7 +710,7 @@ fn index_collection_locked(
         }
         Err(_) => stamp_backoff(now_millis(), "error"),
     };
-    write_stamp(&mut lock, &stamp)?;
+    write_stamp(lock, &stamp)?;
     outcome.map(|(report, _)| report)
 }
 
@@ -2943,7 +2957,7 @@ mod background_refresh_tests {
             .write(true)
             .open(sync_lock_path(&db))
             .unwrap();
-        holder.try_lock().unwrap();
+        crate::autosync::try_lock(&holder).unwrap();
         let before = stamp(&db);
         let report = index_collection(&plan, IndexMode::Background).unwrap();
         assert!(report.skipped, "{report:?}");

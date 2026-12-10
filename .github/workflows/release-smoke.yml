@@ -1,0 +1,35 @@
+name: Release asset smoke
+
+on:
+  workflow_call:
+    inputs:
+      plan:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: Package smoke (${{ join(matrix.targets, ', ') }})
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(inputs.plan).ci.github.artifacts_matrix }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: artifacts-build-local-${{ join(matrix.targets, '_') }}
+          path: release-assets
+      - name: Check SHA-256, linkage and offline search
+        shell: bash
+        env:
+          APP: ${{ fromJSON(inputs.plan).releases[0].app_name }}
+          VERSION: ${{ fromJSON(inputs.plan).releases[0].app_version }}
+          TARGET: ${{ matrix.targets[0] }}
+        run: bash scripts/dist-smoke.sh "release-assets/$APP-$TARGET" "$TARGET" "$VERSION"

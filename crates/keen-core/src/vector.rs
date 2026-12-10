@@ -9,7 +9,9 @@
 //! Encoding a vector is therefore three SQL calls' worth of semantics expressed
 //! as one INSERT expression, so that storage and query agree byte-for-byte.
 
+use crate::filter::CompiledFilter;
 use anyhow::{bail, Result};
+use rusqlite::types::Value;
 use rusqlite::Connection;
 
 /// Build the SQL expression that turns a `float32` blob into the stored form.
@@ -64,9 +66,7 @@ pub fn put(conn: &Connection, rowid: i64, blob: &[u8], dims: usize, quant: &str)
     Ok(())
 }
 
-/// KNN search restricted to a set of candidate chunk ids (the fused candidate
-/// pool). sqlite-vec supports metadata columns in the WHERE clause, but chunk
-/// ids are not a metadata column, so we post-filter a k-sized result set.
+/// KNN search across all stored vectors.
 pub fn knn(
     conn: &Connection,
     query: &[f32],
@@ -74,15 +74,34 @@ pub fn knn(
     quant: &str,
     k: usize,
 ) -> Result<Vec<(i64, f32)>> {
+    knn_with_filter(conn, query, dims, quant, k, None)
+}
+
+/// A `rowid IN` constraint lets sqlite-vec apply the metadata filter before
+/// selecting the nearest k vectors. The filter uses `c` as its chunk alias.
+pub(crate) fn knn_with_filter(
+    conn: &Connection,
+    query: &[f32],
+    dims: usize,
+    quant: &str,
+    k: usize,
+    filter: Option<&CompiledFilter>,
+) -> Result<Vec<(i64, f32)>> {
     validate_embedding_prefix(query, dims)?;
-    let blob = f32_blob(query);
-    let expr = encode_expr(dims, quant);
-    let sql = format!(
-        "SELECT rowid, distance FROM vec WHERE embedding MATCH {expr} AND k = ?{{K}} ORDER BY distance ASC"
-    );
-    let sql = sql.replace("{BLOB}", "1").replace("{K}", "2");
+    let expr = encode_expr(dims, quant).replace("{BLOB}", "1");
+    let mut sql = format!("SELECT rowid, distance FROM vec WHERE embedding MATCH {expr} AND k = ?2");
+    if let Some(filter) = filter {
+        sql.push_str(&format!(
+            " AND rowid IN (SELECT v.rowid FROM chunks c JOIN vectors v ON v.chunk_id = c.chunk_id
+                             WHERE ({}))",
+            filter.sql_at(2)
+        ));
+    }
+    sql.push_str(" ORDER BY distance ASC");
+    let args = [Value::Blob(f32_blob(query)), Value::Integer(k.max(1) as i64)];
+    let args = args.iter().chain(filter.into_iter().flat_map(|f| &f.args));
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(rusqlite::params![blob, k.max(1) as i64], |r| {
+    let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| {
         Ok((r.get::<_, i64>(0)?, r.get::<_, f32>(1)?))
     })?;
     let mut out = Vec::new();

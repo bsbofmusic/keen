@@ -149,23 +149,29 @@ Tested on a **2-vCPU / 3.8 GiB Linux VPS** over a real **21,073-document / 458,8
 
 ### 1. Install
 
-```bash
-curl -fsSL https://github.com/bsbofmusic/keen/releases/latest/download/keen-linux-x86_64 -o ~/.local/bin/keen
-chmod +x ~/.local/bin/keen
-keen --version
-```
-
-Or build from source (Rust 1.90+): `cargo install --path crates/keen-cli`
-
-### 2. Initialize (`~/.config/keen/config.toml`)
-
-One command generates a ready-to-run full-blood config (zero-cost offline BM25F by default; add `--base-url`, `--model`, `--dims` for hybrid vectors):
+On macOS or Linux:
 
 ```bash
-keen init --path ~/notes
+curl --proto '=https' --tlsv1.2 -fsSL https://github.com/bsbofmusic/keen/releases/latest/download/keen-cli-installer.sh | sh
 ```
 
-Or write `~/.config/keen/config.toml` directly:
+On Windows x86‑64, in PowerShell:
+
+```powershell
+irm https://github.com/bsbofmusic/keen/releases/latest/download/keen-cli-installer.ps1 | iex
+```
+
+The [release](https://github.com/bsbofmusic/keen/releases/latest) provides SHA‑256 files for the Windows x86‑64 package and for both the macOS and static Linux packages on x86‑64 and ARM64. Open a new terminal if the current one has not picked up the install directory. You can also build from source with `cargo install --locked --path crates/keen-cli` (Rust 1.90+ and a C toolchain).
+
+### 2. Initialize and index
+
+```bash
+keen init --path "$HOME/notes"
+```
+
+The same command works in PowerShell. It creates the config and indexes the notes for offline keyword search. Repeating it for the same directory and collection keeps your config and indexes incrementally. To add semantic search, supply `--base-url`, `--model`, and `--dims` when setting up the config, then run `keen index` when the embedding service is ready.
+
+The default config and index live under `~/.config/keen` and `~/.local/state/keen` on Linux and macOS. On Windows they are in `%APPDATA%\keen` and `%LOCALAPPDATA%\keen`. `KEEN_CONFIG` and `KEEN_INDEX_DIR` override the defaults. If you write the config by hand, run `keen index` to build its index.
 
 ```toml
 [provider]
@@ -183,8 +189,7 @@ include_by_default = true
 ### 3. Run
 
 ```bash
-keen index                                                               # Build index (vault stays 100% read-only)
-keen search --query "memory architecture" --filter "status == 'stable'"  # Hybrid search; a detached refresh keeps it fresh
+keen search --query "memory architecture" --filter "status == 'stable'"  # Search immediately after init
 keen search --query '"exact phrase" -draft' --mode lexical               # Instant $0 lexical search + operators
 keen index --collection notes --path concepts/example.md --force         # Surgical single-file re-index
 keen status && keen doctor                                               # Inspect all 18 switches & health
@@ -198,16 +203,24 @@ keen status && keen doctor                                               # Inspe
 {
   "mcpServers": {
     "keen": {
-      "command": "/home/user/.local/bin/keen",
+      "command": "keen",
       "args": ["mcp"]
     }
   }
 }
 ```
 
+Use the absolute executable path if the MCP host does not inherit your terminal's `PATH`.
+
 For full config reference, CJK tokenizer math, and architecture invariants, see **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
 
 ## Changelog
+
+### v0.5.0
+
+- Apply metadata filters inside sqlite-vec before selecting vector neighbors. Existing v0.4.5 indexes work without a rebuild.
+- Add native Windows paths and detached background refresh. Run the complete test suite on Linux, macOS, and Windows.
+- Publish five native builds with cargo-dist installers and SHA‑256 files. `keen init` now builds the keyword index and can be rerun for the same collection.
 
 ### v0.4.5
 
@@ -215,7 +228,7 @@ For full config reference, CJK tokenizer math, and architecture invariants, see 
 - **Match quoted text as written.** Both retrieval arms check quoted phrases and quoted exclusions against the stored text. For example, `"C++"` no longer matches a note containing only `C`. A punctuation-only phrase needs an indexed word elsewhere in the query.
 - **Handle incomplete or invalid provider replies.** Keen rejects duplicate embedding positions, unusable vectors after dimension truncation, and incomplete or non-finite rerank scores. Search uses the available retrieval results. Malformed cached embeddings are replaced on the next successful request. `keen doctor --smoke-query` uses the effective retrieval settings, probes providers without the cache, and reports `degraded` when a provider fails but hits remain.
 - **Keep refreshes accurate.** Same-size edits within one second are detected, incomplete directory walks preserve the existing index, and root-level `releases/` follows the configured latest-version policy. The first refresh of an older index checks note hashes to fill the new timestamp field. Unchanged notes keep their chunks and embeddings.
-- **Tighten tool and filter behavior.** All five MCP tools reject unknown arguments. A multivalued metadata field matches `!=` only if it has a value and none equal the operand. `keen miss` names the exclusion that dropped the candidate, `keen get` bounds source reads, and filter errors identify the invalid operator. Setting only the rerank margin retains the default bypass, and `keen init` reserves `all` in any case.
+- **Tighten tool and filter behavior.** All five MCP tools reject unknown arguments. A custom multivalued frontmatter field matches `!=` only if it has a value and none equal the operand. `keen miss` names the exclusion that dropped the candidate, `keen get` bounds source reads, and filter errors identify the invalid operator. Setting only the rerank margin retains the default bypass, and `keen init` reserves `all` in any case.
 
 ### v0.4.4
 

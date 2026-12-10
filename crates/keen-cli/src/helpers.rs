@@ -644,13 +644,13 @@ pub(crate) mod testutil {
             std::fs::write(&p, body).unwrap();
         }
         let mut toml = format!(
-            "[provider]\nkind = \"none\"\n\n[[collections]]\nname = \"wiki\"\npath = \"{}\"\ninclude_by_default = true\n",
-            vault.display()
+            "[provider]\nkind = \"none\"\n\n[[collections]]\nname = \"wiki\"\npath = {}\ninclude_by_default = true\n",
+            serde_json::json!(vault)
         );
         if with_unbuilt {
             let other = root.join("other");
             std::fs::create_dir_all(&other).unwrap();
-            toml.push_str(&format!("\n[[collections]]\nname = \"empty\"\npath = \"{}\"\n", other.display()));
+            toml.push_str(&format!("\n[[collections]]\nname = \"empty\"\npath = {}\n", serde_json::json!(other)));
         }
         let config_path = root.join("config.toml");
         std::fs::write(&config_path, toml).unwrap();

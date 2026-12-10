@@ -521,6 +521,7 @@ mod tests {
         assert_eq!(scan_rels(&parent, &ScanOptions::default()), Vec::<String>::new());
     }
 
+    #[cfg(unix)]
     #[test]
     fn symlinks_are_not_followed() {
         let root = tree("symlinks", &[("real/a.md", ""), ("f.md", "")]);
@@ -530,6 +531,7 @@ mod tests {
         assert_eq!(scan_rels(&root, &ScanOptions::default()), ["f.md", "real/a.md"]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_symlinked_root_is_walked() {
         let real = tree("rootlink-real", &[("a.md", ""), ("sub/b.md", "")]);
@@ -890,8 +892,11 @@ mod tests {
                 ("中文/笔记.md", ""),
             ],
         );
-        let outside = tree("parity-outside", &[("o.md", "")]);
-        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        #[cfg(unix)]
+        {
+            let outside = tree("parity-outside", &[("o.md", "")]);
+            std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        }
         for opts in [
             ScanOptions::default(),
             ScanOptions { latest_release_only: false, ..ScanOptions::default() },

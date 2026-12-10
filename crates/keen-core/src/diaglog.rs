@@ -186,6 +186,9 @@ fn open_log_append(path: &Path) -> std::io::Result<File> {
     }
     let mut opts = OpenOptions::new();
     opts.create(true).append(true);
+    // Windows refuses to lock an append-only handle during rotation.
+    #[cfg(windows)]
+    opts.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
