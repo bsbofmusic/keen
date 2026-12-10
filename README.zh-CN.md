@@ -11,7 +11,7 @@
 [![Rust](https://img.shields.io/badge/Rust-1.90%2B-58a6ff?style=flat-square&logo=rust)](Cargo.toml)
 [![MCP](https://img.shields.io/badge/MCP-stdio%20就绪-a371f7?style=flat-square)](#3-接入-ai-agentmcp)
 
-[English](README.md) · **简体中文** · [架构与完整参考](docs/ARCHITECTURE.md)
+[English](README.md) · **简体中文** · [更新日志](CHANGELOG.md) · [架构与完整参考](docs/ARCHITECTURE.md)
 
 </div>
 
@@ -226,6 +226,8 @@ keen doctor --smoke-query "现金流"
 
 ## 更新日志
 
+完整版本演进记录（`v0.1.0` 至 `v0.5.0`）见 **[CHANGELOG.md](CHANGELOG.md)**。
+
 ### v0.5.0
 
 - **向量检索原生前筛**：元数据筛选直接下推到 `sqlite-vec` 内部执行，根治窄过滤掉召回问题；`v0.4.5` 存量索引零重建直接可用。
@@ -240,7 +242,7 @@ keen doctor --smoke-query "现金流"
 - **v0.4.3**：根治并发测试竞态、加固 `keen init` 边界、全量并发槽位锁防毒化恢复。
 - **v0.4.2**：新增 `keen init` 开箱子命令与去宿主化默认配置。
 - **v0.4.1**：后台刷新后置至检索完成之后、子进程降权 `nice +10`、补齐输入边界硬上限。
-- **v0.4.0**：详见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#v040)。
+- **v0.1.0 – v0.4.0**：完整版本演进详见 [CHANGELOG.md](CHANGELOG.md)。
 
 </details>
 

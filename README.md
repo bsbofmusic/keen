@@ -11,7 +11,7 @@
 [![Rust](https://img.shields.io/badge/Rust-1.90%2B-58a6ff?style=flat-square&logo=rust)](Cargo.toml)
 [![MCP](https://img.shields.io/badge/MCP-stdio%20ready-a371f7?style=flat-square)](#3-connect-to-your-ai-agent-mcp)
 
-**English** · [简体中文](README.zh-CN.md) · [Architecture & Full Reference](docs/ARCHITECTURE.md)
+**English** · [简体中文](README.zh-CN.md) · [Changelog](CHANGELOG.md) · [Architecture & Full Reference](docs/ARCHITECTURE.md)
 
 </div>
 
@@ -227,6 +227,8 @@ The remaining custom glue and build shims are explicitly scheduled for retiremen
 
 ## Changelog
 
+See [CHANGELOG.md](CHANGELOG.md) for the complete release history (`v0.1.0` through `v0.5.0`).
+
 ### v0.5.0
 
 - **Native metadata pre-filtering in `sqlite-vec`:** Filters run inside KNN before selecting top-k vectors, eliminating narrow-filter recall drops with zero index rebuild from `v0.4.5`.
@@ -241,7 +243,7 @@ The remaining custom glue and build shims are explicitly scheduled for retiremen
 - **v0.4.3:** Deterministic CI tests, `keen init` hardening, poison-safe slot locks.
 - **v0.4.2:** Introduced `keen init` subcommand and host-agnostic defaults.
 - **v0.4.1:** Moved background refresh after retrieval, added `nice +10` child priority and strict input bounds.
-- **v0.4.0:** See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#v040).
+- **v0.1.0 – v0.4.0:** See the full history in [CHANGELOG.md](CHANGELOG.md).
 
 </details>
 
