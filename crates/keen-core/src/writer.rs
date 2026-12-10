@@ -2854,7 +2854,7 @@ mod background_refresh_tests {
         let path = vault.join("a.md");
         let set_note = |text: &str, nanos| {
             fs::write(&path, text).unwrap();
-            fs::File::open(&path).unwrap().set_modified(
+            OpenOptions::new().write(true).open(&path).unwrap().set_modified(
                 std::time::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, nanos),
             ).unwrap();
         };

@@ -653,9 +653,9 @@ kind = "none"
 enabled = false
 base_url = "https://example.invalid/v1"
 model = "rerank-model"
-api_key_file = "{}"
+api_key_file = {}
 "#,
-            missing.display()
+            serde_json::json!(missing)
         ))
         .unwrap();
         // Default `full_blood = true` activates the wired reranker, so `doctor`
