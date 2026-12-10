@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/assets/keen-logo.svg" width="92" height="92" alt="keen logo" />
+<img src="docs/assets/keen-logo.png" width="92" height="92" alt="keen logo" />
 
 # keen
 
