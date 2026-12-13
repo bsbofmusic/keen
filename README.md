@@ -231,7 +231,7 @@ See [CHANGELOG.md](CHANGELOG.md) for the complete release history (`v0.1.0` thro
 
 ### v0.5.1
 
-- **Source-aware wide windows:** candidates carry their real collection, path and line span, so pruning and de-duplication run before any hydration and a wide window no longer returns an empty collection or path for the tail of its candidates. Only returned hits need snippets and requested context. Six actual index snapshots over 42 replay probes return zero anonymous hits. No rebuild, the ranking formula is unchanged, though results touched by the old behaviour may differ.
+- **Source-aware wide windows:** Wide searches now keep each candidate’s collection, path and line range through pruning. This prevents missing sources and accidental merges at the tail of the candidate list. Only returned hits need snippets and requested context. Across 42 probes on six index snapshots, no hit lacked a source. No reindex is needed. The scoring formula is unchanged, though affected results can differ.
 - **`rusqlite 0.44`:** SQLite `3.55.0`. In a dependency-only control static musl build the binary grows 57,472 B (+0.34%, 17,098,896 → 17,156,368 B). Existing indexes keep working.
 
 ### v0.5.0
