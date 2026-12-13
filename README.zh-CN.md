@@ -20,7 +20,7 @@
 **`keen` 站在最克制的中间点：** 把你手头现成的 Markdown 文件夹（Obsidian 笔记库、项目文档、导出的聊天与会话归档）直接变成秒开可搜的本地索引。
 
 - **笔记永远属于你：** 对 `.md` 文件夹 100% 只读。索引只是放在本地 SQLite 里的派生缓存，删掉随时重建，绝不把数据锁进黑盒数据库。
-- **单文件、零常驻：** 只有一个十几 MB 的原生可执行文件，覆盖 Linux、macOS 和 Windows。用完即退，平时 **0 MB 内存常驻**。
+- **单文件、零常驻：** 只有一个约 17 MB 的原生可执行文件，覆盖 Linux、macOS 和 Windows。用完即退，平时 **0 MB 内存常驻**。
 - **不花钱离线也能用，接模型立刻满血：** 不填 API Key 就能免费跑离线关键词、短语与 YAML 属性检索；填上任意 OpenAI 兼容的 Embedding / Rerank 接口（云端或本地 Ollama/vLLM），立刻解锁语义理解与精准重排。
 - **为 AI Agent 而生，绝不抢主模型的活：** 不在搜索引擎里硬塞几 GB 的本地小 LLM 替你瞎思考。思考和扩词交给上游强模型，`keen` 专注把召回精度、速度和防幻觉护栏做到极致，每个命令都吐干净 JSON。
 
@@ -219,14 +219,19 @@ keen doctor --smoke-query "现金流"
 2. **切换上游高精度余弦距离与归一化**：追踪已提交的 [`asg017/sqlite-vec#376`](https://github.com/asg017/sqlite-vec/pull/376)。待上游合入并发布稳定版后直接升级依赖，原生获得 `f64` 累加精度。
 3. **突破百万级向量线性扫描上限（启用 `rescore` / `DiskANN`）**：追踪 [`asg017/sqlite-vec` `v0.1.10+` 正式版](https://github.com/asg017/sqlite-vec/releases)（关注 [#308](https://github.com/asg017/sqlite-vec/issues/308) 等 alpha 缺陷收口）。转正后通过 `vector.rs` 适配器平滑启用原生粗排精排或 `DiskANN`，零常驻进程破百万向量。
 4. **退役自研默认滑窗分块器（`chunk.rs`）**：追踪 [`benbrandt/text-splitter#1434`](https://github.com/benbrandt/text-splitter/issues/1434)。待上游补齐行号/偏移友好映射与更轻量的 CJK 特性裁剪后，评估收敛至公版分块并退役自研滑窗逻辑。
-5. **退役自研 CJK 混合分词器（`tokenize.rs`）**：追踪 [`lindera/lindera-sqlite#91`](https://github.com/lindera/lindera-sqlite/issues/91)。待上游解决嵌入式轻量词典与静态跨平台编译体积问题后，评估替换自研分词层。
+5. **保留自研 CJK 混合分词器（`tokenize.rs`）**：追踪 [`lindera/lindera-sqlite#91`](https://github.com/lindera/lindera-sqlite/issues/91)。`lindera-sqlite 7.4.2`（`default-features = false`、rusqlite `0.44`）在 `x86_64-unknown-linux-musl` 上支持进程内静态注册 FTS5 分词器，集成路径本身可用。以 17.1 MB 为基线，Jieba 版整文件 69.64 MB（+52,540,288 B），三词典版 +185.7 MB。可内嵌多本词典，但每份配置只选一个主词典，单配置无法同时覆盖中、日、韩。韩文主词典配置下，中文长查询在新进程中位约 106 ms、峰值 RSS 中位 55,516 KiB。旧 `unicode61` 索引上的 CJK 探针无命中，切换分词器必须重建索引，而 `profile_hash`/`format_rev` 都不覆盖分词器。故保留轻量分词器，待上游给出更轻或共享词典的方案后再评估。
 6. **解除 `cargo-dist` 版本锁定（`dist-workspace.toml`）**：待 `cargo-dist 0.34.1+` 修复生成非法 `$/.github` reusable workflow 路径的 bug 后，解除 `0.33.0` 临时锁定。
 
 ---
 
 ## 更新日志
 
-完整版本演进记录（`v0.1.0` 至 `v0.5.0`）见 **[CHANGELOG.md](CHANGELOG.md)**。
+完整版本演进记录（`v0.1.0` 至 `v0.5.1`）见 **[CHANGELOG.md](CHANGELOG.md)**。
+
+### v0.5.1
+
+- **宽窗口结果带真实来源**：候选携带自己真实的 collection、path 与行范围，剪枝与去重先于任何水合执行，防止候选窗尾部因缺少来源而误合并。仅为最终返回项提取摘要与请求的上下文。六个实际索引快照 42 次回放零匿名命中。无需重建索引，排序公式未动，受旧行为影响的结果会变。
+- **升级 `rusqlite 0.44`**：内嵌 SQLite `3.55.0`。仅依赖对照的静态 musl 包由 17,098,896 B 增至 17,156,368 B（+57,472 B，+0.34%）。存量索引继续可用。
 
 ### v0.5.0
 

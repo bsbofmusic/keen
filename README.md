@@ -20,7 +20,7 @@ Plain-text search (`grep`, `ripgrep`) only matches exact words, so it misses a n
 **`keen` sits cleanly in between.** Point it at any folder of `.md` files (an Obsidian vault, project docs, or exported chat logs) and search them from your terminal or inside your AI coding agent via MCP.
 
 - **Your files stay yours:** 100% read-only over plain Markdown. Indexes are disposable local SQLite caches you can delete and rebuild anytime.
-- **One binary, zero daemon:** A ~14 MB native executable for Linux, macOS, and Windows. Runs on demand, exits immediately (**0 MB idle RAM**).
+- **One binary, zero daemon:** A ~17 MB native executable for Linux, macOS, and Windows. Runs on demand, exits immediately (**0 MB idle RAM**).
 - **Free offline, or full hybrid:** Works out of the box with no API key (keyword + phrase + YAML metadata search), or plugs into any OpenAI-compatible embedding/rerank endpoint (cloud or local Ollama/vLLM) for semantic search.
 - **Built for AI agents, never competing with them:** `keen` never bundles a heavy local LLM to "think" for you. Your main agent handles reasoning and query expansion; `keen` focuses strictly on fast, grounded retrieval and returns clean JSON on every command.
 
@@ -220,14 +220,19 @@ The remaining custom glue and build shims are explicitly scheduled for retiremen
 2. **Adopt upstream `f64` cosine/normalization accuracy** ([`asg017/sqlite-vec#376`](https://github.com/asg017/sqlite-vec/pull/376)): Upgrade `sqlite-vec` once our precision fix for `float32` scalar cosine distance and `vec_normalize` merges and ships in a stable release.
 3. **Scale past linear KNN to million-vector collections via `rescore` / `DiskANN`** ([`asg017/sqlite-vec` releases](https://github.com/asg017/sqlite-vec/releases), tracking [#308](https://github.com/asg017/sqlite-vec/issues/308)): Once `v0.1.10+` leaves alpha, switch `vector.rs` to native `rescore` (binary/int8 coarse scan + rescore) or `DiskANN` without adding a daemon or C++ FFI.
 4. **Retire the default custom window chunker (`chunk.rs`)** ([`benbrandt/text-splitter#1434`](https://github.com/benbrandt/text-splitter/issues/1434)): Converge default chunking onto `text-splitter` once upstream exposes line/offset-friendly Markdown splitting with lighter CJK packaging.
-5. **Retire the custom CJK/mixed tokenizer (`tokenize.rs`)** ([`lindera/lindera-sqlite#91`](https://github.com/lindera/lindera-sqlite/issues/91)): Replace the lightweight custom FTS5 tokenizer once upstream supports lean, statically linkable dictionaries without bloating the single binary.
+5. **Keep the custom CJK/mixed tokenizer (`tokenize.rs`)** ([`lindera/lindera-sqlite#91`](https://github.com/lindera/lindera-sqlite/issues/91)): `lindera-sqlite 7.4.2` (`default-features = false`, rusqlite `0.44`) supports in-process static FTS5 tokenizer registration on `x86_64-unknown-linux-musl`, so the integration path works. Over a 17.1 MB baseline a Jieba build weighs 69.64 MB as a whole file (+52,540,288 B), and a three-dictionary build adds +185.7 MB. Several dictionaries can be embedded, but each config picks one primary, so one config does not cover Chinese, Japanese and Korean at once. On a Korean-primary config a Chinese long query costs ~106 ms median in a fresh process at 55,516 KiB median peak RSS. CJK probes return no hits on existing `unicode61` indexes, so switching tokenizers needs a reindex, and `profile_hash`/`format_rev` do not cover the tokenizer. Keep the lightweight tokenizer for now and revisit when upstream ships something lighter or shared dictionaries.
 6. **Unpin `cargo-dist` (`dist-workspace.toml`)**: Remove the `0.33.0` version pin once `cargo-dist 0.34.1+` fixes the invalid `$/.github` reusable workflow path bug.
 
 ---
 
 ## Changelog
 
-See [CHANGELOG.md](CHANGELOG.md) for the complete release history (`v0.1.0` through `v0.5.0`).
+See [CHANGELOG.md](CHANGELOG.md) for the complete release history (`v0.1.0` through `v0.5.1`).
+
+### v0.5.1
+
+- **Source-aware wide windows:** candidates carry their real collection, path and line span, so pruning and de-duplication run before any hydration and a wide window no longer returns an empty collection or path for the tail of its candidates. Only returned hits need snippets and requested context. Six actual index snapshots over 42 replay probes return zero anonymous hits. No rebuild, the ranking formula is unchanged, though results touched by the old behaviour may differ.
+- **`rusqlite 0.44`:** SQLite `3.55.0`. In a dependency-only control static musl build the binary grows 57,472 B (+0.34%, 17,098,896 → 17,156,368 B). Existing indexes keep working.
 
 ### v0.5.0
 

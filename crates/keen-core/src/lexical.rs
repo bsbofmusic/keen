@@ -34,6 +34,10 @@ pub struct LexicalCandidate {
     /// Owning document. Carried out of the query so callers can measure
     /// diversity without a second lookup per candidate.
     pub path: String,
+    /// Line span in the owning document, read with the same row that ranks the
+    /// candidate: pruning needs it to judge adjacency and per-file quota.
+    pub line_start: usize,
+    pub line_end: usize,
     pub rank: usize,
     pub bm25_raw: f32,
     pub bm25_norm: f32,
@@ -438,7 +442,7 @@ fn run_quoted_match(
     let mut ranked = conn.prepare_cached(&sql)?;
     let mut rows = ranked.query(rusqlite::params_from_iter(&args))?;
     let mut fields = conn.prepare_cached(
-        "SELECT c.chunk_id, c.path, COALESCE(d.title, ''), COALESCE(c.heading, ''), c.text, c.meta_json
+        "SELECT c.chunk_id, c.path, COALESCE(d.title, ''), COALESCE(c.heading, ''), c.text, c.meta_json, c.line_start, c.line_end
          FROM chunks c LEFT JOIN docs d ON d.path = c.path WHERE c.id = ?1",
     )?;
     let mut out = Vec::new();
@@ -451,6 +455,10 @@ fn run_quoted_match(
         let heading: String = raw_row.get(3)?;
         let text: String = raw_row.get(4)?;
         let meta: String = raw_row.get(5)?;
+        // `u32` rejects a negative line number outright; a plain `as usize`
+        // would wrap it into a huge span.
+        let line_start: u32 = raw_row.get(6)?;
+        let line_end: u32 = raw_row.get(7)?;
         let tags = crate::search::extract_tags_text(&meta);
         if !quoted.accepts_fields(&[&path, &title, &heading, &text, &tags]) {
             continue;
@@ -459,6 +467,8 @@ fn run_quoted_match(
         out.push(LexicalCandidate {
             chunk_id: raw_row.get(0)?,
             path,
+            line_start: line_start as usize,
+            line_end: line_end as usize,
             rank: out.len() + 1,
             bm25_raw: raw,
             bm25_norm: bm25_to_score(raw),
@@ -479,7 +489,7 @@ fn run_match(
     let limit_ph = args.len() + 1;
     let sql = if filter_sql.is_some() {
         format!(
-            "SELECT c.chunk_id, c.path, bm25(fts, {WEIGHTS}) AS score
+            "SELECT c.chunk_id, c.path, bm25(fts, {WEIGHTS}) AS score, c.line_start, c.line_end
              FROM fts JOIN chunks c ON c.id = fts.rowid
              {conditions} ORDER BY score ASC, fts.rowid ASC LIMIT ?{limit_ph}"
         )
@@ -487,7 +497,7 @@ fn run_match(
         // Deferred JOIN: rank inside FTS5 first and only fetch `chunks` rows
         // for the top `limit` hits instead of joining every match.
         format!(
-            "SELECT c.chunk_id, c.path, t.score
+            "SELECT c.chunk_id, c.path, t.score, c.line_start, c.line_end
              FROM (
                  SELECT rowid, bm25(fts, {WEIGHTS}) AS score
                  FROM fts
@@ -502,17 +512,16 @@ fn run_match(
     args.push(rusqlite::types::Value::Integer(limit as i64));
 
     let mut stmt = conn.prepare_cached(&sql)?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(args.iter()), |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, f32>(2)?))
-    })?;
-
+    let mut rows = stmt.query(rusqlite::params_from_iter(args.iter()))?;
     let mut out = Vec::new();
-    for (i, row) in rows.enumerate() {
-        let (chunk_id, path, raw) = row?;
+    while let Some(r) = rows.next()? {
+        let raw: f32 = r.get(2)?;
         out.push(LexicalCandidate {
-            chunk_id,
-            path,
-            rank: i + 1,
+            chunk_id: r.get(0)?,
+            path: r.get(1)?,
+            line_start: r.get::<_, u32>(3)? as usize,
+            line_end: r.get::<_, u32>(4)? as usize,
+            rank: out.len() + 1,
             bm25_raw: raw,
             bm25_norm: bm25_to_score(raw),
             fallback: false,
@@ -564,7 +573,9 @@ pub fn hydrate(
         return Ok(out);
     }
     let terms = crate::snippet::terms(query);
-    type SnippetRow = (String, Option<String>, Option<String>, i64, i64, String);
+    // The line span is NOT NULL in the schema, so it reads as `u32` and a
+    // negative value is rejected rather than wrapped.
+    type SnippetRow = (String, Option<String>, Option<String>, u32, u32, String);
     let mut stmt = conn.prepare_cached(
         "SELECT c.path, d.title, c.heading, c.line_start, c.line_end, c.text
          FROM chunks c LEFT JOIN docs d ON d.path = c.path
@@ -587,7 +598,7 @@ pub fn hydrate(
             continue;
         };
         let neighbors = if context_chunks > 0 {
-            load_neighbors(conn, &path, ls, le, context_chunks)?
+            load_neighbors(conn, &path, i64::from(ls), i64::from(le), context_chunks)?
         } else {
             Vec::new()
         };
@@ -912,6 +923,8 @@ mod fallback_damping_tests {
             LexicalCandidate {
                 chunk_id: "a".into(),
                 path: "a.md".into(),
+                line_start: 1,
+                line_end: 10,
                 rank: 1,
                 bm25_raw: -8.0,
                 bm25_norm: 0.9,
@@ -920,6 +933,8 @@ mod fallback_damping_tests {
             LexicalCandidate {
                 chunk_id: "b".into(),
                 path: "b.md".into(),
+                line_start: 1,
+                line_end: 10,
                 rank: 2,
                 bm25_raw: -4.0,
                 bm25_norm: 0.4,
@@ -934,8 +949,8 @@ mod fallback_damping_tests {
     #[test]
     fn damping_preserves_relative_order() {
         let mut hits = vec![
-            LexicalCandidate { chunk_id: "a".into(), path: "a.md".into(), rank: 1, bm25_raw: -8.0, bm25_norm: 0.9, fallback: false },
-            LexicalCandidate { chunk_id: "b".into(), path: "b.md".into(), rank: 2, bm25_raw: -4.0, bm25_norm: 0.4, fallback: false },
+            LexicalCandidate { chunk_id: "a".into(), path: "a.md".into(), line_start: 1, line_end: 10, rank: 1, bm25_raw: -8.0, bm25_norm: 0.9, fallback: false },
+            LexicalCandidate { chunk_id: "b".into(), path: "b.md".into(), line_start: 1, line_end: 10, rank: 2, bm25_raw: -4.0, bm25_norm: 0.4, fallback: false },
         ];
         damp(&mut hits);
         assert!(hits[0].bm25_norm > hits[1].bm25_norm);
