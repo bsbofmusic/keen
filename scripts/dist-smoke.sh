@@ -23,7 +23,7 @@ esac
 )
 
 if [[ $archive == *.zip ]]; then
-  unzip -q "$asset_dir/$archive" -d "$work"
+  python -m zipfile -e "$asset_dir/$archive" "$work"
   keen="$work/keen.exe"
 else
   tar -xJf "$asset_dir/$archive" -C "$work"

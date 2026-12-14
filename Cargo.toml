@@ -3,7 +3,7 @@ members = ["crates/keen-core", "crates/keen-cli"]
 resolver = "2"
 
 [workspace.package]
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 license = "MIT"
 rust-version = "1.90"
@@ -17,7 +17,7 @@ ignore = "0.4.35"
 pulldown-cmark = { version = "0.13.6", default-features = false }
 regex = "1.10"
 rmcp = { version = "3.12.1", default-features = false, features = ["server", "macros", "transport-io"] }
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde-saphyr = { version = "3.0.0", default-features = false, features = ["deserialize"] }
 serde_json = "1.0"

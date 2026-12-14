@@ -682,7 +682,8 @@ impl<'a> Engine<'a> {
             if slot.any_vector_evidence {
                 any_vector_evidence = true;
             }
-            for (rank, (cid, path, distance)) in slot.vec_rows.into_iter().enumerate() {
+            for (rank, row) in slot.vec_rows.into_iter().enumerate() {
+                let VectorRow { chunk_id: cid, path, line_start, line_end, distance } = row;
                 cands.chunk_vec_capable.insert(cid.clone(), slot.has_vectors);
                 if let Some(d) = slot.dates.get(&cid) {
                     cands
@@ -690,12 +691,11 @@ impl<'a> Engine<'a> {
                         .entry(cid.clone())
                         .or_insert_with(|| d.clone());
                 }
-                if !path.is_empty() {
-                    cands
-                        .chunk_key
-                        .entry(cid.clone())
-                        .or_insert_with(|| (name.clone(), path));
-                }
+                cands.chunk_identity.entry(cid.clone()).or_insert_with(|| ChunkIdentity {
+                    key: (name.clone(), path),
+                    line_start,
+                    line_end,
+                });
                 cands.combined.vector.push((cid.clone(), rank + 1));
                 cands.vec_sim.insert(cid.clone(), vector::distance_to_sim(distance));
                 cands
@@ -826,14 +826,19 @@ impl<'a> Engine<'a> {
                 *cands.chunk_half_life.get(&cand.chunk_id).unwrap_or(&None),
             );
             let prox = *cands.proximity.get(&cand.chunk_id).unwrap_or(&0.0);
+            // Identity is recorded by the arm that produced the chunk; a fused
+            // id without it is a bug, so skip rather than emit an anonymous hit.
+            let Some(id) = cands.chunk_identity.get(&cand.chunk_id) else {
+                continue;
+            };
             // Total bonus ceiling (`MAX_BONUS = 0.25`) accommodates recency
             // (0.05) + proximity (0.06) + backlink (0.05) = 0.16, so folding
             // all three into `clamp_bonus` keeps `fuse::finalize` as the single
             // source of truth for `final_score`.
             let backlink = cands
-                .chunk_key
-                .get(&cand.chunk_id)
-                .and_then(|k| cands.chunk_backlink.get(k).copied())
+                .chunk_backlink
+                .get(&id.key)
+                .copied()
                 .unwrap_or(0.0);
             let bonus = fuse::clamp_bonus(recency + prox + backlink);
             let cand_alpha =
@@ -855,12 +860,12 @@ impl<'a> Engine<'a> {
             bd.recency_date = bdate.map(|d| d.text.clone());
             scored.push(Hit {
                 chunk_id: cand.chunk_id.clone(),
-                collection: String::new(),
-                path: String::new(),
+                collection: id.key.0.clone(),
+                path: id.key.1.clone(),
                 title: None,
                 heading: None,
-                line_start: 0,
-                line_end: 0,
+                line_start: id.line_start,
+                line_end: id.line_end,
                 score,
                 snippet: String::new(),
                 score_breakdown: if explain { Some(bd) } else { None },
@@ -912,19 +917,13 @@ impl<'a> Engine<'a> {
                     } else {
                         let pool = self.cfg.reranker.candidates.min(scored.len());
                         // Hydrate text for the reranker only.
-                        let ids: Vec<String> =
-                            scored.iter().take(pool).map(|h| h.chunk_id.clone()).collect();
                         let t_h = Instant::now();
-                        let hydrated_text = self.hydrate_text(
-                            &prep.names,
-                            &recalled.open_conns,
-                            &recalled.cands.chunk_key,
-                            &ids,
-                        );
+                        let mut hydrated_text =
+                            Self::hydrate_text(&prep.names, &recalled.open_conns, &scored[..pool]);
                         trace.hydrate_elapsed += t_h.elapsed();
-                        let docs: Vec<String> = ids
+                        let docs: Vec<String> = scored[..pool]
                             .iter()
-                            .map(|id| hydrated_text.get(id).cloned().unwrap_or_default())
+                            .map(|h| hydrated_text.remove(&h.chunk_id).unwrap_or_default())
                             .collect();
                         let query_cap = std::time::Duration::from_secs(
                             self.cfg.provider.query_timeout_secs.max(1),
@@ -973,9 +972,12 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// Stage 5: hydrate metadata/snippets before pruning, apply floor / adjacent
-    /// dedup / per-document quota / MMR pruning and AutoCut, then attach
-    /// neighbour windows for the surviving hits.
+    /// Stage 5: prune the candidates (floor / adjacent dedup / per-document
+    /// quota / MMR), apply AutoCut, then hydrate snippets and neighbour windows
+    /// only for the survivors.
+    ///
+    /// Identity is already on every hit, so pruning always sees the real chunk
+    /// and hydration runs last on at most `limit` hits.
     fn hydrate_and_prune(
         &self,
         req: &SearchRequest<'_>,
@@ -984,39 +986,6 @@ impl<'a> Engine<'a> {
         scored: Vec<Hit>,
         trace: &mut SearchTrace,
     ) -> Vec<Hit> {
-        // Hydrate BEFORE pruning. Prune reasons about `path` and line ranges;
-        // running it on unscored stubs (empty path, zero lines) makes every hit
-        // look like the same file and collapses the whole result set into one.
-        let hydrate_budget = (req.limit * 5).max(100).min(scored.len());
-        let ids: Vec<String> = scored
-            .iter()
-            .take(hydrate_budget)
-            .map(|h| h.chunk_id.clone())
-            .collect();
-        let t_h = Instant::now();
-        let hydrated = self.hydrate_by_ids(
-            &prep.names,
-            &recalled.open_conns,
-            &recalled.cands.chunk_key,
-            &ids,
-            &prep.snippet_query,
-            0,
-        );
-        trace.hydrate_elapsed += t_h.elapsed();
-
-        let mut filled: Vec<Hit> = Vec::with_capacity(scored.len());
-        for h in scored {
-            match hydrated.get(&h.chunk_id) {
-                Some(full) => {
-                    let mut full = full.clone();
-                    full.score = h.score;
-                    full.score_breakdown = h.score_breakdown.clone();
-                    filled.push(full);
-                }
-                None => filled.push(h),
-            }
-        }
-
         let opts = PruneOptions {
             min_score: req.min_score,
             // A disabled MMR is `lambda = 1.0`, not a separate branch: the
@@ -1026,7 +995,7 @@ impl<'a> Engine<'a> {
             max_per_path: if prep.sw.per_document_quota { self.cfg.search.max_per_path } else { 0 },
             dedup_adjacent: prep.sw.dedup_adjacent,
         };
-        let mut pruned = prune(filled, req.limit, &opts);
+        let mut pruned = prune(scored, req.limit, &opts);
 
         // AutoCut: drop the tail when the score curve falls off a cliff.
         let autocut = crate::autocut::AutoCutOptions {
@@ -1039,63 +1008,19 @@ impl<'a> Engine<'a> {
             trace.notes.push(format!("autocut:{dropped}"));
         }
 
-        // Attach neighbour windows only for the survivors (`pruned` is mutated
-        // in place so the scores and breakdowns decided above stay untouched).
+        // Only the survivors need snippets and neighbour windows.
         let context = if prep.sw.neighbour_readback { req.context_chunks } else { 0 };
-        let need_fallback_hydrate = pruned.iter().any(|h| h.path.is_empty());
-        if context > 0 || need_fallback_hydrate {
-            let t_h = Instant::now();
-            if context > 0 {
-                let name_idx: HashMap<&str, usize> = prep
-                    .names
-                    .iter()
-                    .enumerate()
-                    .map(|(i, n)| (n.as_str(), i))
-                    .collect();
-                for h in pruned.iter_mut() {
-                    if !h.path.is_empty() {
-                        if let Some(&idx) = name_idx.get(h.collection.as_str()) {
-                            if let Some(conn) = recalled.open_conns.get(idx).and_then(|c| c.as_ref()) {
-                                if let Ok(neighbors) = lexical::load_neighbors(
-                                    conn,
-                                    &h.path,
-                                    h.line_start as i64,
-                                    h.line_end as i64,
-                                    context,
-                                ) {
-                                    h.neighbors = neighbors;
-                                }
-                            }
-                        }
-                    }
-                }
+        let t_h = Instant::now();
+        let mut hydrated =
+            Self::hydrate_by_ids(&prep.names, &recalled.open_conns, &pruned, &prep.snippet_query, context);
+        trace.hydrate_elapsed += t_h.elapsed();
+        for h in pruned.iter_mut() {
+            if let Some(full) = hydrated.remove(&h.chunk_id) {
+                h.title = full.title;
+                h.heading = full.heading;
+                h.snippet = full.snippet;
+                h.neighbors = full.neighbors;
             }
-            if need_fallback_hydrate {
-                let fallback_ids: Vec<String> = pruned
-                    .iter()
-                    .filter(|h| h.path.is_empty())
-                    .map(|h| h.chunk_id.clone())
-                    .collect();
-                let with_ctx = self.hydrate_by_ids(
-                    &prep.names,
-                    &recalled.open_conns,
-                    &recalled.cands.chunk_key,
-                    &fallback_ids,
-                    &prep.snippet_query,
-                    context,
-                );
-                for h in pruned.iter_mut() {
-                    if h.path.is_empty() {
-                        if let Some(ctx) = with_ctx.get(&h.chunk_id) {
-                            h.neighbors = ctx.neighbors.clone();
-                            if h.snippet.is_empty() {
-                                h.snippet = ctx.snippet.clone();
-                            }
-                        }
-                    }
-                }
-            }
-            trace.hydrate_elapsed += t_h.elapsed();
         }
         trace.routing.hydrate_ms = trace.hydrate_elapsed.as_millis();
         pruned
@@ -1234,35 +1159,30 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// Fetch plain text for a set of chunk ids across all searched collections.
-    fn hydrate_text(
-        &self,
-        names: &[String],
-        open_conns: &[Option<rusqlite::Connection>],
-        chunk_key: &HashMap<String, (String, String)>,
-        ids: &[String],
-    ) -> HashMap<String, String> {
-        let mut out = HashMap::new();
-        if ids.is_empty() {
-            return out;
-        }
+    /// Group each hit's chunk id by the collection it already carries.
+    fn group_ids_by_collection(names: &[String], hits: &[Hit]) -> Vec<Vec<String>> {
         let name_idx: HashMap<&str, usize> = names
             .iter()
             .enumerate()
             .map(|(i, n)| (n.as_str(), i))
             .collect();
-        let mut by_coll: Vec<Vec<&str>> = vec![Vec::new(); names.len()];
-        let mut unmapped: Vec<&str> = Vec::new();
-        for id in ids {
-            if let Some((coll, _)) = chunk_key.get(id) {
-                if let Some(&idx) = name_idx.get(coll.as_str()) {
-                    by_coll[idx].push(id.as_str());
-                    continue;
-                }
+        let mut by_coll: Vec<Vec<String>> = vec![Vec::new(); names.len()];
+        for h in hits {
+            if let Some(&idx) = name_idx.get(h.collection.as_str()) {
+                by_coll[idx].push(h.chunk_id.clone());
             }
-            unmapped.push(id.as_str());
         }
-        for (idx, coll_ids) in by_coll.iter().enumerate() {
+        by_coll
+    }
+
+    /// Plain text for the hits' chunk ids, read from each hit's collection.
+    fn hydrate_text(
+        names: &[String],
+        open_conns: &[Option<rusqlite::Connection>],
+        hits: &[Hit],
+    ) -> HashMap<String, String> {
+        let mut out = HashMap::new();
+        for (idx, coll_ids) in Self::group_ids_by_collection(names, hits).into_iter().enumerate() {
             if coll_ids.is_empty() {
                 continue;
             }
@@ -1273,89 +1193,36 @@ impl<'a> Engine<'a> {
             else {
                 continue;
             };
-            for &id in coll_ids {
-                if out.contains_key(id) {
-                    continue;
-                }
-                if let Ok(t) = stmt.query_row([id], |r| r.get::<_, String>(0)) {
-                    out.insert(id.to_string(), t);
-                }
-            }
-        }
-        if !unmapped.is_empty() {
-            for conn_opt in open_conns {
-                let Some(conn) = conn_opt.as_ref() else { continue };
-                let Ok(mut stmt) =
-                    conn.prepare_cached("SELECT text FROM chunks WHERE chunk_id = ?1")
-                else {
-                    continue;
-                };
-                for &id in &unmapped {
-                    if out.contains_key(id) {
-                        continue;
-                    }
-                    if let Ok(t) = stmt.query_row([id], |r| r.get::<_, String>(0)) {
-                        out.insert(id.to_string(), t);
-                    }
+            for id in coll_ids {
+                if let Ok(t) = stmt.query_row([id.as_str()], |r| r.get::<_, String>(0)) {
+                    out.insert(id, t);
                 }
             }
         }
         out
     }
 
+    /// Snippets and neighbour windows for the hits' chunk ids, read from each
+    /// hit's collection.
     fn hydrate_by_ids(
-        &self,
         names: &[String],
         open_conns: &[Option<rusqlite::Connection>],
-        chunk_key: &HashMap<String, (String, String)>,
-        ids: &[String],
+        hits: &[Hit],
         query: &str,
         context: usize,
     ) -> HashMap<String, Hit> {
         let mut out = HashMap::new();
-        if ids.is_empty() {
-            return out;
-        }
-        let name_idx: HashMap<&str, usize> = names
-            .iter()
-            .enumerate()
-            .map(|(i, n)| (n.as_str(), i))
-            .collect();
-        let mut by_coll: Vec<Vec<String>> = vec![Vec::new(); names.len()];
-        let mut unmapped: Vec<String> = Vec::new();
-        for id in ids {
-            if let Some((coll, _)) = chunk_key.get(id) {
-                if let Some(&idx) = name_idx.get(coll.as_str()) {
-                    by_coll[idx].push(id.clone());
-                    continue;
-                }
-            }
-            unmapped.push(id.clone());
-        }
-        for (idx, coll_ids) in by_coll.iter().enumerate() {
+        for (idx, coll_ids) in Self::group_ids_by_collection(names, hits).iter().enumerate() {
             if coll_ids.is_empty() {
                 continue;
             }
             let Some(conn) = open_conns.get(idx).and_then(|c| c.as_ref()) else {
                 continue;
             };
-            if let Ok(m) = lexical::hydrate(conn, coll_ids, query, context) {
-                for (k, mut v) in m {
-                    v.collection = names[idx].clone();
-                    out.entry(k).or_insert(v);
-                }
-            }
-        }
-        if !unmapped.is_empty() {
-            for (idx, conn_opt) in open_conns.iter().enumerate() {
-                let Some(conn) = conn_opt.as_ref() else { continue };
-                if let Ok(m) = lexical::hydrate(conn, &unmapped, query, context) {
-                    for (k, mut v) in m {
-                        v.collection = names[idx].clone();
-                        out.entry(k).or_insert(v);
-                    }
-                }
-            }
+            let Ok(m) = lexical::hydrate(conn, coll_ids, query, context) else {
+                continue;
+            };
+            out.extend(m);
         }
         out
     }
@@ -1534,8 +1401,8 @@ impl<'a> Engine<'a> {
                         let need_date =
                             ctx.explain || collection.recency_half_life_days.unwrap_or(0.0) > 0.0;
                         if need_date {
-                            for (cid, _, _) in &rows {
-                                load_chunk_date(&conn, cid, &mut slot.dates);
+                            for row in &rows {
+                                load_chunk_date(&conn, &row.chunk_id, &mut slot.dates);
                             }
                         }
                         slot.vec_rows = rows;
@@ -1741,7 +1608,7 @@ struct CollectionSlot {
     proximity: Vec<(String, f32)>,
     lex_hits: Option<Vec<lexical::LexicalCandidate>>,
     hint_hits: Vec<Vec<lexical::LexicalCandidate>>,
-    vec_rows: Vec<(String, String, f32)>,
+    vec_rows: Vec<VectorRow>,
     any_vector_evidence: bool,
     dates: HashMap<String, crate::dates::BusinessDate>,
     backlinks: Vec<(String, f32)>,
@@ -1764,9 +1631,10 @@ fn populate_slot_backlinks(conn: &rusqlite::Connection, slot: &mut CollectionSlo
             }
         }
     }
-    for (_, p, _) in &slot.vec_rows {
-        if !p.is_empty() && seen.insert(p.as_str()) {
-            paths.push(p.as_str());
+    for row in &slot.vec_rows {
+        let p = row.path.as_str();
+        if !p.is_empty() && seen.insert(p) {
+            paths.push(p);
         }
     }
     if !paths.is_empty() {
@@ -1774,6 +1642,20 @@ fn populate_slot_backlinks(conn: &rusqlite::Connection, slot: &mut CollectionSlo
             slot.backlinks.push((p, crate::backlink::boost(d)));
         }
     }
+}
+
+/// Where one candidate chunk really lives: the (collection, path) that owns it
+/// and its line span. The key is the same one the backlink graph indexes by, so
+/// lookups borrow it without cloning.
+///
+/// The retrieval arms already read these columns while they rank, so recording
+/// them costs no extra query and pruning judges adjacency and per-file quota on
+/// the real chunk. First writer wins, because two collections can hold the same
+/// chunk id.
+struct ChunkIdentity {
+    key: (String, String),
+    line_start: usize,
+    line_end: usize,
 }
 
 /// Per-search candidate accumulators shared across the lexical, hint, and
@@ -1794,12 +1676,7 @@ struct CandidatePool {
     // Bounded graph bonus per (collection, path). Keyed by path because the
     // graph is per-file, and reported per hit through `backlink_boost`.
     chunk_backlink: HashMap<(String, String), f32>,
-    // Which (collection, path) each candidate chunk belongs to. A chunk id
-    // already encodes its path, but resolving it back would need a query per
-    // candidate; the arms know the path when they push the candidate, so it
-    // is recorded there. First writer wins: two collections holding the same
-    // chunk text share a chunk id, and hydrate does the same.
-    chunk_key: HashMap<String, (String, String)>,
+    chunk_identity: HashMap<String, ChunkIdentity>,
     // Whether the candidate's own collection can answer from a vector arm.
     //
     // A single run-level alpha applies one weight to hits from collections
@@ -1829,9 +1706,13 @@ impl CandidatePool {
     ) {
         for h in hits {
             self.chunk_vec_capable.insert(h.chunk_id.clone(), has_vectors);
-            self.chunk_key
+            self.chunk_identity
                 .entry(h.chunk_id.clone())
-                .or_insert_with(|| (collection.name.clone(), h.path));
+                .or_insert_with(|| ChunkIdentity {
+                    key: (collection.name.clone(), h.path),
+                    line_start: h.line_start,
+                    line_end: h.line_end,
+                });
             self.combined.keyword.push((h.chunk_id.clone(), h.rank));
             if let Some(factor) = damping {
                 let damped = h.bm25_norm * factor;
@@ -1894,6 +1775,16 @@ fn apply_autocut(hits: &mut Vec<Hit>, opts: &crate::autocut::AutoCutOptions) -> 
     before - hits.len()
 }
 
+/// One resolved vector-arm row: chunk identity plus the raw KNN distance from
+/// sqlite-vec. The collection is filled by the caller that owns the slot.
+struct VectorRow {
+    chunk_id: String,
+    path: String,
+    line_start: usize,
+    line_end: usize,
+    distance: f32,
+}
+
 /// Map KNN rows that already satisfy the metadata filter to chunk ids. Verify
 /// query operators (`"exact phrase"`, `-exclusion`) on the original fields.
 ///
@@ -1905,41 +1796,42 @@ fn resolve_vector_rows(
     ops: &crate::query::Operators,
     tok_opts: crate::tokenize::TokenizeOptions,
     want: usize,
-) -> Result<Vec<(String, String, f32)>> {
+) -> Result<Vec<VectorRow>> {
     let check_ops = !ops.is_plain();
     let quoted = crate::query::QuotedClauses::new(ops);
     let sql = if check_ops {
-        "SELECT c.chunk_id, c.path, COALESCE(d.title, ''), COALESCE(c.heading, ''), c.text, c.meta_json
+        "SELECT c.chunk_id, c.path, c.line_start, c.line_end, COALESCE(d.title, ''), COALESCE(c.heading, ''), c.text, c.meta_json
          FROM vectors v
          JOIN chunks c ON c.chunk_id = v.chunk_id
          LEFT JOIN docs d ON d.path = c.path
          WHERE v.rowid = ?1"
     } else {
-        "SELECT v.chunk_id, COALESCE(c.path, '') FROM vectors v
-         LEFT JOIN chunks c ON c.chunk_id = v.chunk_id WHERE v.rowid = ?1"
+        "SELECT c.chunk_id, c.path, c.line_start, c.line_end FROM vectors v
+         JOIN chunks c ON c.chunk_id = v.chunk_id WHERE v.rowid = ?1"
     };
     let mut stmt = conn.prepare_cached(sql)?;
     let mut out = Vec::new();
     for (rowid, distance) in rows {
         let mut q = stmt.query([rowid])?;
-        if let Some(r) = q.next()? {
-            let cid: String = r.get(0)?;
-            let path: String = r.get(1)?;
-            if check_ops {
-                let title: String = r.get(2)?;
-                let heading: String = r.get(3)?;
-                let text: String = r.get(4)?;
-                let meta_json: String = r.get(5)?;
-                let tags = extract_tags_text(&meta_json);
-                let fields = [&*path, &title, &heading, &text, &tags];
-                if !quoted.accepts_fields(&fields) || !ops.accepts_bare(&fields, tok_opts) {
-                    continue;
-                }
+        let Some(r) = q.next()? else { continue };
+        let cid: String = r.get(0)?;
+        let path: String = r.get(1)?;
+        if check_ops {
+            let title: String = r.get(4)?;
+            let heading: String = r.get(5)?;
+            let text: String = r.get(6)?;
+            let meta_json: String = r.get(7)?;
+            let tags = extract_tags_text(&meta_json);
+            let fields = [&*path, &title, &heading, &text, &tags];
+            if !quoted.accepts_fields(&fields) || !ops.accepts_bare(&fields, tok_opts) {
+                continue;
             }
-            out.push((cid, path, distance));
-            if out.len() >= want {
-                break;
-            }
+        }
+        let line_start = r.get::<_, u32>(2)? as usize;
+        let line_end = r.get::<_, u32>(3)? as usize;
+        out.push(VectorRow { chunk_id: cid, path, line_start, line_end, distance });
+        if out.len() >= want {
+            break;
         }
     }
     Ok(out)
@@ -2289,6 +2181,39 @@ include_by_default = true
         let r = run(&cfg, idx, "现金流", 5);
         assert!(!r.hits.is_empty(), "notes={:?}", r.notes);
         assert_eq!(r.hits[0].path, "a.md");
+    }
+
+    /// One long note fills the ranking, so the two weak documents behind it rank
+    /// past the old 100-candidate budget.
+    #[test]
+    fn weak_documents_behind_a_long_note_keep_their_identity() {
+        let (idx, mut cfg) = build(
+            "wide",
+            &[
+                ("long.md", &format!("# long\n\n{}\n", "needle ".repeat(6000))),
+                ("w1.md", "needle alpha beta gamma delta\nsecond filler line here\n"),
+                ("w2.md", "needle epsilon zeta eta theta\nanother filler line\n"),
+            ],
+        );
+        cfg.search.autocut_enabled = true;
+        cfg.search.autocut_min_keep = 10;
+        let r = run(&cfg, idx, "needle", 10);
+        for path in ["w1.md", "w2.md"] {
+            let h = r.hits.iter().find(|h| h.path == path).unwrap_or_else(|| {
+                panic!(
+                    "{path} dropped: {:?}",
+                    r.hits.iter().map(|h| h.path.as_str()).collect::<Vec<_>>()
+                )
+            });
+            assert_eq!(h.collection, "c", "identity lost on {path}");
+            assert_eq!((h.line_start, h.line_end), (1, 3), "wrong span on {path}");
+            assert!(!h.snippet.is_empty(), "no snippet on {path}");
+            let rank = h.score_breakdown.as_ref().and_then(|b| b.keyword_rank).unwrap();
+            assert!(rank > 100, "{path} ranked {rank}, expected rank > 100");
+        }
+        for h in &r.hits {
+            assert!(!h.path.is_empty() && !h.collection.is_empty(), "anonymous hit {:?}", h.chunk_id);
+        }
     }
 }
 

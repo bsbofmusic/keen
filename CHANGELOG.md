@@ -2,6 +2,11 @@
 
 All notable changes to `keen` are documented here, ordered from newest to oldest.
 
+## [v0.5.1](https://github.com/bsbofmusic/keen/releases/tag/v0.5.1) (2026-12-14)
+
+- **Keep hit identity through fusion.** Wide searches now keep each candidate’s collection, path and line range through pruning. This prevents missing sources and accidental merges at the tail of the candidate list. Only returned hits need snippets and requested context. Across 42 probes on six index snapshots, no hit lacked a source. No reindex is needed. The scoring formula is unchanged, though affected results can differ.
+- **Upgrade to `rusqlite 0.44`** (`libsqlite3-sys 0.41`, SQLite `3.55.0`). In a dependency-only control static musl build the binary goes from 17,098,896 to 17,156,368 B (+57,472 B, +0.34%). Index format and configuration are unchanged.
+
 ## [v0.5.0](https://github.com/bsbofmusic/keen/releases/tag/v0.5.0) (2026-12-10)
 
 - Apply metadata filters inside sqlite-vec before selecting vector neighbors. Existing v0.4.5 indexes work without a rebuild.
