@@ -226,15 +226,34 @@ When `get` returns `truncated: true`, resume with `--from-line` set to `next_lin
 
 Weekly Dependabot PRs track upstream stable releases automatically.
 
-### Upstream Roadmap
+### Evolution Roadmap & Tech Tree
 
-We track these upstream changes and test them against existing indexes and release targets before adopting them.
+Any future work must preserve the core invariants: single static binary (~17 MB), zero daemon (0 MB idle RAM), strictly read-only on `.md` sources, and no forced re-embedding of existing vector indexes unless explicitly migrating embedding models.
+
+#### 1. Wait for Upstream (Adopt & Delete Local Code)
+Track upstream releases and test against existing indexes and 3-OS release targets before adopting:
 
 1. **Retire `scripts/musl-compat.h` musl build shim** ([`asg017/sqlite-vec#314`](https://github.com/asg017/sqlite-vec/issues/314)): Remove the musl BSD `u_int*_t` compatibility header and force-include once upstream fixes the embedded SQLite header build on musl.
 2. **Adopt upstream `f64` cosine/normalization accuracy** ([`asg017/sqlite-vec#376`](https://github.com/asg017/sqlite-vec/pull/376)): Upgrade `sqlite-vec` once our precision fix for `float32` scalar cosine distance and `vec_normalize` merges and ships in a stable release.
-3. **Evaluate faster vector search.** Compare stable [`sqlite-vec` releases](https://github.com/asg017/sqlite-vec/releases) with the current exact scan on recall, latency, [filter correctness](https://github.com/asg017/sqlite-vec/issues/308) and migration cost before adopting `rescore` or `DiskANN`.
+3. **Evaluate faster vector search.** Compare stable [`sqlite-vec` releases](https://github.com/asg017/sqlite-vec/releases) against the current exact scan on recall, latency, [filter correctness](https://github.com/asg017/sqlite-vec/issues/308), and migration cost before adopting `rescore` or `DiskANN` (target trigger: corpus approaching 1M+ vectors).
 4. **Retire the default custom window chunker (`chunk.rs`)** ([`benbrandt/text-splitter#1434`](https://github.com/benbrandt/text-splitter/issues/1434)): Converge default chunking onto `text-splitter` once upstream exposes line/offset-friendly Markdown splitting with lighter CJK packaging.
-5. **Keep the lightweight CJK tokenizer.** In [our static musl experiment](https://github.com/lindera/lindera-sqlite/issues/91), embedding Jieba grew the binary from 17.1 to 69.6 MB and switching tokenizers required rebuilding FTS. Revisit when a smaller alternative covers Chinese, Japanese and Korean in one configuration.
+5. **Keep the lightweight CJK tokenizer.** In [our static musl experiment](https://github.com/lindera/lindera-sqlite/issues/91), embedding Jieba grew the binary from 17.1 to 69.6 MB and switching tokenizers required rebuilding FTS. Revisit only when a compact, single-config CJK alternative emerges.
+
+#### 2. Candidate Mechanisms (High Leverage, Gated by Trigger)
+High-value upgrades that fit the single-binary budget, deferred until their trigger is met:
+
+- **Golden-query regression suite (next best low-risk step):** Maintain an offline benchmark of real queries and expected note paths (nDCG/MRR) so ranking tweaks, `sqlite-vec` upgrades, and new mechanisms are verified quantitatively rather than by feel.
+- **1-hop `[[wikilink]]` neighborhood expansion (`--expand-links`):** Pure SQLite lookup returning or boosting immediate link neighbors of top-K hits; captures most local-graph recall gains with zero new dependencies and zero vector rebuilds.
+- **Contextual chunk prefixes (gate: next embedding-model migration):** Inject file path and heading breadcrumbs into embedded text only when a full re-embed is already required by an embedding model upgrade.
+- **Optional reasoning reranker tier (gate: GA stability & low false-block rate):** Keep dedicated rerankers as the default; consider adding an opt-in reasoning-model rerank mode for cross-note causal queries only once provider safety false-positives and API stability are resolved.
+- **Opt-in local query expansion:** Keep synonym/translation hints on the caller side via `--lex` by default; only add an optional expansion hook if direct human CLI queries frequently hit low-score/off-topic fallbacks.
+
+#### 3. Keep Custom (Core Moat, Do Not Outsource)
+Thin, Markdown-native retrieval layers that generic engines do not provide:
+
+- **Agent-first budget & diagnostics:** `search --files`, byte-capped `get --max-bytes` with resume cursors, `--explain`, and `keen miss`.
+- **Hybrid ranking & annealing pipeline:** Strict-exact lexical fast-path (protecting symbols like `CI/CD`), BM25F + RRF fusion, MMR diversity, per-document quota, adjacent-chunk dedup, AutoCut tail trimming, business-date recency decay, `[[wikilink]]` boost, and per-request rerank dedup.
+- **Zero-reembed incremental sync & durability:** Line-shift FTS skip, `embed = false` fast bypass, post-retrieval low-priority background refresh (`nice +10`), cross-platform file locking, original-text phrase/exclusion verification, and bounded rotating diagnostics (`diaglog.rs`, 2 MiB cap).
 
 ---
 
