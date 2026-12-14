@@ -1,7 +1,7 @@
 //! SQLite schema, connection setup, and profile guards.
 //!
 //! One database file per collection. `meta.profile_hash` pins the tuple
-//! `(provider, model, dims, quant, chunk_profile)`; opening a collection with a
+//! `(provider, model, dims, quant)`; opening a collection with a
 //! different profile is refused rather than silently mixing vector spaces — a
 //! failure mode that produces plausible-looking but meaningless similarity.
 
@@ -56,6 +56,13 @@ pub fn open_rw(path: &Path, dims: usize, quant: &str) -> Result<Connection> {
     }
     register_sqlite_vec();
     let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
+    // Fix an explicit 5 s busy timeout before the first probe. It does not rely
+    // on any rusqlite default: a concurrent writer can hold the file at
+    // `Connection::open` time, and the `page_count` and `application_id` probes
+    // below should wait the other handle out rather than fail immediately with
+    // `SQLITE_BUSY`. A busy timeout is a pure in-memory connection setting: it
+    // writes nothing to the database.
+    conn.busy_timeout(Duration::from_secs(5))?;
 
     // Guard against opening a foreign SQLite file read-write. This must happen
     // before any `PRAGMA journal_mode=WAL` or `init_schema`: switching the
@@ -111,7 +118,6 @@ pub fn open_rw(path: &Path, dims: usize, quant: &str) -> Result<Connection> {
         }
     }
 
-    conn.busy_timeout(Duration::from_secs(5))?;
     conn.execute_batch(
         "PRAGMA synchronous=NORMAL;
          PRAGMA cache_size=-8000;
@@ -254,7 +260,7 @@ pub fn check_profile(conn: &Connection, want: &str) -> Result<()> {
     }
 }
 
-/// `sha256(provider|model|dims|quant|chunk_profile)` truncated to 16 hex chars.
+/// `sha256(provider|model|dims|quant)` truncated to 16 hex chars.
 pub fn profile_hash(provider: &str, model: &str, dims: usize, quant: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();

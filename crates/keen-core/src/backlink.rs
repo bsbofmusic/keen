@@ -82,6 +82,24 @@ pub const LINKS_SCHEMA: &str = "
     CREATE INDEX IF NOT EXISTS idx_links_src ON links(src_path);
 ";
 
+/// The backfill's document scan.
+///
+/// `ORDER BY c.path` alone, not `(c.path, c.seq)`: `seq` would be an extra sort
+/// term, and SQLite reports that as `USE TEMP B-TREE FOR LAST TERM OF ORDER BY`.
+/// Ordering by `path` alone streams straight through `idx_chunks_path` with no
+/// temporary sort at all, which is what keeps a large collection's body text out
+/// of a materialised sort. The per-document `seq` order is restored in Rust by
+/// [`backfill_targets_if_needed_from_vault`], which only ever holds one document.
+///
+/// The body (`c.text`) is deliberately **not** selected: the normal path reads
+/// the document's source file, and the fallback reads the chunk text in `seq`
+/// order for that one document at emit time. So a run over a vault with readable
+/// sources never pulls a single chunk body through this cursor.
+const BACKFILL_SCAN_SQL: &str = "SELECT c.path, c.seq, c.meta_json
+               FROM chunks c JOIN docs d ON d.path = c.path
+              WHERE d.active = 1
+              ORDER BY c.path";
+
 /// Normalize a link target into the comparable form used for `dst_path`.
 ///
 /// `[[concepts/现金流]]`, `[[现金流]]`, `[[现金流|别名]]`, `[[现金流#小节]]` and
@@ -318,24 +336,41 @@ pub(crate) fn backfill_targets_if_needed_from_vault(
 
     let mut docs = 0usize;
     {
-        let mut read = tx.prepare(
-            "SELECT c.path, c.text, c.meta_json
-               FROM chunks c JOIN docs d ON d.path = c.path
-              WHERE d.active = 1
-              ORDER BY c.path, c.seq",
-        )?;
+        let mut read = tx.prepare(BACKFILL_SCAN_SQL)?;
         let mut ins = tx.prepare("INSERT INTO link_targets(src_path, target) VALUES(?1, ?2)")?;
         let mut cur_path: Option<String> = None;
-        let mut cur_text = String::new();
-        let mut cur_meta: Option<String> = None;
+        // `(seq, meta_json)` of the lowest-`seq` chunk seen for the current
+        // document. Picking by `seq` rather than by arrival order keeps the
+        // frontmatter source of truth stable: the scan is ordered by `path`
+        // only, so the first row of a document is not guaranteed to be its
+        // first chunk.
+        let mut cur_meta: Option<(i64, String)> = None;
         let mut cur_targets: Vec<String> = Vec::new();
 
+        // Reassemble one document's stored chunk text, in `seq` order.
+        //
+        // Only reached when the source file cannot be read back: the scan is
+        // ordered by `path` alone, so the chunk bodies are not held in memory
+        // while streaming. This is one indexed lookup on the document's own
+        // path, so it costs the fallback case and nothing else.
+        let fallback_text = |path: &str| -> Result<String> {
+            // Cached: a vault with moved/deleted files takes this path once per
+            // missing document, and the SQL text never changes.
+            let mut stmt = tx.prepare_cached("SELECT text FROM chunks WHERE path = ?1 ORDER BY seq")?;
+            let rows = stmt.query_map([path], |r| r.get::<_, String>(0))?;
+            let mut joined = String::new();
+            for row in rows {
+                joined.push_str(&row?);
+                joined.push('\n');
+            }
+            Ok(joined)
+        };
+
         // Emit a finished document: prefer the real source file, fall back to
-        // the concatenated chunk text.
+        // the concatenated chunk text in `seq` order.
         let finish = |ins: &mut rusqlite::Statement<'_>,
                       path: &str,
-                      chunk_text: &str,
-                      meta: &Option<String>,
+                      meta: &Option<(i64, String)>,
                       targets: &mut Vec<String>|
          -> Result<()> {
             targets.clear();
@@ -347,7 +382,7 @@ pub(crate) fn backfill_targets_if_needed_from_vault(
                 .map(|(raw, _stamp)| crate::parse::body_of_raw(&raw).to_string());
             let links = match body {
                 Some(body) => extract_wikilinks(&body),
-                None => extract_wikilinks(chunk_text),
+                None => extract_wikilinks(&fallback_text(path)?),
             };
             let mut seen: HashSet<String> = HashSet::new();
             for t in links {
@@ -355,7 +390,7 @@ pub(crate) fn backfill_targets_if_needed_from_vault(
                     targets.push(t);
                 }
             }
-            if let Some(meta) = meta.as_deref() {
+            if let Some((_, meta)) = meta.as_ref() {
                 for t in source_targets(meta) {
                     if seen.insert(t.clone()) {
                         targets.push(t);
@@ -371,29 +406,26 @@ pub(crate) fn backfill_targets_if_needed_from_vault(
         let rows = read.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
+                r.get::<_, i64>(1)?,
                 r.get::<_, String>(2)?,
             ))
         })?;
         for row in rows {
-            let (path, text, meta_json) = row?;
+            let (path, seq, meta_json) = row?;
             if cur_path.as_deref() != Some(path.as_str()) {
                 if let Some(prev) = cur_path.take() {
-                    finish(&mut ins, &prev, &cur_text, &cur_meta, &mut cur_targets)?;
+                    finish(&mut ins, &prev, &cur_meta, &mut cur_targets)?;
                 }
                 cur_path = Some(path);
-                cur_text.clear();
                 cur_meta = None;
                 docs += 1;
             }
-            cur_text.push_str(&text);
-            cur_text.push('\n');
-            if cur_meta.is_none() {
-                cur_meta = Some(meta_json);
+            if cur_meta.as_ref().is_none_or(|(best, _)| seq < *best) {
+                cur_meta = Some((seq, meta_json));
             }
         }
         if let Some(prev) = cur_path {
-            finish(&mut ins, &prev, &cur_text, &cur_meta, &mut cur_targets)?;
+            finish(&mut ins, &prev, &cur_meta, &mut cur_targets)?;
         }
     }
     tx.commit()?;
@@ -825,5 +857,151 @@ mod tests {
         assert_eq!(present, 0, "read-only open must never create the link tables");
         drop(ro);
         let _ = std::fs::remove_file(&p);
+    }
+
+    /// The backfill scan must stream through `idx_chunks_path`, not sort.
+    ///
+    /// The previous `ORDER BY c.path, c.seq` already used the path index for the
+    /// leading term but then sorted each document's rows: SQLite reports that as
+    /// `USE TEMP B-TREE FOR LAST TERM OF ORDER BY (seq)`. Dropping `seq` from the
+    /// ORDER BY must remove that temporary B-tree entirely.
+    #[test]
+    fn backfill_scan_plan_has_no_temp_btree() {
+        let p = tmp("backfill-plan.sqlite");
+        let _ = std::fs::remove_file(&p);
+        {
+            let c = crate::schema::open_rw(&p, 8, "int8").unwrap();
+            c.execute(
+                "INSERT INTO docs(path, title, doc_hash, mtime, size, active, indexed_at)
+                 VALUES('a.md', NULL, 'h', 0, 0, 1, '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            for seq in 0..3 {
+                c.execute(
+                    "INSERT INTO chunks(chunk_id, path, seq, line_start, line_end, heading,
+                                        meta_json, text, text_hash)
+                     VALUES(?1, 'a.md', ?2, ?2, ?2, NULL, '{}', 'body', 'th')",
+                    rusqlite::params![format!("a#{seq}"), seq],
+                )
+                .unwrap();
+            }
+            // A real planner decision, not a synthetic one: this is the schema
+            // the production path actually opens.
+            let plan: Vec<String> = {
+                let mut stmt =
+                    c.prepare(&format!("EXPLAIN QUERY PLAN {BACKFILL_SCAN_SQL}")).unwrap();
+                let rows = stmt.query_map([], |r| r.get::<_, String>(3)).unwrap();
+                rows.map(|r| r.unwrap()).collect()
+            };
+            let joined = plan.join(" | ");
+            assert!(
+                !joined.contains("TEMP B-TREE"),
+                "the scan must not sort: {joined}"
+            );
+            assert!(
+                joined.contains("idx_chunks_path"),
+                "the scan must stream through the path index: {joined}"
+            );
+        }
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// Out-of-order `seq` across chunks: the fallback reassembly must sort.
+    ///
+    /// The rows arrive ordered by `path` only, so a document's chunks can show up
+    /// in any order. If the fallback concatenated them as they arrived, a fence
+    /// split across two chunks would be reassembled inverted and its
+    /// `[[fenced_fake]]` would leak out as a real edge.
+    #[test]
+    fn out_of_order_seq_reassembles_the_fence_and_drops_the_fake_link() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE docs(path TEXT, active INTEGER);
+             CREATE TABLE chunks(path TEXT, seq INTEGER, text TEXT, meta_json TEXT);
+             CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT NOT NULL);",
+        )
+        .unwrap();
+        conn.execute_batch(LINKS_SCHEMA).unwrap();
+        add_doc(&conn, "a.md", 1);
+        add_doc(&conn, "b.md", 1);
+        add_doc(&conn, "fenced_fake.md", 1);
+        // Inserted highest-seq first, so arrival order is the reverse of `seq`.
+        conn.execute(
+            "INSERT INTO chunks VALUES('a.md', 1, '\n```\nafter [[b]]', '{}')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chunks VALUES('a.md', 0, 'before\n```\n[[fenced_fake]]', '{}')",
+            [],
+        )
+        .unwrap();
+
+        let scanned = backfill_targets_if_needed(&conn).unwrap();
+        assert_eq!(scanned, 1);
+        let targets: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT target FROM link_targets WHERE src_path = 'a.md' ORDER BY target")
+                .unwrap();
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
+            rows.map(|r| r.unwrap()).collect()
+        };
+        assert!(
+            targets.contains(&"b".to_string()),
+            "the real link outside the fence must survive: {targets:?}"
+        );
+        assert!(
+            !targets.contains(&"fenced_fake".to_string()),
+            "chunks joined in `seq` order keep the fence intact: {targets:?}"
+        );
+    }
+
+    /// Out-of-order `seq`: the document's metadata comes from its first chunk.
+    ///
+    /// `chunks.meta_json` carries the flattened frontmatter only on `seq = 0`.
+    /// With rows ordered by `path` alone, "the first row" is not "the first
+    /// chunk", so the source must be chosen by lowest `seq`.
+    #[test]
+    fn out_of_order_seq_takes_metadata_from_the_first_chunk() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE docs(path TEXT, active INTEGER);
+             CREATE TABLE chunks(path TEXT, seq INTEGER, text TEXT, meta_json TEXT);
+             CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT NOT NULL);",
+        )
+        .unwrap();
+        conn.execute_batch(LINKS_SCHEMA).unwrap();
+        add_doc(&conn, "a.md", 1);
+        add_doc(&conn, "from_first.md", 1);
+        add_doc(&conn, "from_later.md", 1);
+        // seq 1 arrives first and carries the wrong frontmatter.
+        conn.execute(
+            r#"INSERT INTO chunks VALUES('a.md', 1, 'later body', '{"extra":[["sources","from_later"]]}')"#,
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            r#"INSERT INTO chunks VALUES('a.md', 0, 'first body', '{"extra":[["sources","from_first"]]}')"#,
+            [],
+        )
+        .unwrap();
+
+        assert_eq!(backfill_targets_if_needed(&conn).unwrap(), 1);
+        let targets: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT target FROM link_targets WHERE src_path = 'a.md' ORDER BY target")
+                .unwrap();
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
+            rows.map(|r| r.unwrap()).collect()
+        };
+        assert!(
+            targets.contains(&"from_first".to_string()),
+            "the first chunk owns the frontmatter: {targets:?}"
+        );
+        assert!(
+            !targets.contains(&"from_later".to_string()),
+            "a later chunk's metadata must not win by arrival order: {targets:?}"
+        );
     }
 }

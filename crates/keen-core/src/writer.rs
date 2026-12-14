@@ -8,7 +8,7 @@
 //!      not invalidate the embeddings of paragraphs that did not change.
 
 use crate::chunk::{breadcrumb, chunk_body_with_links, ChunkOptions};
-use crate::model::{Chunk, Doc};
+use crate::model::{Chunk, Doc, Frontmatter};
 use crate::parse::{parse_document, sha256_hex};
 use crate::scan::ScanOptions;
 use crate::schema::{get_meta, open_rw, open_ro, profile_hash, upsert_meta};
@@ -132,6 +132,17 @@ pub const FORMAT_REV: &str = "3";
 /// fully cut with. Absent means "built before strategies existed", i.e. the
 /// historical default `Window`.
 pub const CHUNK_STRATEGY_META: &str = "chunk_strategy";
+
+/// Tokenizer stream revision for contentless `fts` rows.
+///
+/// Separate from `FORMAT_REV` so a tokenizer improvement refreshes only the
+/// affected FTS rows in place from stored `chunks` + `docs`, without
+/// re-chunking files or touching any vector.
+///
+/// Revision 2: uppercase abbreviation splits (`HTTPServer`) and supplementary
+/// CJK planes (Ext B–I, G, H).
+pub const FTS_REV: &str = "2";
+pub const FTS_META: &str = "fts_rev";
 
 /// Largest Markdown file the indexer reads. A note this size is an export or a
 /// log, not a note; reading it whole (plus per-character offsets for chunking)
@@ -621,6 +632,7 @@ pub fn index_paths(
     if fresh_db {
         upsert_meta(&conn, "format_rev", FORMAT_REV)?;
         upsert_meta(&conn, CHUNK_STRATEGY_META, plan.chunk.strategy.as_str())?;
+        upsert_meta(&conn, FTS_META, FTS_REV)?;
     }
     refresh_cached_stats(&conn)?;
     let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
@@ -762,6 +774,9 @@ fn run_full_index(plan: &IndexPlan<'_>) -> Result<(IndexReport, Connection)> {
     }
     let (conn, format_changed) = prepare_db(plan)?;
 
+    if !format_changed {
+        refresh_fts_if_needed(&conn)?;
+    }
     let remaining_retry = load_failed_docs(&conn);
     let raw_pending_embed = load_pending_embed(&conn);
     let mut known = HashMap::new();
@@ -1100,6 +1115,7 @@ fn run_prescan_plan(
     finalize_links(conn, &mut report, Some(plan.vault_root))?;
     upsert_meta(conn, "format_rev", FORMAT_REV)?;
     upsert_meta(conn, CHUNK_STRATEGY_META, plan.chunk.strategy.as_str())?;
+    upsert_meta(conn, FTS_META, FTS_REV)?;
     if report.indexed + report.updated + report.removed + report.embedded > 0
         || read_cached_stats(conn).is_none()
     {
@@ -1272,7 +1288,8 @@ fn write_document(
         }
     }
 
-    let tags = doc.frontmatter.tags.join(" ");
+    let fields = FtsFields { path: &doc.path, title: doc.title.as_deref(), metadata: &doc.frontmatter,
+        tags: doc.frontmatter.tags.join(" ") };
     let meta_json = serde_json::json!({
         "tags": doc.frontmatter.tags,
         "status": doc.frontmatter.status,
@@ -1326,7 +1343,7 @@ fn write_document(
             if rebuild_fts || title_changed || fts_fields_changed {
                 tx.execute("DELETE FROM fts WHERE rowid = ?1", [o.id])
                     .with_context(|| format!("delete fts row of {}", chunk.chunk_id))?;
-                insert_fts(&tx, o.id, doc, chunk, &tags)?;
+                fields.insert(&tx, o.id, &chunk.chunk_id, chunk.heading.as_deref(), &chunk.text)?;
             }
             if o.has_vector {
                 reused += 1;
@@ -1336,7 +1353,7 @@ fn write_document(
 
         let vhash = vector_hash(plan, &chunk.text_hash);
         let rowid = insert_chunk(&tx, doc, chunk, &meta_json)?;
-        insert_fts(&tx, rowid, doc, chunk, &tags)?;
+        fields.insert(&tx, rowid, &chunk.chunk_id, chunk.heading.as_deref(), &chunk.text)?;
         tx.execute(
             "INSERT OR REPLACE INTO vectors(rowid, chunk_id, vhash) VALUES(?1, ?2, ?3)",
             params![rowid, chunk.chunk_id, vhash],
@@ -1599,39 +1616,77 @@ fn insert_chunk(
     Ok(conn.last_insert_rowid())
 }
 
-fn insert_fts(
-    conn: &Connection,
-    rowid: i64,
-    doc: &Doc,
-    chunk: &Chunk,
-    tags: &str,
-) -> Result<()> {
-    // The breadcrumb header is indexed but not stored in `chunks.text`, so the
-    // snippet built later always shows the reader real prose.
-    let body = format!(
-        "{}{}",
-        breadcrumb(
-            &doc.path,
-            chunk.heading.as_deref(),
-            doc.frontmatter.get("date"),
-            &meta_summary(&doc.frontmatter),
-        ),
-        chunk.text
-    );
-    conn.execute(
-        "INSERT INTO fts(rowid, chunk_id, path, title, heading, body, tags)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![
-            rowid,
-            chunk.chunk_id,
-            index_text(&doc.path),
-            index_text(doc.title.as_deref().unwrap_or("")),
-            index_text(chunk.heading.as_deref().unwrap_or("")),
-            index_text(&body),
-            index_text(tags)
-        ],
-    )?;
-    Ok(())
+/// All inputs to an FTS row are also available in `docs` and `chunks`.
+/// Normal writes and token upgrades must use the same breadcrumb and fields.
+struct FtsFields<'a> {
+    path: &'a str,
+    title: Option<&'a str>,
+    metadata: &'a Frontmatter,
+    tags: String,
+}
+
+impl FtsFields<'_> {
+    fn insert(&self, conn: &Connection, id: i64, chunk_id: &str, heading: Option<&str>, text: &str) -> Result<()> {
+        let mut body = breadcrumb(self.path, heading, self.metadata.get("date"), &meta_summary(self.metadata));
+        body.push_str(text);
+        conn.prepare_cached(
+            "INSERT INTO fts(rowid, chunk_id, path, title, heading, body, tags)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?.execute(params![
+            id, chunk_id, index_text(self.path), index_text(self.title.unwrap_or_default()),
+            index_text(heading.unwrap_or_default()), index_text(&body), index_text(&self.tags),
+        ])?;
+        Ok(())
+    }
+}
+
+/// Unlike `format_rev`, a tokenizer revision must never force re-chunking.
+/// A single transaction publishes the affected rows and the revision together.
+fn refresh_fts_if_needed(conn: &Connection) -> Result<usize> {
+    match get_meta(conn, FTS_META).as_deref() {
+        Some(FTS_REV) => return Ok(0),
+        None | Some("1") => {}
+        Some(rev) => anyhow::bail!("unsupported FTS revision {rev}"),
+    }
+    let tx = conn.unchecked_transaction()?;
+    let mut updated = 0;
+    {
+        let mut stmt = tx.prepare(
+            "SELECT c.id, c.chunk_id, c.path, d.title, c.heading, c.text, c.meta_json
+             FROM chunks c JOIN docs d ON d.path = c.path
+             WHERE d.active = 1",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut delete = tx.prepare("DELETE FROM fts WHERE rowid = ?1")?;
+        while let Some(row) = rows.next()? {
+            // Skip unchanged rows before allocating any strings or parsing JSON.
+            let mut affected = false;
+            for field in 2..=6 {
+                if let rusqlite::types::ValueRef::Text(s) = row.get_ref(field)? {
+                    if crate::tokenize::needs_token_refresh(std::str::from_utf8(s)?) {
+                        affected = true;
+                        break;
+                    }
+                }
+            }
+            if !affected { continue; }
+            let id = row.get::<_, i64>(0)?;
+            let meta: Frontmatter = serde_json::from_str(row.get_ref(6)?.as_str()?)
+                .with_context(|| format!("parse meta_json for chunk row {id}"))?;
+            let title: Option<String> = row.get(3)?;
+            let heading: Option<String> = row.get(4)?;
+            let fields = FtsFields {
+                path: row.get_ref(2)?.as_str()?, title: title.as_deref(), metadata: &meta,
+                tags: meta.tags.join(" "),
+            };
+            delete.execute([id])?;
+            fields.insert(&tx, id, row.get_ref(1)?.as_str()?, heading.as_deref(), row.get_ref(5)?.as_str()?)?;
+            updated += 1;
+        }
+    }
+    upsert_meta(&tx, FTS_META, FTS_REV)?;
+    tx.commit()?;
+    Ok(updated)
 }
 
 fn meta_summary(fm: &crate::model::Frontmatter) -> String {
@@ -3163,6 +3218,86 @@ mod format_revision_tests {
         assert_eq!(second.unchanged, 1, "nothing changed, so nothing is rewritten");
         assert_eq!(second.updated, 0);
         let _ = fs::remove_dir_all(vault.parent().unwrap());
+    }
+
+    #[test]
+    fn upgrade_refreshes_legacy_tokens_without_rechunking() {
+        let (vault, db) = setup("legacy-tokens");
+        fs::write(vault.join("a.md"), "---\ntags: [XMLParser]\n---\n# Client\n\nHTTPServer 𠀀𠀁𠀂\n").unwrap();
+        fs::write(vault.join("plain.md"), "# 笔记\n\n现金流 retryBackoff URL\n").unwrap();
+        assert_eq!(index(&vault, &db).indexed, 2);
+        let conn = open_rw(&db, 8, "int8").unwrap();
+        let vec_before: Vec<(i64, String, String)> = {
+            let mut s = conn.prepare("SELECT rowid, chunk_id, vhash FROM vectors ORDER BY rowid").unwrap();
+            s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        // Simulate the v0.5.1 FTS token stream. The file and the stored
+        // chunks have not changed, so the incremental scan skips this note.
+        conn.execute_batch(
+            "DELETE FROM meta WHERE k = 'fts_rev';
+             DELETE FROM fts WHERE rowid IN (SELECT id FROM chunks WHERE path = 'a.md');
+             INSERT INTO fts(rowid,chunk_id,path,title,heading,body,tags)
+             SELECT id,chunk_id,path,'client','client','httpserver 𠀀𠀁𠀂','xmlparser'
+             FROM chunks WHERE path = 'a.md';",
+        ).unwrap();
+        let matches = |term: &str| crate::lexical::search(&conn, term, None, 10).unwrap().0.len();
+        assert_eq!(matches("server"), 0);
+        assert_eq!(matches("HTTPServer"), 0);
+        assert_eq!(matches("现金流"), 1);
+        let report = index(&vault, &db);
+        assert_eq!((report.unchanged, report.chunks_written, report.embedded), (2, 0, 0));
+        assert_eq!(get_meta(&conn, FTS_META).as_deref(), Some(FTS_REV));
+        for term in ["HTTPServer", "HTTP", "server", "𠀀𠀁𠀂", "𠀀𠀁", "parser", "现金流", "retryBackoff"] {
+            assert_eq!(matches(term), 1, "missing {term}");
+        }
+        let vec_after: Vec<(i64, String, String)> = {
+            let mut s = conn.prepare("SELECT rowid, chunk_id, vhash FROM vectors ORDER BY rowid").unwrap();
+            s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        assert_eq!(vec_after, vec_before, "FTS upgrade must not touch vectors");
+        assert_eq!(refresh_fts_if_needed(&conn).unwrap(), 0);
+        drop(conn);
+        fs::remove_dir_all(vault.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn index_paths_stamps_fts_rev_only_on_fresh_db() {
+        let (vault, db) = setup("fts-rev-paths");
+        fs::write(vault.join("a.md"), "# A\n\nHTTPServer\n").unwrap();
+        fs::write(vault.join("b.md"), "# B\n\nIOError\n").unwrap();
+        let plan = IndexPlan {
+            vault_root: &vault,
+            db_path: &db,
+            collection: "c",
+            scan: ScanOptions::default(),
+            chunk: ChunkOptions::default(),
+            dims: 8,
+            quant: "int8",
+            provider_id: "none",
+            model_id: "",
+            embed: None,
+        };
+        index_paths(&plan, &["a.md".into()], false).unwrap();
+        {
+            let conn = open_ro(&db).unwrap();
+            assert_eq!(get_meta(&conn, FTS_META).as_deref(), Some(FTS_REV));
+        }
+        {
+            let conn = open_rw(&db, 8, "int8").unwrap();
+            conn.execute("DELETE FROM meta WHERE k = ?1", [FTS_META]).unwrap();
+        }
+        index_paths(&plan, &["b.md".into()], false).unwrap();
+        {
+            let conn = open_ro(&db).unwrap();
+            assert_eq!(get_meta(&conn, FTS_META), None, "legacy DB must stay un-stamped until full index");
+        }
+        fs::remove_dir_all(vault.parent().unwrap()).unwrap();
     }
 
     #[test]

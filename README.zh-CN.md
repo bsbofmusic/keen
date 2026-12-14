@@ -90,8 +90,8 @@ keen search --query "现金流" --limit 3
 
 | MCP 工具 | Agent 拿它干什么 |
 | :--- | :--- |
-| `keen_search` | 跨集合混合或词法搜索，返回排序后的片段、路径和行号，并可在不阻塞当前回答的情况下触发后台静默增量刷新。 |
-| `keen_get` | 按切片 ID 取回正文，或按精确行号窗口（`from_line` / `max_lines`）直读当前磁盘上的 Markdown 原文（文件若已改动会标 `stale: true`）。 |
+| `keen_search` | 跨集合混合或词法搜索，返回排序后的片段、路径和行号，并可在不阻塞当前回答的情况下触发后台静默增量刷新。传 `view="files"` 可只按文件和集合去重返回一份轻量列表。 |
+| `keen_get` | 按 ID 或路径取索引切片，也可用 `from_line` / `max_lines` 直读原文。文件有改动会标 `stale: true`。`max_bytes` 限制工具结果的紧凑 JSON 字节数，不含 MCP 协议外层。 |
 | `keen_metadata` | 探查集合里实际有哪些 YAML 文件头字段和取值分布，让 Agent 写过滤条件时不用瞎猜。 |
 | `keen_status` | 快速查看每个集合的文档数、切片数、向量覆盖率与配置指纹。 |
 | `keen_doctor` | 一键体检：核验凭证可读性、模型接口连通性与各集合索引健康度。 |
@@ -143,9 +143,13 @@ name = "notes"
 path = "/path/to/your/markdown-vault"
 include_by_default = true
 quantization = "int8"                      # "int8"（省 4 倍体积，默认）或 "f32"
+description = "个人知识库"                  # 可选：每个命中集合的一句话说明（纯展示，不参与索引）
+dir_descriptions = { policy = "当前有效决策" }  # 可选：按目录的一句话说明（纯展示，不参与索引）
 ```
 
-从离线切到 `openai-compatible` 后，跑一次 `keen index` 即可补齐向量（未改动段落会自动复用已有向量，绝不重复花钱）。
+从离线切到 `openai-compatible` 后，跑一次 `keen index` 即可补齐向量。未改动的段落会复用兼容的已有向量。
+
+集合和目录说明会在搜索结果的 `contexts` 中分组显示。若 `policy` 和 `policy/archive` 都有说明，命中 `policy/archive/a.md` 时优先显示更具体的目录说明。修改说明不会改变索引或排序。
 
 <details>
 <summary>展开查看 <code>full_blood = true</code> 自动开启的核心能力（及 18 项开关文档入口）</summary>
@@ -165,8 +169,8 @@ quantization = "int8"                      # "int8"（省 4 倍体积，默认�
 | 命令 | 干什么用 |
 | :--- | :--- |
 | `keen init --path <目录>` | 为 Markdown 目录生成配置并建好首次关键词索引（支持幂等重跑）。 |
-| `keen search --query <词>` | 检索集合（支持 `--mode`、`--filter`、`--lex`、`--collections`、`--context-chunks`、`--explain`）。 |
-| `keen get` | 按路径和行号窗口精读原文（`--collection <c> --path <p> --from-line 1 --max-lines 80`）或按切片 ID 取正文。 |
+| `keen search --query <词>` | 检索集合（支持 `--mode`、`--filter`、`--lex`、`--collections`、`--context-chunks`、`--explain`，`--files` 只按文件去重返回列表）。 |
+| `keen get` | 按 ID 或路径取索引切片，也可指定行号直读原文。`--max-bytes N` 限制成功输出的 UTF-8 字节数，包含末尾换行。 |
 | `keen index` | 全量或增量刷新索引（`--collection all`，或单文件精准重刷 `--path <文件> --force`）。 |
 | `keen miss` | 诊断某篇笔记为什么没出现在搜索结果里（被过滤、被排除词挡掉、未入索引或分数不足）。 |
 | `keen status` | 查看各集合文档数、切片数、向量数与配置指纹。 |
@@ -180,6 +184,9 @@ quantization = "int8"                      # "int8"（省 4 倍体积，默认�
 # 按 YAML 文件头元数据筛选（已下推至 sqlite-vec 原生前筛）
 keen search --query "架构" --filter "status == 'stable' && has:tags"
 
+# 只按文件去重返回一份列表（不返回片段，也不带上下文切片）
+keen search --query "架构" --files
+
 # 原文精确短语与排除词（对照原文校验，搜 "C++" 绝不误中普通 C）
 keen search --query '"C++" -草稿' --mode lexical
 
@@ -189,12 +196,19 @@ keen search --query "cashflow" --lex "现金流" --lex "营运资金"
 # 按行号精准直读命中笔记的第 1 到 80 行
 keen get --collection notes --path concepts/现金流.md --from-line 1 --max-lines 80
 
+# 按真实 UTF-8 字节封顶；被截断时返回续读游标
+keen get --collection notes --path concepts/现金流.md --from-line 1 --max-bytes 8192
+
 # 排查为什么某篇笔记搜不到
 keen miss --collection notes --path concepts/现金流.md --query "毛利率"
 
 # 带端到端实测的一键体检
 keen doctor --smoke-query "现金流"
 ```
+
+使用 `--files` 时，结果中的 `hits` 换成 `files`。每项保留集合、路径、切片 ID、行号和分数。`--limit` 按文件计数，不同集合里的同名文件分别保留。单独查 `E0425` 或带引号的短语时，keen 可以跳过向量检索和重排。需要混合检索时显式传 `--mode hybrid`。
+
+如果 `get` 返回 `truncated: true`，把 `next_line` 传给 `--from-line` 续读。按 ID 读取时，从 `next_id` 开始传入剩余 ID。索引切片可能重叠，连续读原文建议从 `--from-line 1` 开始。若第一行或第一块就超出预算，按返回的 `next_chunk_bytes` 提高上限。连游标也放不下时，命令会报错。
 
 ---
 
@@ -211,22 +225,28 @@ keen doctor --smoke-query "现金流"
 
 仓库已配每周 Dependabot 自动巡检上游稳定版。
 
-### 待公版优化上线与退役清单
+### 上游跟进与演进路线
 
-当前残留的自研胶水与构建垫片均已挂单追踪上游，公版稳定后按清单逐项退役，持续做减法：
+跟进以下上游变化。采用前，先验证存量索引兼容性和各平台发行包。
 
 1. **退役 musl 静态编译垫片（`scripts/musl-compat.h`）**：追踪 [`asg017/sqlite-vec#314`](https://github.com/asg017/sqlite-vec/issues/314)。待上游修复内嵌 SQLite 在 musl 下缺失 BSD `u_int*_t` 宏的问题后，直接删除垫片与构建期 force-include。
 2. **切换上游高精度余弦距离与归一化**：追踪已提交的 [`asg017/sqlite-vec#376`](https://github.com/asg017/sqlite-vec/pull/376)。待上游合入并发布稳定版后直接升级依赖，原生获得 `f64` 累加精度。
-3. **突破百万级向量线性扫描上限（启用 `rescore` / `DiskANN`）**：追踪 [`asg017/sqlite-vec` `v0.1.10+` 正式版](https://github.com/asg017/sqlite-vec/releases)（关注 [#308](https://github.com/asg017/sqlite-vec/issues/308) 等 alpha 缺陷收口）。转正后通过 `vector.rs` 适配器平滑启用原生粗排精排或 `DiskANN`，零常驻进程破百万向量。
+3. **评估更快的向量检索。** 跟进 [`sqlite-vec` 稳定版](https://github.com/asg017/sqlite-vec/releases)。以现有精确扫描为基线，对比召回率、延迟、[过滤正确性](https://github.com/asg017/sqlite-vec/issues/308)和迁移成本，再决定是否采用 `rescore` 或 `DiskANN`。
 4. **退役自研默认滑窗分块器（`chunk.rs`）**：追踪 [`benbrandt/text-splitter#1434`](https://github.com/benbrandt/text-splitter/issues/1434)。待上游补齐行号/偏移友好映射与更轻量的 CJK 特性裁剪后，评估收敛至公版分块并退役自研滑窗逻辑。
-5. **保留自研 CJK 混合分词器（`tokenize.rs`）**：追踪 [`lindera/lindera-sqlite#91`](https://github.com/lindera/lindera-sqlite/issues/91)。`lindera-sqlite 7.4.2`（`default-features = false`、rusqlite `0.44`）在 `x86_64-unknown-linux-musl` 上支持进程内静态注册 FTS5 分词器，集成路径本身可用。以 17.1 MB 为基线，Jieba 版整文件 69.64 MB（+52,540,288 B），三词典版 +185.7 MB。可内嵌多本词典，但每份配置只选一个主词典，单配置无法同时覆盖中、日、韩。韩文主词典配置下，中文长查询在新进程中位约 106 ms、峰值 RSS 中位 55,516 KiB。旧 `unicode61` 索引上的 CJK 探针无命中，切换分词器必须重建索引，而 `profile_hash`/`format_rev` 都不覆盖分词器。故保留轻量分词器，待上游给出更轻或共享词典的方案后再评估。
-6. **解除 `cargo-dist` 版本锁定（`dist-workspace.toml`）**：待 `cargo-dist 0.34.1+` 修复生成非法 `$/.github` reusable workflow 路径的 bug 后，解除 `0.33.0` 临时锁定。
+5. **保留轻量 CJK 分词器。** 在[静态 musl 实测](https://github.com/lindera/lindera-sqlite/issues/91)中，内嵌 Jieba 使二进制从 17.1 MB 增至 69.6 MB，切换分词器还要重建全文索引。等更轻的方案能用一份配置同时覆盖中、日、韩，再评估替换。
 
 ---
 
 ## 更新日志
 
-完整版本演进记录（`v0.1.0` 至 `v0.5.1`）见 **[CHANGELOG.md](CHANGELOG.md)**。
+完整版本演进记录（`v0.1.0` 至 `v0.6.0`）见 **[CHANGELOG.md](CHANGELOG.md)**。
+
+### v0.6.0
+
+- **原地升级。** 沿用默认 `window` 分块的 v0.5.1 索引无需重建或重嵌。下次 `keen index` 会在本地纯 CPU 上一次性回填双链并刷新受影响的分词索引行，不改向量。
+- **先选文件，再读原文。** 用 `search --files` 选来源，再用 `get --max-bytes` 控制返回量。MCP 也支持这两个选项。
+- **来源更准确。** 跨集合的相同切片各自计分，重叠窗口能取回正确的前后文。双链回填后，代码示例里的链接不再给文档加分。
+- **减少模型请求。** 精确查询可直接走词法检索。同次请求中，相同正文只重排一次。只搜索 `embed = false` 的集合时，跳过查询嵌入。
 
 ### v0.5.1
 

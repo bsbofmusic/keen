@@ -2,6 +2,37 @@
 
 All notable changes to `keen` are documented here, ordered from newest to oldest.
 
+## [v0.6.0](https://github.com/bsbofmusic/keen/releases/tag/v0.6.0) (2026-12-14)
+
+**Upgrading from v0.5.1.** Keep your current embedding profile and default `window` strategy to reuse existing indexes and vectors. The upgrade leaves `profile_hash` unchanged. The next `keen index` runs a one-time local refresh for backlinks and affected full-text token rows. Neither step re-chunks files or re-embeds vectors.
+
+### Search and reading
+
+- `search --files` and MCP `view="files"` return one entry per collection and path, with a chunk ID, line range and score. The limit applies to distinct files. The default view still returns `hits` with snippets.
+- `get --max-bytes` and MCP `max_bytes` keep whole chunks or lines within a UTF-8 budget. A truncated result includes `next_id` or `next_line`. The budget includes the CLI newline and excludes the MCP transport envelope.
+- Optional collection `description` and `dir_descriptions` appear in `contexts`. The longest matching directory prefix wins. These notes do not affect indexing or ranking.
+- With no explicit mode, strict exact lookups such as `E0425` or a quoted phrase can skip query embedding, vector search, the query cache and reranking. Use `--mode hybrid` to bypass the shortcut. Background refresh keeps its configured settings.
+- Identical chunk IDs in different collections retain independent scores. Neighbours follow chunk order even when line ranges overlap. Snippets stay aligned when lowercasing expands a character.
+- Tokenization handles more CJK characters and splits identifiers such as `HTTPServer`. Safe bare exclusions run before vector top-k selection. Diversity ranking stops once it has enough results.
+
+### Indexing
+
+- Indexing checks SQLite application ownership before enabling WAL or creating tables. A missing `chunk_strategy` in a legacy database means `window`.
+- Markdown parsing collects headings and wikilinks together and ignores links in inline and fenced code. The backlink refresh prefers source files and falls back to stored chunks in sequence order.
+- Window chunking bounds offset storage. A change to line numbers alone no longer rewrites full-text entries. Line-range reads scan the source once.
+- Frontmatter parsing agrees on YAML closing fences. Version selection respects SemVer prereleases, and scan diagnostics explain nested ignore rules.
+
+### Providers and diagnostics
+
+- Searching only collections with `embed = false` skips query embedding and its cache. The cache has a minimum capacity of 16 and an index on `last_used`.
+- Identical passage text is reranked once per request. Optional reranking checks the remaining time before loading text. Provider retries are limited to transport errors, HTTP 408, 429 and 5xx responses.
+- Invalid numeric settings now identify the field at fault. Diagnostics flag partial 24-hour counts with `counts_24h_truncated` and report `tail_bytes_scanned`. `keen miss` analyzes the full candidate pool in one pass.
+
+### Build and distribution
+
+- Both crates inherit the Rust 1.90 minimum. The HTTP client keeps `rustls` and `webpki-roots` and drops the unused platform verifier.
+- The Docker build defaults to v0.6.0. The release workflow uses `cargo-dist` 0.34.0 and checks the path, line range and snippet of a Chinese query on every target.
+
 ## [v0.5.1](https://github.com/bsbofmusic/keen/releases/tag/v0.5.1) (2026-12-14)
 
 - **Keep hit identity through fusion.** Wide searches now keep each candidate’s collection, path and line range through pruning. This prevents missing sources and accidental merges at the tail of the candidate list. Only returned hits need snippets and requested context. Across 42 probes on six index snapshots, no hit lacked a source. No reindex is needed. The scoring formula is unchanged, though affected results can differ.

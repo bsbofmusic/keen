@@ -53,6 +53,28 @@ pub fn has_cjk(s: &str) -> bool {
     s.chars().any(is_cjk_char)
 }
 
+/// True if `text` contains anything whose FTS token stream changed in v0.6.0:
+/// a supplementary CJK ideograph (`>= U+20000`) or an uppercase run followed
+/// by a lowercase letter (`HTTPServer`, `IOError`, `XMLParser`).
+///
+/// Used by the one-time FTS upgrade to skip unaffected rows without touching
+/// their contentless FTS entries.
+pub(crate) fn needs_token_refresh(text: &str) -> bool {
+    let mut prev2 = false;
+    let mut prev1 = false;
+    for ch in text.chars() {
+        if (ch as u32) >= 0x20000 && is_cjk_char(ch) {
+            return true;
+        }
+        if prev2 && prev1 && ch.is_lowercase() {
+            return true;
+        }
+        prev2 = prev1;
+        prev1 = ch.is_uppercase();
+    }
+    false
+}
+
 /// Render text into the token stream FTS5 will index.
 ///
 /// CJK runs are exploded to single characters; everything else is folded to
@@ -371,6 +393,16 @@ mod tests {
         assert!(has_cjk("𠀀"), "Ext B must be CJK");
         assert!(is_cjk_char('𠀀') && is_cjk_char('𠀁') && is_cjk_char('𠀂'));
         assert_eq!(index_text("𠀀𠀁𠀂"), "𠀀 𠀁 𠀂");
+    }
+
+    #[test]
+    fn needs_token_refresh_matches_exact_v060_tokenizer_delta() {
+        for affected in ["HTTPServer", "IOError", "XMLHttpRequest", "ABc", "𠀀", "a 𠀀𠀁 b", "\u{30000}"] {
+            assert!(needs_token_refresh(affected), "{affected:?} must trigger refresh");
+        }
+        for unchanged in ["plain", "retryBackoff", "URL", "HTTP2Server", "A_Bc", "A B c", "现金流", "API", "K8s"] {
+            assert!(!needs_token_refresh(unchanged), "{unchanged:?} must not trigger refresh");
+        }
     }
 
     #[test]

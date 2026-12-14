@@ -90,8 +90,8 @@ The server exposes 5 read-only tools designed to work together:
 
 | MCP Tool | What your agent uses it for |
 | :--- | :--- |
-| `keen_search` | Hybrid or lexical search across collections; returns ranked snippets with file paths and line ranges, and can trigger a detached background index refresh without blocking. |
-| `keen_get` | Fetch indexed chunks by ID, or read an exact line window (`from_line` / `max_lines`) straight from the current Markdown file (flags `stale: true` if the file changed since indexing). |
+| `keen_search` | Hybrid or lexical search across collections; returns ranked snippets with file paths and line ranges, and can trigger a detached background index refresh without blocking. Pass `view="files"` for a lightweight per-file list deduplicated by collection and path. |
+| `keen_get` | Fetch indexed chunks by ID or path, or read lines from the current file with `from_line` / `max_lines` (`stale: true` if changed). `max_bytes` limits the compact JSON tool result, excluding the MCP envelope. |
 | `keen_metadata` | Inspect which YAML frontmatter fields and values exist in a collection so the agent writes accurate `--filter` queries without guessing. |
 | `keen_status` | Fast snapshot of document, chunk, and vector counts per collection. |
 | `keen_doctor` | Health check covering credentials, provider reachability, and index integrity. |
@@ -144,9 +144,13 @@ name = "notes"
 path = "/path/to/your/markdown-vault"
 include_by_default = true
 quantization = "int8"                      # "int8" (4x smaller, default) or "f32"
+description = "Personal knowledge base"     # Optional one-line note shown per matched collection
+dir_descriptions = { policy = "Current active decisions" }  # Optional per-directory one-liners (display only)
 ```
 
 After switching from offline to `openai-compatible`, run `keen index` once to embed your chunks (unchanged paragraphs reuse existing vectors automatically).
+
+Search results group optional descriptions under `contexts`. For `policy/archive/a.md`, the directory note for `policy/archive` takes precedence over `policy`. Editing these notes changes only what readers see.
 
 <details>
 <summary>What <code>full_blood = true</code> turns on (and where to tune all 18 switches)</summary>
@@ -166,8 +170,8 @@ Every CLI command outputs JSON to `stdout` and structured errors (`{"ok":false,"
 | Command | Purpose |
 | :--- | :--- |
 | `keen init --path <dir>` | Create config for a Markdown folder and build its initial keyword index (idempotent). |
-| `keen search --query <text>` | Search indexed collections (`--mode`, `--filter`, `--lex`, `--collections`, `--context-chunks`, `--explain`). |
-| `keen get` | Read exact lines of a note (`--collection <c> --path <p> --from-line 1 --max-lines 80`) or fetch chunks by ID. |
+| `keen search --query <text>` | Search indexed collections (`--mode`, `--filter`, `--lex`, `--collections`, `--context-chunks`, `--explain`, `--files` for a per-file list). |
+| `keen get` | Fetch indexed chunks by ID or path, or read a line range from disk. `--max-bytes N` limits successful output to N UTF-8 bytes, including the final newline. |
 | `keen index` | Build or incrementally refresh indexes (`--collection all`, or surgical `--path <file> --force`). |
 | `keen miss` | Explain exactly why a specific note did not appear in a query's results (filtered out, excluded, unindexed, or ranked below cutoff). |
 | `keen status` | Per-collection document, chunk, and vector counts plus profile hash. |
@@ -181,6 +185,9 @@ Everyday examples:
 # Search with YAML frontmatter filters (pushed natively into sqlite-vec KNN)
 keen search --query "architecture" --filter "status == 'stable' && has:tags"
 
+# List one entry per file instead of per chunk (skips snippets and neighbours)
+keen search --query "architecture" --files
+
 # Exact phrase & exclusion verified against original text ("C++" never matches plain "C")
 keen search --query '"C++" -draft' --mode lexical
 
@@ -190,12 +197,19 @@ keen search --query "cashflow" --lex "现金流" --lex "working capital"
 # Read lines 1..80 of a matched note directly from disk
 keen get --collection notes --path concepts/cashflow.md --from-line 1 --max-lines 80
 
+# Cap the get response by real UTF-8 bytes; a truncated reply carries a resume cursor
+keen get --collection notes --path concepts/cashflow.md --from-line 1 --max-bytes 8192
+
 # Debug why a note didn't show up for a query
 keen miss --collection notes --path concepts/cashflow.md --query "margin"
 
 # Check health with a live end-to-end smoke query
 keen doctor --smoke-query "cashflow"
 ```
+
+With `--files`, `files` replaces `hits`. Each entry keeps the collection, path, chunk ID, line range and score. `--limit` counts distinct files across collections. For exact lookups such as `E0425` or a quoted phrase, keen can skip vector search and reranking. Pass `--mode hybrid` to opt out of this shortcut.
+
+When `get` returns `truncated: true`, resume with `--from-line` set to `next_line`, or pass the remaining IDs starting at `next_id`. Indexed chunks can overlap. For continuous reading, start with `--from-line 1`. If the first line or chunk cannot fit, raise the budget to `next_chunk_bytes` when provided. A budget too small for the cursor itself returns an error.
 
 ---
 
@@ -212,22 +226,28 @@ keen doctor --smoke-query "cashflow"
 
 Weekly Dependabot PRs track upstream stable releases automatically.
 
-### Upstream Roadmap: Retiring Remaining Shims
+### Upstream Roadmap
 
-The remaining custom glue and build shims are explicitly scheduled for retirement as upstream public crates ship stable fixes:
+We track these upstream changes and test them against existing indexes and release targets before adopting them.
 
 1. **Retire `scripts/musl-compat.h` musl build shim** ([`asg017/sqlite-vec#314`](https://github.com/asg017/sqlite-vec/issues/314)): Remove the musl BSD `u_int*_t` compatibility header and force-include once upstream fixes the embedded SQLite header build on musl.
 2. **Adopt upstream `f64` cosine/normalization accuracy** ([`asg017/sqlite-vec#376`](https://github.com/asg017/sqlite-vec/pull/376)): Upgrade `sqlite-vec` once our precision fix for `float32` scalar cosine distance and `vec_normalize` merges and ships in a stable release.
-3. **Scale past linear KNN to million-vector collections via `rescore` / `DiskANN`** ([`asg017/sqlite-vec` releases](https://github.com/asg017/sqlite-vec/releases), tracking [#308](https://github.com/asg017/sqlite-vec/issues/308)): Once `v0.1.10+` leaves alpha, switch `vector.rs` to native `rescore` (binary/int8 coarse scan + rescore) or `DiskANN` without adding a daemon or C++ FFI.
+3. **Evaluate faster vector search.** Compare stable [`sqlite-vec` releases](https://github.com/asg017/sqlite-vec/releases) with the current exact scan on recall, latency, [filter correctness](https://github.com/asg017/sqlite-vec/issues/308) and migration cost before adopting `rescore` or `DiskANN`.
 4. **Retire the default custom window chunker (`chunk.rs`)** ([`benbrandt/text-splitter#1434`](https://github.com/benbrandt/text-splitter/issues/1434)): Converge default chunking onto `text-splitter` once upstream exposes line/offset-friendly Markdown splitting with lighter CJK packaging.
-5. **Keep the custom CJK/mixed tokenizer (`tokenize.rs`)** ([`lindera/lindera-sqlite#91`](https://github.com/lindera/lindera-sqlite/issues/91)): `lindera-sqlite 7.4.2` (`default-features = false`, rusqlite `0.44`) supports in-process static FTS5 tokenizer registration on `x86_64-unknown-linux-musl`, so the integration path works. Over a 17.1 MB baseline a Jieba build weighs 69.64 MB as a whole file (+52,540,288 B), and a three-dictionary build adds +185.7 MB. Several dictionaries can be embedded, but each config picks one primary, so one config does not cover Chinese, Japanese and Korean at once. On a Korean-primary config a Chinese long query costs ~106 ms median in a fresh process at 55,516 KiB median peak RSS. CJK probes return no hits on existing `unicode61` indexes, so switching tokenizers needs a reindex, and `profile_hash`/`format_rev` do not cover the tokenizer. Keep the lightweight tokenizer for now and revisit when upstream ships something lighter or shared dictionaries.
-6. **Unpin `cargo-dist` (`dist-workspace.toml`)**: Remove the `0.33.0` version pin once `cargo-dist 0.34.1+` fixes the invalid `$/.github` reusable workflow path bug.
+5. **Keep the lightweight CJK tokenizer.** In [our static musl experiment](https://github.com/lindera/lindera-sqlite/issues/91), embedding Jieba grew the binary from 17.1 to 69.6 MB and switching tokenizers required rebuilding FTS. Revisit when a smaller alternative covers Chinese, Japanese and Korean in one configuration.
 
 ---
 
 ## Changelog
 
-See [CHANGELOG.md](CHANGELOG.md) for the complete release history (`v0.1.0` through `v0.5.1`).
+See [CHANGELOG.md](CHANGELOG.md) for the complete release history (`v0.1.0` through `v0.6.0`).
+
+### v0.6.0
+
+- **Upgrade in place.** Existing v0.5.1 indexes using the default `window` strategy need no rebuild or re-embedding. The next `keen index` refreshes backlinks and affected tokenizer rows once on local CPU without touching vectors.
+- **Choose sources before reading.** Use `search --files` to pick a file and `get --max-bytes` to read within a budget. Both options are also available over MCP.
+- **More accurate matches.** Identical chunks in different collections keep their own scores. Overlapping windows return the correct neighbours, and code examples no longer add backlink weight after the refresh.
+- **Fewer provider calls.** Exact lookups can use lexical search alone. Identical passages share one rerank score per request, and collections with `embed = false` no longer trigger query embedding when searched on their own.
 
 ### v0.5.1
 

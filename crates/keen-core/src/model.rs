@@ -28,6 +28,7 @@ pub struct Doc {
 /// generated notes, and a strict YAML parser would silently drop whole
 /// documents on a single malformed line. Every field is optional.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Frontmatter {
     pub tags: Vec<String>,
     pub status: Option<String>,

@@ -220,8 +220,13 @@ fn is_strict_exact_token(token: &str) -> bool {
                 .iter()
                 .all(|s| !s.is_empty() && s.chars().any(|c| c.is_ascii_alphanumeric()));
     }
-    // Path or protocol id: at least two non-empty segments, no empty edge, and
-    // at least one segment of length >= 2 — which is what keeps the one-letter
+    // Path or protocol id. A bare two-word slash pair (`CI/CD`, `UI/UX`,
+    // `TCP/IP`, `client/server`, `pros/cons`, `read/write`) is ordinary English
+    // shorthand, not an identifier, and must stay on the semantic path. What
+    // makes a token an identifier here is a Windows separator, three or more
+    // segments, or a segment carrying a digit, a dot or an underscore —
+    // `policy\2026\a.md`, `crates/keen-core/src/search.rs`, `HTTP/2`,
+    // `src/search.rs`, `v1/api_key`. That also keeps the one-letter
     // abbreviation pairs `A/B` and `I/O` out.
     if token.contains('/') || token.contains('\\') {
         let segs: Vec<&str> = token
@@ -229,8 +234,12 @@ fn is_strict_exact_token(token: &str) -> bool {
             .filter(|s| !s.is_empty())
             .collect();
         return segs.len() >= 2
-            && segs.iter().any(|s| s.len() >= 2)
-            && segs.iter().all(|s| s.chars().any(|c| c.is_ascii_alphanumeric()));
+            && segs.iter().all(|s| s.chars().any(|c| c.is_ascii_alphanumeric()))
+            && (token.contains('\\')
+                || segs.len() >= 3
+                || segs
+                    .iter()
+                    .any(|s| s.chars().any(|c| c.is_ascii_digit() || c == '.' || c == '_')));
     }
     // Filename or dotted version: `search.rs`, `config.toml`, `v0.6.0`.
     if token.contains('.') {
@@ -550,6 +559,18 @@ mod tests {
         }
         for q in ["A/B", "I/O", "a/", "/a", "//"] {
             assert!(!strict(q), "{q:?} must not be exact");
+        }
+        // Ordinary two-word shorthand is prose, not an identifier.
+        for q in [
+            "CI/CD", "UI/UX", "TCP/IP", "client/server", "pros/cons", "read/write",
+            "and/or", "input/output",
+        ] {
+            assert!(!strict(q), "{q:?} must not be exact");
+        }
+        // Identifiers that do carry a digit, a dot, an underscore or three
+        // segments stay exact.
+        for q in ["v1/api_key", "HTTP/2", "a/b.md", "src/search.rs"] {
+            assert!(strict(q), "{q} must be exact");
         }
     }
 

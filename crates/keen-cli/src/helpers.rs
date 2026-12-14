@@ -368,6 +368,69 @@ fn json_bytes(v: &Value) -> usize {
     serde_json::to_vec(v).map(|b| b.len() + 1).unwrap_or(usize::MAX)
 }
 
+/// Serialized length of one `Value` used as a JSON array element.
+///
+/// Paired with [`array_bytes`] this is what makes page sizing incremental: the
+/// whole page never has to be re-serialized to learn its length.
+fn elem_bytes(v: &Value) -> usize {
+    serde_json::to_vec(v).map(|b| b.len()).unwrap_or(usize::MAX)
+}
+
+/// Serialized length of one string as a JSON array element.
+fn str_elem_bytes(s: &str) -> usize {
+    serde_json::to_vec(s).map(|b| b.len()).unwrap_or(usize::MAX)
+}
+
+/// Length of the JSON array `[e0, e1, …]` given the element count and the sum of
+/// the elements' own serialized lengths: `[` + elements joined by `,` + `]`, and
+/// the empty array is exactly `[]`.
+fn array_bytes(n: usize, sum: usize) -> usize {
+    if n == 0 {
+        2
+    } else {
+        sum.saturating_add(n).saturating_add(1)
+    }
+}
+
+/// Decimal digits of `n`, the width of `"missing":<n>`.
+fn digits(n: usize) -> usize {
+    let mut d = 1;
+    let mut v = n;
+    while v >= 10 {
+        v /= 10;
+        d += 1;
+    }
+    d
+}
+
+/// Grow a response measured with *empty* arrays into the real page.
+///
+/// `shell` is the serialized length of the very same response — same shape, same
+/// resume cursor, same `missing` field — but with `chunks` and `missing_ids`
+/// both empty and `missing` equal to `0`. Substituting the two real arrays is
+/// then exact arithmetic: remove the two `[]` bodies, add the real arrays, and
+/// widen `"missing":0` to `"missing":<n>` when the count needs more digits.
+///
+/// This is what makes page sizing incremental. Re-serializing the whole page
+/// after every id is O(n²) in the page size; a shell costs O(1) and this
+/// transformation is O(1).
+fn grow_shell(
+    shell: usize,
+    missing_n: usize,
+    chunk_n: usize,
+    chunk_sum: usize,
+    missing_sum: usize,
+) -> usize {
+    if shell == usize::MAX {
+        return usize::MAX;
+    }
+    shell
+        .saturating_sub(4)
+        .saturating_add(array_bytes(chunk_n, chunk_sum))
+        .saturating_add(array_bytes(missing_n, missing_sum))
+        .saturating_add(digits(missing_n).saturating_sub(1))
+}
+
 /// One indexed chunk as the `get` block reports it. Kept in one place so the
 /// id path, the chunk path and the window path cannot drift apart.
 #[allow(clippy::too_many_arguments)]
@@ -578,50 +641,99 @@ fn get_by_ids(
         conns.push((c.name.clone(), conn));
     }
 
-    // Does this exact page fit the budget? `None` budget always fits (original
-    // behavior).
-    let fits = |chunks: &[Value], missing: &[String], shell: Option<(&str, usize)>| -> bool {
-        match max_bytes {
-            None => true,
-            Some(budget) => {
-                json_bytes(&ids_payload(chunks, missing, shell.map(|(n, r)| (n, r, None)))) <= budget
-            }
-        }
-    };
+    // One prepared statement per connection, reused for every requested id.
+    //
+    // Re-preparing inside the id loop compiled the same SQL once per id per
+    // collection; this holds the statement for the whole call instead.
+    let mut lookups: Vec<(&str, rusqlite::Statement<'_>)> = Vec::with_capacity(conns.len());
+    for (cname, conn) in &conns {
+        let stmt = conn.prepare(
+            "SELECT c.path, d.title, c.heading, c.line_start, c.line_end, c.text
+             FROM chunks c LEFT JOIN docs d ON d.path = c.path WHERE c.chunk_id = ?1",
+        )?;
+        lookups.push((cname.as_str(), stmt));
+    }
 
     let mut chunks: Vec<Value> = Vec::new();
     let mut missing_ids: Vec<String> = Vec::new();
 
+    // Byte accounting for the page, kept as running sums.
+    //
+    // The page is `ids_payload(&chunks, &missing_ids, …)`, whose only
+    // variable-size parts are the two arrays (plus the width of `missing`, which
+    // `grow_shell` widens). Re-serializing the whole page after every id made
+    // this path O(n²) in the page size; a shell of empty arrays plus these sums
+    // give the byte-identical count in O(page) overall.
+    //
+    // The shell of the page *cut* at index `idx` (resume cursor `ids[idx]`) is
+    // `cut_shell`; the completed page ends with `full_shell`. Each is a few dozen
+    // bytes, so computing whichever the current step needs is O(1).
+    let full_shell = json_bytes(&ids_payload(&[], &[], None));
+    let cut_shell = |idx: usize| {
+        json_bytes(&ids_payload(
+            &[],
+            &[],
+            Some((ids[idx].as_str(), ids.len() - idx, None)),
+        ))
+    };
+    let mut chunk_sum = 0usize;
+    let mut missing_sum = 0usize;
+
     for (idx, id) in ids.iter().enumerate() {
         let mut matched: Vec<Value> = Vec::new();
-        for (cname, conn) in &conns {
+        for (cname, stmt) in lookups.iter_mut() {
             type GetRow = (String, Option<String>, Option<String>, i64, i64, String);
-            let mut stmt = conn.prepare(
-                "SELECT c.path, d.title, c.heading, c.line_start, c.line_end, c.text
-                 FROM chunks c LEFT JOIN docs d ON d.path = c.path WHERE c.chunk_id = ?1",
-            )?;
             let row: Option<GetRow> = stmt
                 .query_row([id.as_str()], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
                 })
                 .optional()?;
             if let Some((p, title, heading, ls, le, text)) = row {
-                matched.push(chunk_value(id.as_str(), cname.as_str(), p, title, heading, ls, le, text));
+                matched.push(chunk_value(id.as_str(), cname, p, title, heading, ls, le, text));
             }
         }
 
-        // The worst-case truncation shell this page needs if a later id is cut:
-        // the resume point is the *next* requested id.
-        let shell = ids.get(idx + 1).map(|next| (next.as_str(), ids.len() - (idx + 1)));
+        let matched_sum: usize = matched.iter().map(elem_bytes).sum();
+        // `max_bytes == None` means the original, uncapped behavior.
+        let fits = match max_bytes {
+            None => true,
+            Some(budget) => {
+                let (n_chunks, sum_chunks, n_missing, sum_missing) = if matched.is_empty() {
+                    (
+                        chunks.len(),
+                        chunk_sum,
+                        missing_ids.len() + 1,
+                        missing_sum + str_elem_bytes(id.as_str()),
+                    )
+                } else {
+                    (
+                        chunks.len() + matched.len(),
+                        chunk_sum + matched_sum,
+                        missing_ids.len(),
+                        missing_sum,
+                    )
+                };
+                // If accepting `id` leaves more requested ids behind it, a
+                // later overflow will return this page with `next_id = ids[idx + 1]`.
+                // If `id` is the last requested id, accepting it completes the
+                // full page with no truncation cursor.
+                let shell = if idx + 1 < ids.len() {
+                    cut_shell(idx + 1)
+                } else {
+                    full_shell
+                };
+                grow_shell(shell, n_missing, n_chunks, sum_chunks, sum_missing) <= budget
+            }
+        };
 
         if matched.is_empty() {
-            missing_ids.push(id.clone());
-            if fits(&chunks, &missing_ids, shell) {
+            if fits {
+                missing_sum += str_elem_bytes(id.as_str());
+                missing_ids.push(id.clone());
                 continue;
             }
-            // Undo: this id did not make it in, so it must not be counted as
-            // missing — it is where the next page resumes.
-            missing_ids.pop();
+            // This id did not make it in, so it must not be counted as missing —
+            // it is where the next page resumes.
             if !chunks.is_empty() {
                 return Ok(ids_payload(&chunks, &missing_ids, Some((id.as_str(), ids.len() - idx, None))));
             }
@@ -634,10 +746,9 @@ fn get_by_ids(
             );
         }
 
-        let mut candidate = chunks.clone();
-        candidate.extend(matched);
-        if fits(&candidate, &missing_ids, shell) {
-            chunks = candidate;
+        if fits {
+            chunk_sum += matched_sum;
+            chunks.extend(matched);
             continue;
         }
 
@@ -649,11 +760,12 @@ fn get_by_ids(
         }
 
         // The very first chunk found does not fit. Report exactly how big a page
-        // holding just it would be.
+        // holding just it would be. `chunks` is empty here, so `matched` *is*
+        // that page's chunk list — no copy is needed to measure it.
         let needed = json_bytes(&ids_payload(
-            &candidate,
+            &matched,
             &missing_ids,
-            shell.map(|(n, r)| (n, r, None)),
+            ids.get(idx + 1).map(|n| (n.as_str(), ids.len() - (idx + 1), None)),
         ));
         let hint = format!(
             "increase max_bytes to at least {needed} or fetch by path with from_line/max_lines"
@@ -721,28 +833,50 @@ fn get_by_path_chunks(
         Some(b) => b,
     };
 
+    // `chunks` is the only variable-size part of the payload, so its page length
+    // is `[` + the kept chunks joined by `,` + `]` measured against the shell of
+    // the same payload with no chunks. That keeps the loop linear in the page
+    // size instead of re-serializing the whole page at every step.
+    let full_shell = json_bytes(&path_payload(p, &c.name, &[], None));
+    let cut_shell = |next_line: i64, rem: usize| {
+        json_bytes(&path_payload(p, &c.name, &[], Some((next_line, rem, None))))
+    };
+    // Shells carry `"chunks":[]`, i.e. 2 bytes of array; `grow_shell` subtracts
+    // 4 for two arrays, so the single-array payload uses the same arithmetic one
+    // `[]` at a time.
+    let page_len = |shell: usize, n: usize, sum: usize| -> usize {
+        if shell == usize::MAX {
+            return usize::MAX;
+        }
+        let empty_array = 2;
+        shell
+            .saturating_sub(empty_array)
+            .saturating_add(array_bytes(n, sum))
+    };
+
     let mut kept: Vec<Value> = Vec::new();
+    let mut kept_sum = 0usize;
     let mut i = 0;
     while i < total {
-        kept.push(rows[i].1.clone());
+        let elem = &rows[i].1;
+        let elem_len = elem_bytes(elem);
         let more = i + 1 < total;
-        let page = if more {
-            let next_line = rows[i + 1].0;
-            let rem = total - (i + 1);
-            path_payload(p, &c.name, &kept, Some((next_line, rem, None)))
+        let shell = if more {
+            cut_shell(rows[i + 1].0, total - (i + 1))
         } else {
-            path_payload(p, &c.name, &kept, None)
+            full_shell
         };
-        if json_bytes(&page) <= budget {
+        if page_len(shell, kept.len() + 1, kept_sum + elem_len) <= budget {
+            kept.push(elem.clone());
+            kept_sum += elem_len;
             i += 1;
             continue;
         }
 
-        // This chunk does not fit.
-        if kept.len() > 1 {
-            // Drop it; the previous iteration proved this page (same shell,
+        // This chunk does not fit (`kept` holds only the chunks accepted so far).
+        if !kept.is_empty() {
+            // The previous iteration already proved this exact page (same shell,
             // next_line = this chunk's line_start) fits.
-            kept.pop();
             let next_line = rows[i].0;
             let rem = total - i;
             return Ok(path_payload(p, &c.name, &kept, Some((next_line, rem, None))));
@@ -752,10 +886,9 @@ fn get_by_path_chunks(
         let next_line = rows[i].0;
         let rem = total - i;
         let needed = if more {
-            let n2 = rows[i + 1].0;
-            json_bytes(&path_payload(p, &c.name, &kept, Some((n2, total - (i + 1), None))))
+            page_len(cut_shell(rows[i + 1].0, total - (i + 1)), 1, elem_len)
         } else {
-            json_bytes(&path_payload(p, &c.name, &kept, None))
+            page_len(full_shell, 1, elem_len)
         };
         let hint = format!(
             "increase max_bytes to at least {needed} or fetch by path with from_line/max_lines"
@@ -771,10 +904,11 @@ fn get_by_path_chunks(
     }
 
     let out = path_payload(p, &c.name, &kept, None);
-    if json_bytes(&out) > budget {
+    let out_len = json_bytes(&out);
+    if out_len > budget {
         bail!(
             "max_bytes ({budget}) is too small for the minimal response ({} bytes); `{p}` has no chunks to return",
-            json_bytes(&out)
+            out_len
         );
     }
     Ok(out)
@@ -812,30 +946,48 @@ fn get_by_window(
     let stale = keen_core::parse::doc_hash_of(&raw) != indexed_hash;
 
     let body = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-    // One pass over the file: count its lines and remember the content end of
-    // each line from the window start onward. Lines break on `\n` only, so a
-    // CRLF file keeps its `\r`, and a final newline does not start another line.
+    // One pass over the file: it has to know `total_lines` regardless, and it
+    // records each line's content end only while the line is inside the window
+    // (`from..=wanted_end`). Lines break on `\n` only, so a CRLF file keeps its
+    // `\r`, and a final newline does not start another line.
     let wanted_end = from.saturating_add(max - 1);
-    let (mut total, mut win_start) = (0usize, 0usize);
-    let mut win_line_ends: Vec<usize> = Vec::new();
+    let mut total = 0usize;
+    let mut win_line_ends: Vec<usize> = Vec::with_capacity(max.min(4096));
     let mut offset = 0usize;
+    // Start of the window's first line. The scan always stops by `wanted_end`,
+    // so the byte range a window can read is bounded by the window, and only the
+    // line count is O(file).
+    let mut win_start = 0usize;
     for line in body.split_inclusive('\n') {
         total += 1;
-        let content_end = offset + line.len() - usize::from(line.ends_with('\n'));
         if total == from {
             win_start = offset;
         }
-        if total >= from {
-            win_line_ends.push(content_end);
+        if total >= from && total <= wanted_end {
+            win_line_ends.push(offset + line.len() - usize::from(line.ends_with('\n')));
         }
         offset += line.len();
+        if total == wanted_end {
+            break;
+        }
+    }
+    // The scan stopped at `wanted_end`; the rest of the file only matters for
+    // `total_lines`. Count remaining lines without keeping any per-line state;
+    // a final non-empty fragment without a trailing `\n` still counts as a line.
+    if offset < body.len() {
+        let rest = &body[offset..];
+        total += rest.bytes().filter(|&b| b == b'\n').count() + usize::from(!rest.ends_with('\n'));
     }
     if from > total {
         bail!("from_line {from} is past the end of `{rel}` ({total} lines)");
     }
     let end = wanted_end.min(total);
     let win_count = end - from + 1;
-    win_line_ends.truncate(win_count);
+    debug_assert_eq!(
+        win_line_ends.len(),
+        win_count,
+        "the scan must record exactly the window's own lines"
+    );
 
     let full_text = &body[win_start..*win_line_ends.last().unwrap()];
     let full = window_response(
@@ -902,6 +1054,12 @@ fn get_by_window(
     }
 
     // Not even the first line fits. Report how many bytes one line needs.
+    //
+    // The cursor after a one-line window points at the next line only when there
+    // *is* one: a one-line request (`max_lines = 1`) or a one-line file ends the
+    // read there, and a `next_line` past the end would promise a resumable page
+    // the budget cannot serve.
+    let line_cursor = (from < end).then_some((from + 1, None));
     let text = &body[win_start..win_line_ends[0]];
     let needed = json_bytes(&window_response(
         rel,
@@ -912,7 +1070,7 @@ fn get_by_window(
         from,
         total,
         stale,
-        Some((from + 1, None)),
+        line_cursor,
     ));
     let hint = format!("increase max_bytes to at least {needed} or read fewer lines with max_lines");
     let minimal = window_response(
@@ -1755,6 +1913,179 @@ mod tests {
         let w = get_windowed(&f.cfg, &f.index_dir, vec![], Some("a.md"), Some(1), Some(5), None, &[]).unwrap();
         for key in ["truncated", "next_line"] {
             assert!(w.get(key).is_none(), "unexpected `{key}`: {w}");
+        }
+    }
+
+    /// The reported `next_chunk_bytes` must be a budget that actually works.
+    ///
+    /// Every "first unit too big" branch prints `needed` and tells the caller to
+    /// raise `max_bytes` to at least that. Re-requesting with exactly `needed`
+    /// therefore has to succeed and include the unit the hint was about.
+    /// `needed - 1` must still refuse it, so `needed` is the true threshold.
+    #[test]
+    fn next_chunk_bytes_hint_is_exact_and_resumable() {
+        // ---- one-line window -------------------------------------------------
+        let doc = format!("{}\n{}\n", "中文内容测试".repeat(25), "第二行同样是中文内容".repeat(20));
+        let f = fixture("hint-window", &[("cn.md", &doc)], false);
+        index(&f);
+
+        // `max_lines = 1` over a multi-line file: the hint is the one-line page.
+        // Pick a budget large enough for the minimal cursor shell (~260 B) but
+        // smaller than the ~600 B first line.
+        let v = get_windowed(&f.cfg, &f.index_dir, vec![], Some("cn.md"), Some(1), Some(1), Some(380), &[])
+            .unwrap();
+        assert_eq!(v["chunks"], json!([]), "{v}");
+        assert_eq!(v["window"]["total_lines"], 2, "trailing newline must not inflate total_lines: {v}");
+        let needed = v["next_chunk_bytes"].as_u64().unwrap() as usize;
+        let hint = v["hint"].as_str().unwrap().to_string();
+        assert!(hint.contains(&format!("at least {needed}")), "{v}");
+
+        let ok = get_windowed(
+            &f.cfg, &f.index_dir, vec![], Some("cn.md"), Some(1), Some(1), Some(needed), &[],
+        )
+        .unwrap();
+        assert!(jb(&ok) <= needed, "{} > {needed}: {ok}", jb(&ok));
+        assert!(ok.get("truncated").is_none(), "single-line window fits without cursor: {ok}");
+        assert_eq!(
+            ok["chunks"][0]["line_start"], 1,
+            "the hinted budget must serve the first line it reported: {ok}"
+        );
+        let too_small = get_windowed(
+            &f.cfg, &f.index_dir, vec![], Some("cn.md"), Some(1), Some(1), Some(needed - 1), &[],
+        )
+        .unwrap();
+        assert_eq!(
+            too_small["chunks"], json!([]),
+            "needed-1 must still not fit the first line: {too_small}"
+        );
+
+        // ---- multi-line window ----------------------------------------------
+        let v = get_windowed(&f.cfg, &f.index_dir, vec![], Some("cn.md"), Some(1), Some(5), Some(380), &[])
+            .unwrap();
+        let needed = v["next_chunk_bytes"].as_u64().unwrap() as usize;
+        let ok = get_windowed(
+            &f.cfg, &f.index_dir, vec![], Some("cn.md"), Some(1), Some(5), Some(needed), &[],
+        )
+        .unwrap();
+        assert!(jb(&ok) <= needed, "{} > {needed}: {ok}", jb(&ok));
+        assert_eq!(ok["next_line"], 2, "multi-line window with 1-line budget resumes at line 2: {ok}");
+        assert_eq!(ok["chunks"][0]["line_start"], 1, "{ok}");
+        let too_small = get_windowed(
+            &f.cfg, &f.index_dir, vec![], Some("cn.md"), Some(1), Some(5), Some(needed - 1), &[],
+        )
+        .unwrap();
+        assert_eq!(too_small["chunks"], json!([]), "needed-1 must not fit: {too_small}");
+
+        // ---- single-line file: no cursor past the end ------------------------
+        let one = "唯一的这一行内容比较长，用来验证单行文件的游标。".repeat(12);
+        let g = fixture("hint-single", &[("one.md", &one)], false);
+        index(&g);
+        let v = get_windowed(&g.cfg, &g.index_dir, vec![], Some("one.md"), Some(1), Some(5), Some(380), &[])
+            .unwrap();
+        assert_eq!(v["chunks"], json!([]), "{v}");
+        assert_eq!(v["window"]["total_lines"], 1, "{v}");
+        let needed = v["next_chunk_bytes"].as_u64().unwrap() as usize;
+        let ok = get_windowed(
+            &g.cfg, &g.index_dir, vec![], Some("one.md"), Some(1), Some(5), Some(needed), &[],
+        )
+        .unwrap();
+        assert!(jb(&ok) <= needed, "{} > {needed}: {ok}", jb(&ok));
+        assert!(
+            ok.get("next_line").is_none() && ok.get("truncated").is_none(),
+            "a single-line file served at needed has nowhere to resume: {ok}"
+        );
+        assert_eq!(ok["chunks"][0]["text"].as_str().unwrap(), one, "{ok}");
+        let too_small = get_windowed(
+            &g.cfg, &g.index_dir, vec![], Some("one.md"), Some(1), Some(5), Some(needed - 1), &[],
+        )
+        .unwrap();
+        assert_eq!(too_small["chunks"], json!([]), "needed-1 must not fit: {too_small}");
+
+        // ---- path-chunk mode -------------------------------------------------
+        // Each line is ~380 UTF-8 bytes so even a single chunk is >500 bytes,
+        // cleanly above the ~250 B minimal cursor shell and the 380 B test cap.
+        let doc: String = (1..=12)
+            .map(|i| format!("第{i:02}行 {} \"引号\"。\n", "中文测试内容预算校验".repeat(12)))
+            .collect();
+        let no_trail = "第一行\n第二行\n第三行";
+        let h = fixture("hint-path", &[("cn.md", &doc), ("notrail.md", no_trail)], false);
+        index(&h);
+        let nt = get_windowed(&h.cfg, &h.index_dir, vec![], Some("notrail.md"), Some(1), Some(1), None, &[])
+            .unwrap();
+        assert_eq!(nt["window"]["total_lines"], 3, "no-trailing-newline file must count final line: {nt}");
+        let v = get_windowed(&h.cfg, &h.index_dir, vec![], Some("cn.md"), None, None, Some(380), &[])
+            .unwrap();
+        assert_eq!(v["chunks"], json!([]), "{v}");
+        let needed = v["next_chunk_bytes"].as_u64().unwrap() as usize;
+        let ok = get_windowed(&h.cfg, &h.index_dir, vec![], Some("cn.md"), None, None, Some(needed), &[])
+            .unwrap();
+        assert!(jb(&ok) <= needed, "{} > {needed}: {ok}", jb(&ok));
+        assert!(
+            !ok["chunks"].as_array().unwrap().is_empty(),
+            "the hinted budget must serve the first chunk: {ok}"
+        );
+        let too_small =
+            get_windowed(&h.cfg, &h.index_dir, vec![], Some("cn.md"), None, None, Some(needed - 1), &[])
+                .unwrap();
+        assert_eq!(too_small["chunks"], json!([]), "needed-1 must not fit: {too_small}");
+
+        // ---- ids mode --------------------------------------------------------
+        let mut ids = chunk_ids(&h, "cn.md");
+        ids.truncate(5);
+        assert!(ids.len() >= 2, "fixture should produce multiple chunks: {ids:?}");
+        let single = get(&h.cfg, &h.index_dir, vec![ids[0].clone()], None, &[]).unwrap();
+        let full_value = single["chunks"][0].clone();
+        let expected_needed = jb(&ids_payload(
+            &[full_value],
+            &[],
+            Some((ids[1].as_str(), ids.len() - 1, None)),
+        ));
+        let v = get_windowed(&h.cfg, &h.index_dir, ids.clone(), None, None, None, Some(380), &[])
+            .unwrap();
+        assert_eq!(v["chunks"], json!([]), "{v}");
+        let needed = v["next_chunk_bytes"].as_u64().unwrap() as usize;
+        assert_eq!(needed, expected_needed, "{v}");
+        assert!(jb(&v) <= 380, "{} > 380: {v}", jb(&v));
+        let ok = get_windowed(&h.cfg, &h.index_dir, ids.clone(), None, None, None, Some(needed), &[])
+            .unwrap();
+        assert!(jb(&ok) <= needed, "{} > {needed}: {ok}", jb(&ok));
+        assert_eq!(ok["chunks"].as_array().unwrap().len(), 1, "{ok}");
+        let too_small =
+            get_windowed(&h.cfg, &h.index_dir, ids.clone(), None, None, None, Some(needed - 1), &[])
+                .unwrap();
+        assert_eq!(too_small["chunks"], json!([]), "needed-1 must not fit: {too_small}");
+    }
+
+    /// The inline byte arithmetic must agree with a full serialization.
+    ///
+    /// `grow_shell` and `array_bytes` exist to avoid O(n²) re-serialization; if
+    /// they ever drift from `serde_json`, a page could be admitted over budget.
+    #[test]
+    fn incremental_byte_accounting_matches_full_serialization() {
+        // Sweep element counts including 0 and 10+: the digit width of
+        // `"missing"` only changes at 10, so both sides of that boundary matter.
+        for n in [0usize, 1, 9, 10, 11, 99, 100] {
+            let chunks: Vec<Value> = (0..n)
+                .map(|i| chunk_value(&format!("id{i}"), "wiki", "p.md".into(), None, None, 1, 2, "中".into()))
+                .collect();
+            let missing: Vec<String> = (0..n).map(|i| format!("gone{i}")).collect();
+            let chunk_sum: usize = chunks.iter().map(elem_bytes).sum();
+            let missing_sum: usize = missing.iter().map(|m| str_elem_bytes(m)).sum();
+            for trunc in [None, Some(("resume", 7, None))] {
+                let shell = json_bytes(&ids_payload(&[], &[], trunc.clone()));
+                assert_eq!(
+                    grow_shell(shell, missing.len(), chunks.len(), chunk_sum, missing_sum),
+                    json_bytes(&ids_payload(&chunks, &missing, trunc.clone())),
+                    "incremental accounting drifted at n={n}, trunc={trunc:?}"
+                );
+            }
+            assert_eq!(array_bytes(0, 0), serde_json::to_vec(&json!([])).unwrap().len());
+            let arr: Vec<Value> = chunks.clone();
+            assert_eq!(
+                array_bytes(arr.len(), arr.iter().map(elem_bytes).sum()),
+                serde_json::to_vec(&arr).unwrap().len(),
+                "array_bytes drifted at n={n}"
+            );
         }
     }
 }

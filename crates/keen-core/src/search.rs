@@ -1165,14 +1165,41 @@ impl<'a> Engine<'a> {
         keep_all: bool,
         trace: &mut SearchTrace,
     ) -> Vec<Hit> {
-        let opts = PruneOptions {
-            min_score: req.min_score,
-            // A disabled MMR is `lambda = 1.0`, not a separate branch: the
-            // ordering it produces is the same pure-relevance order, so there is
-            // one code path to reason about instead of two.
-            mmr_lambda: if prep.sw.mmr { self.cfg.search.mmr_lambda } else { 1.0 },
-            max_per_path: if prep.sw.per_document_quota { self.cfg.search.max_per_path } else { 0 },
-            dedup_adjacent: prep.sw.dedup_adjacent,
+        // The files view keeps one entry per `(collection, path)`, so the
+        // per-document quota would only cost slots: a second chunk of a
+        // high-scoring file would crowd a distinct file out of `limit` and the
+        // merged list would come back shorter than the caller asked for. So the
+        // files view *is* a quota of one, applied in `prune` itself.
+        //
+        // Once that quota holds, neither of the two remaining same-file
+        // mechanisms can change the answer: `dedup_adjacent` only drops a chunk
+        // whose range touches an already-kept chunk of the same file, and MMR's
+        // similarity term only penalises a candidate that shares a file with a
+        // survivor. With at most one chunk per file both conditions are always
+        // false, so both are turned off here rather than re-scanning the list to
+        // prove it. `lambda = 1.0` is then exactly the relevance order.
+        let files_view = req.view == crate::model::SearchView::Files && !keep_all;
+        let opts = if files_view {
+            PruneOptions {
+                min_score: req.min_score,
+                mmr_lambda: 1.0,
+                max_per_path: 1,
+                dedup_adjacent: false,
+            }
+        } else {
+            PruneOptions {
+                min_score: req.min_score,
+                // A disabled MMR is `lambda = 1.0`, not a separate branch: the
+                // ordering it produces is the same pure-relevance order, so
+                // there is one code path to reason about instead of two.
+                mmr_lambda: if prep.sw.mmr { self.cfg.search.mmr_lambda } else { 1.0 },
+                max_per_path: if prep.sw.per_document_quota {
+                    self.cfg.search.max_per_path
+                } else {
+                    0
+                },
+                dedup_adjacent: prep.sw.dedup_adjacent,
+            }
         };
         // A pool run (miss analysis) asks for the whole fused order, so the
         // request limit must not cap it: every fused candidate survives to be
@@ -1191,16 +1218,13 @@ impl<'a> Engine<'a> {
             trace.notes.push(format!("autocut:{dropped}"));
         }
 
-        // Files view: a deduplicated per-file list. Collapse to one entry per
-        // `(collection, path)`, keeping the first occurrence (highest score,
-        // since `pruned` is score-descending), and skip body/title/neighbour
-        // hydration entirely — this projection exists to answer "which files"
-        // without paying for snippets. The merged list may be shorter than
-        // `req.limit`; never widen recall to pad it back up.
-        if req.view == crate::model::SearchView::Files && !keep_all {
-            let mut seen: std::collections::HashSet<(String, String)> =
-                std::collections::HashSet::new();
-            pruned.retain(|h| seen.insert((h.collection.clone(), h.path.clone())));
+        // Files view: `prune` already returned one chunk per
+        // `(collection, path)` (the quota of one above), so this is the whole
+        // projection. Body/title/neighbour hydration is skipped entirely — the
+        // view exists to answer "which files" without paying for snippets. The
+        // list may still be shorter than `req.limit`; never widen recall to pad
+        // it back up.
+        if files_view {
             trace.routing.hydrate_ms = trace.hydrate_elapsed.as_millis();
             return pruned;
         }
@@ -5054,6 +5078,97 @@ include_by_default = true
                 .unwrap_or(false)),
             "files view entries keep the reranked breakdown"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A same-file second chunk must never crowd a distinct file out of `limit`.
+    ///
+    /// Before the files view was a quota of one, `big.md` could take both slots
+    /// of `limit = 2` and the per-file dedup then collapsed them to a single
+    /// entry, handing the caller a one-line answer to a two-line request. Both
+    /// the default quota and an explicitly disabled quota must now honour the
+    /// requested length.
+    #[test]
+    fn files_view_limit_two_does_not_let_one_file_crowd_out_the_second() {
+        let root = fresh_root("files-limit2");
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        // Three non-adjacent windows of one file, each packed with the query
+        // term and separated by unrelated filler so the ranges never touch.
+        let filler = "占位填充段落与检索无关。\n".repeat(120);
+        let hot = "现金流现金流现金流是核心主题。\n".repeat(20);
+        let big = format!("# 现金流\n\n{hot}\n{filler}\n{hot}\n{filler}\n{hot}\n");
+        fs::write(vault.join("big.md"), &big).unwrap();
+        let other = format!("# 另一篇\n\n{filler}\n顺带提到一次现金流。\n");
+        fs::write(vault.join("other.md"), &other).unwrap();
+
+        for (tag, search_cfg, expect_crowded_hits) in [
+            ("default-quota", "mmr = false\n".to_string(), true),
+            (
+                "quota-off",
+                "max_per_path = 0\nper_document_quota = false\ndedup_adjacent = false\nmmr = false\n".to_string(),
+                true,
+            ),
+            ("default-all", String::new(), false),
+        ] {
+            let cfg: Config = toml::from_str(&format!(
+                r#"
+[provider]
+kind = "none"
+
+[search]
+auto_sync = false
+full_blood = false
+autocut_enabled = false
+{search_cfg}
+
+[[collections]]
+name = "wiki"
+path = {vault}
+include_by_default = true
+"#,
+                vault = serde_json::json!(vault),
+            ))
+            .unwrap();
+            let idx = root.join(format!("state-{tag}"));
+            index_coll("wiki", &vault, &idx, None);
+            let engine = Engine::new(&cfg, idx.clone());
+
+            // Sanity: at `limit = 2` the Hits view really does give big.md both
+            // slots, which is what makes the files view worth testing here.
+            let hits_view = engine.search(&request("现金流", &["wiki"], 2)).unwrap();
+            let big_hits = hits_view.hits.iter().filter(|h| h.path == "big.md").count();
+            if expect_crowded_hits {
+                assert!(
+                    big_hits >= 2,
+                    "[{tag}] fixture: Hits view must put two big.md chunks in `limit = 2`: {:?}",
+                    hits_view.hits.iter().map(|h| (&h.path, h.line_start)).collect::<Vec<_>>()
+                );
+            }
+
+            let mut freq = request("现金流", &["wiki"], 2);
+            freq.view = SearchView::Files;
+            let files_view = engine.search(&freq).unwrap();
+            let files = files_view.files.as_ref().unwrap();
+            let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+            assert_eq!(
+                files.len(),
+                2,
+                "[{tag}] a two-slot request must return two files, not one: {paths:?}"
+            );
+            assert_eq!(
+                paths.iter().filter(|p| **p == "big.md").count(),
+                1,
+                "[{tag}] one entry per (collection, path): {paths:?}"
+            );
+            assert!(
+                paths.contains(&"other.md"),
+                "[{tag}] the second file must survive the quota of one: {paths:?}"
+            );
+
+            let _ = fs::remove_dir_all(&idx);
+        }
 
         let _ = fs::remove_dir_all(&root);
     }
