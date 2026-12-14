@@ -131,6 +131,10 @@ pub struct SearchRequest<'a> {
     pub full_blood: Option<bool>,
 }
 
+/// Largest `limit` a search may ask for.
+pub const MAX_LIMIT: usize = 50;
+/// Largest `context_chunks` a search may ask for.
+pub const MAX_CONTEXT_CHUNKS: usize = 3;
 /// Upper bound on `lex_hints`; each one is a full BM25F pass per collection.
 pub const MAX_LEX_HINTS: usize = 8;
 
@@ -150,6 +154,44 @@ const OPERATOR_KNN_K: usize = 400;
 /// Candidates each arm contributes per collection.
 const ARM_K: usize = 80;
 
+/// Soft wall-clock budget for a whole search. Once it is spent, an *optional*
+/// rerank is abandoned rather than eating into the caller's answer: hydration
+/// plus the final response must still happen.
+const SOFT_RERANK_WALL: Duration = Duration::from_secs(16);
+
+/// Smallest rerank timeout worth issuing. Below this a round trip cannot
+/// finish, so a budget that only has this much left is treated as exhausted.
+const MIN_RERANK_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// The timeout to hand the reranker, given how much of the soft wall is spent.
+///
+/// Returns `None` only when the remaining budget is below [`MIN_RERANK_TIMEOUT`]
+/// *and* the rerank is optional (`optional` is `!live_probe && req.rerank !=
+/// Some(true)`): a caller who did not ask for reranking gets the fusion order
+/// back immediately instead of a doomed call. An explicit `rerank = true` or a
+/// `live_probe` doctor probe is never silently dropped — it gets at least
+/// [`MIN_RERANK_TIMEOUT`] so the attempt (and its failure) is observable.
+///
+/// With budget left it returns `client_cap.min(remaining)`, floored at
+/// [`MIN_RERANK_TIMEOUT`]: the real remainder, never padded up to two seconds.
+fn rerank_timeout_budget(
+    elapsed: Duration,
+    soft_wall: Duration,
+    client_cap: Duration,
+    optional: bool,
+) -> Option<Duration> {
+    let remaining = soft_wall.saturating_sub(elapsed);
+    if remaining < MIN_RERANK_TIMEOUT {
+        if optional {
+            None
+        } else {
+            Some(client_cap.max(MIN_RERANK_TIMEOUT))
+        }
+    } else {
+        Some(client_cap.min(remaining).max(MIN_RERANK_TIMEOUT))
+    }
+}
+
 /// Index files left behind by a collection or capability that is no longer
 /// configured.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -164,6 +206,10 @@ pub struct OrphanIndex {
 enum SearchKind<'a> {
     Normal,
     Replay(Option<&'a crate::query::Operators>),
+    /// Miss-analysis pool run: same scoring as `Replay`, but keeps *every* fused
+    /// candidate instead of pruning to `req.limit`, so one search answers the
+    /// whole question and no second run with a bigger limit is needed.
+    Pool(Option<&'a crate::query::Operators>),
     Smoke,
 }
 
@@ -235,15 +281,29 @@ impl<'a> Engine<'a> {
         self.search_inner(req, SearchKind::Replay(ops_override))
     }
 
+    /// Miss-analysis pool entry point: one scoring pass that keeps *all* fused
+    /// candidates (`req.limit` is not a prune cap here). `hydrate_and_prune`
+    /// skips the limit so the returned hit set is the full fused order, letting
+    /// [`crate::miss`] answer in a single search instead of re-running when the
+    /// fused count exceeded some pool size.
+    pub(crate) fn search_pool_no_sync(
+        &self,
+        req: &SearchRequest<'_>,
+        ops_override: Option<&crate::query::Operators>,
+    ) -> Result<SearchResponse> {
+        self.search_inner(req, SearchKind::Pool(ops_override))
+    }
+
     fn search_inner(
         &self,
         req: &SearchRequest<'_>,
         kind: SearchKind<'_>,
     ) -> Result<SearchResponse> {
-        let (allow_auto_sync, live_probe, ops_override) = match kind {
-            SearchKind::Normal => (true, false, None),
-            SearchKind::Replay(ops) => (false, false, ops),
-            SearchKind::Smoke => (false, true, None),
+        let (allow_auto_sync, live_probe, ops_override, keep_all) = match kind {
+            SearchKind::Normal => (true, false, None, false),
+            SearchKind::Replay(ops) => (false, false, ops, false),
+            SearchKind::Pool(ops) => (false, false, ops, true),
+            SearchKind::Smoke => (false, true, None, false),
         };
         let mut trace = SearchTrace::new();
 
@@ -260,7 +320,7 @@ impl<'a> Engine<'a> {
         };
 
         self.maybe_rerank(req, &prep, &recalled, &mut scored, live_probe, &mut trace);
-        let hits = self.hydrate_and_prune(req, &prep, &recalled, scored, &mut trace);
+        let hits = self.hydrate_and_prune(req, &prep, &recalled, scored, keep_all, &mut trace);
 
         // Release the read-only collection handles before the gate spawns a
         // writer: the child opens the same databases read-write immediately, and
@@ -433,10 +493,21 @@ impl<'a> Engine<'a> {
     ) -> RecalledCandidates {
         let mut cands = CandidatePool::default();
 
+        // A query embedding is only worth paying for when some selected
+        // collection actually stores vectors. With every selected collection at
+        // `embed = false`, keeping the provider out of the picture means no
+        // Embedder, no embedding thread, no `query_cache.db`, and zero
+        // embedding HTTP requests — the lexical arm alone answers the query.
+        let any_selected_embed = prep
+            .names
+            .iter()
+            .filter_map(|name| self.cfg.collection(name))
+            .any(|c| c.embed);
+
         // A provider that cannot be constructed (unreadable key, bad mode) is a
         // degradation, not a failure, but it must be named: swallowing it left
         // only `profile_mismatch` notes that advised deleting the index.
-        let embedder = if prep.sw.vectors {
+        let embedder = if prep.sw.vectors && any_selected_embed {
             match crate::provider::Embedder::from_config(self.cfg) {
                 Ok(e) => e,
                 Err(err) => {
@@ -454,7 +525,7 @@ impl<'a> Engine<'a> {
         let mut cache_hit = false;
         // The cache is optional: a cache that cannot be opened costs one provider
         // round trip per query, and is named instead of silently ignored.
-        let cache = if prep.sw.query_cache {
+        let cache = if prep.sw.query_cache && any_selected_embed {
             match crate::qcache::QueryCache::open(
                 &self.index_dir.join("query_cache.db"),
                 self.cfg.search.query_cache_max_entries,
@@ -926,6 +997,29 @@ impl<'a> Engine<'a> {
                         trace.routing.rerank_skip_reason = Some("single_candidate".into());
                     } else {
                         let pool = self.cfg.reranker.candidates.min(scored.len());
+                        // Decide the rerank budget *before* reading any body
+                        // text: hydrating candidates costs real work, and an
+                        // optional rerank with no wall-clock left must skip that
+                        // work too, not just the HTTP call. An explicit
+                        // `rerank = true` or a `live_probe` still gets its
+                        // attempt; only the optional path is abandoned.
+                        let query_cap = std::time::Duration::from_secs(
+                            self.cfg.provider.query_timeout_secs.max(1),
+                        );
+                        let optional = !live_probe && req.rerank != Some(true);
+                        let Some(rerank_timeout) = rerank_timeout_budget(
+                            trace.started.elapsed(),
+                            SOFT_RERANK_WALL,
+                            client.timeout().min(query_cap),
+                            optional,
+                        ) else {
+                            // Soft budget exhausted for an optional rerank: keep
+                            // the fusion order, skip body readback and the call.
+                            trace.routing.rerank_skipped = true;
+                            trace.routing.rerank_skip_reason =
+                                Some("soft_budget_exhausted".into());
+                            return;
+                        };
                         // Hydrate text for the reranker only.
                         let t_h = Instant::now();
                         let mut hydrated_text =
@@ -939,20 +1033,6 @@ impl<'a> Engine<'a> {
                                     .unwrap_or_default()
                             })
                             .collect();
-                        let query_cap = std::time::Duration::from_secs(
-                            self.cfg.provider.query_timeout_secs.max(1),
-                        );
-                        let mut rerank_timeout = client.timeout().min(query_cap);
-                        let elapsed = trace.started.elapsed();
-                        let soft_wall = std::time::Duration::from_secs(16);
-                        if elapsed < soft_wall {
-                            let headroom = soft_wall
-                                .saturating_sub(elapsed)
-                                .max(std::time::Duration::from_secs(2));
-                            rerank_timeout = rerank_timeout.min(headroom);
-                        } else {
-                            rerank_timeout = rerank_timeout.min(std::time::Duration::from_secs(2));
-                        }
                         let t_r = Instant::now();
                         let rerank_res =
                             client.rerank_bounded(&prep.clean_query, &docs, rerank_timeout);
@@ -998,6 +1078,7 @@ impl<'a> Engine<'a> {
         prep: &PreparedSearch,
         recalled: &RecalledCandidates,
         scored: Vec<Hit>,
+        keep_all: bool,
         trace: &mut SearchTrace,
     ) -> Vec<Hit> {
         let opts = PruneOptions {
@@ -1009,7 +1090,11 @@ impl<'a> Engine<'a> {
             max_per_path: if prep.sw.per_document_quota { self.cfg.search.max_per_path } else { 0 },
             dedup_adjacent: prep.sw.dedup_adjacent,
         };
-        let mut pruned = prune(scored, req.limit, &opts);
+        // A pool run (miss analysis) asks for the whole fused order, so the
+        // request limit must not cap it: every fused candidate survives to be
+        // returned in one pass.
+        let limit = if keep_all { scored.len() } else { req.limit };
+        let mut pruned = prune(scored, limit, &opts);
 
         // AutoCut: drop the tail when the score curve falls off a cliff.
         let autocut = crate::autocut::AutoCutOptions {
@@ -4119,5 +4204,394 @@ recency_half_life_days = 3650.0
             "coll_b must not overwrite coll_a's cached date"
         );
         let _ = fs::remove_dir_all(&idx);
+    }
+}
+
+/// Item 29 (zero embedding when every selected collection has `embed=false`) and
+/// Item 34 (the rerank soft-budget helper), plus the Item 41 `keep_all` pool path.
+#[cfg(test)]
+mod dynamic_caps {
+    use super::*;
+    use crate::chunk::ChunkOptions;
+    use crate::scan::ScanOptions;
+    use crate::testutil::start_stub;
+    use crate::writer::{index_collection, EmbedPass, IndexMode, IndexPlan};
+    use std::fs;
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+
+    // ---- Item 34: rerank_timeout_budget -------------------------------------
+
+    #[test]
+    fn rerank_timeout_budget_covers_every_elapsed_and_mode() {
+        let soft = Duration::from_secs(16);
+        let cap = Duration::from_secs(30);
+        let min = MIN_RERANK_TIMEOUT;
+        let ms = Duration::from_millis;
+
+        // elapsed = 0s: real remainder, capped by the client cap.
+        assert_eq!(rerank_timeout_budget(Duration::ZERO, soft, cap, true), Some(soft));
+        // ...but a smaller client cap wins when it is below the remainder.
+        assert_eq!(
+            rerank_timeout_budget(Duration::ZERO, soft, Duration::from_secs(5), true),
+            Some(Duration::from_secs(5))
+        );
+        // elapsed = 15.5s: 0.5s left, handed over as-is (no 2s padding).
+        assert_eq!(rerank_timeout_budget(ms(15_500), soft, cap, true), Some(ms(500)));
+        // elapsed = 15.95s: 50ms left is below MIN -> optional skips.
+        assert_eq!(rerank_timeout_budget(ms(15_950), soft, cap, true), None);
+        // ...explicit and live_probe are never silently dropped.
+        assert_eq!(rerank_timeout_budget(ms(15_950), soft, cap, false), Some(cap));
+        // elapsed = 16.0s: exactly exhausted.
+        assert_eq!(rerank_timeout_budget(Duration::from_secs(16), soft, cap, true), None);
+        assert_eq!(rerank_timeout_budget(Duration::from_secs(16), soft, cap, false), Some(cap));
+        // elapsed = 17.0s: past the wall, still the same split.
+        assert_eq!(rerank_timeout_budget(Duration::from_secs(17), soft, cap, true), None);
+        assert_eq!(rerank_timeout_budget(Duration::from_secs(17), soft, cap, false), Some(cap));
+        // A client cap below MIN is floored at MIN, never zero.
+        assert_eq!(
+            rerank_timeout_budget(Duration::ZERO, soft, ms(5), true),
+            Some(min),
+            "an explicit call still gets the minimum window"
+        );
+    }
+
+    // ---- Shared index helper ------------------------------------------------
+
+    /// Index one collection. `embed` selects whether vectors are produced (and
+    /// therefore whether the collection is a vector candidate at query time).
+    fn index(coll: &str, vault: &std::path::Path, idx: &std::path::Path, embed: bool, embed_url: &str) {
+        let db = idx.join("collections").join(format!("{coll}.sqlite"));
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let plan = IndexPlan {
+            vault_root: vault,
+            db_path: &db,
+            collection: coll,
+            scan: ScanOptions::default(),
+            chunk: ChunkOptions::default(),
+            dims: 8,
+            quant: "int8",
+            // No vectors: this collection is a lexical-only candidate.
+            provider_id: "none",
+            model_id: "",
+            embed: None,
+        };
+        if embed {
+            let cfg: Config = toml::from_str(&format!(
+                "[provider]\nkind = \"openai-compatible\"\nbase_url = \"{embed_url}\"\nmodel = \"mock-embed\"\nnative_dims = 8\n"
+            ))
+            .unwrap();
+            let e = crate::provider::Embedder::from_config(&cfg).unwrap().unwrap();
+            index_collection(
+                &IndexPlan {
+                    embed: Some(EmbedPass { embedder: &e, concurrency: 1, max_pending: 0 }),
+                    ..plan
+                },
+                IndexMode::Manual,
+            )
+            .unwrap();
+        } else {
+            index_collection(&plan, IndexMode::Manual).unwrap();
+        }
+    }
+
+    fn req(q: &str, collections: &[&str], mode: crate::switches::Mode) -> SearchRequest<'static> {
+        SearchRequest {
+            query: Box::leak(q.to_string().into_boxed_str()),
+            collections: collections.iter().map(|s| s.to_string()).collect(),
+            limit: 10,
+            min_score: 0.0,
+            filter: None,
+            context_chunks: 0,
+            rerank: None,
+            explain: true,
+            lex_hints: Vec::new(),
+            mode,
+            full_blood: None,
+        }
+    }
+
+    fn rerank_stub() -> (String, Arc<AtomicUsize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(v) = line.trim().to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; len];
+                let _ = std::io::Read::read_exact(&mut reader, &mut body);
+                seen.fetch_add(1, Ordering::SeqCst);
+                let req: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let n = req["documents"].as_array().map(|a| a.len()).unwrap_or(0);
+                let results: Vec<serde_json::Value> = (0..n)
+                    .map(|i| serde_json::json!({ "index": i, "relevance_score": 0.9 }))
+                    .collect();
+                let out = serde_json::json!({ "results": results }).to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    out.len(),
+                    out
+                );
+            }
+        });
+        (url, calls)
+    }
+
+    // ---- Item 29 -----------------------------------------------------------
+
+    #[test]
+    fn all_selected_embed_false_makes_zero_embedding_requests() {
+        let (search_url, log) = start_stub();
+        let root = std::env::temp_dir().join(format!("keen-zero-embed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        fs::write(vault.join("a.md"), "# 现金流\n\n现金流是资金流入与流出的时间序列。\n").unwrap();
+        let idx = root.join("state");
+        // No vectors: `embed = false` on the only collection.
+        index("wiki", &vault, &idx, false, &search_url);
+
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[provider]
+kind = "openai-compatible"
+base_url = "{search_url}"
+model = "mock-embed"
+native_dims = 8
+
+[search]
+query_cache_enabled = true
+
+[[collections]]
+name = "wiki"
+path = {}
+include_by_default = true
+embed = false
+"#,
+            serde_json::json!(vault)
+        ))
+        .unwrap();
+        let resp = Engine::new(&cfg, idx.clone())
+            .search(&req("现金流", &["wiki"], crate::switches::Mode::Hybrid))
+            .unwrap();
+        assert_eq!(log.lock().unwrap().len(), 0, "no embedding request may be sent");
+        assert!(!resp.hits.is_empty(), "the lexical arm must still answer: {:?}", resp.notes);
+        assert!(!idx.join("query_cache.db").exists(), "query_cache.db must not be created");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn all_selected_embed_false_still_reranks_when_configured() {
+        let (search_url, log) = start_stub();
+        let (rerank_url, calls) = rerank_stub();
+        let root = std::env::temp_dir().join(format!("keen-zero-embed-rr-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        // Two matching docs so there is more than one candidate to rerank.
+        fs::write(vault.join("a.md"), "# 现金流\n\n现金流是资金流入与流出的时间序列。\n").unwrap();
+        fs::write(vault.join("b.md"), "# 现金流\n\n现金流是资金流入与流出的时间序列。\n").unwrap();
+        let idx = root.join("state");
+        index("wiki", &vault, &idx, false, &search_url);
+
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[provider]
+kind = "openai-compatible"
+base_url = "{search_url}"
+model = "mock-embed"
+native_dims = 8
+
+[reranker]
+enabled = true
+base_url = "{rerank_url}"
+model = "mock-rerank"
+
+[reranker.margin_bypass]
+enabled = false
+
+[[collections]]
+name = "wiki"
+path = {}
+include_by_default = true
+embed = false
+"#,
+            serde_json::json!(vault)
+        ))
+        .unwrap();
+        let resp = Engine::new(&cfg, idx.clone())
+            .search(&req("现金流", &["wiki"], crate::switches::Mode::Hybrid))
+            .unwrap();
+        assert_eq!(log.lock().unwrap().len(), 0, "no embedding request may be sent");
+        assert!(calls.load(Ordering::SeqCst) >= 1, "the independent reranker must still run");
+        assert!(resp.hits.iter().any(|h| h.score_breakdown.as_ref().is_some_and(|b| b.rerank_applied)));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mixed_embed_false_and_true_sends_exactly_one_embedding_request() {
+        let (index_url, _ilog) = start_stub();
+        let (search_url, log) = start_stub();
+        let root = std::env::temp_dir().join(format!("keen-mixed-embed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let v_lex = root.join("lex");
+        let v_vec = root.join("vec");
+        fs::create_dir_all(&v_lex).unwrap();
+        fs::create_dir_all(&v_vec).unwrap();
+        fs::write(v_lex.join("a.md"), "# 现金流\n\n现金流是资金流入与流出的时间序列。\n").unwrap();
+        fs::write(v_vec.join("b.md"), "# 现金流\n\n现金流是资金流入与流出的时间序列。\n").unwrap();
+        let idx = root.join("state");
+        index("lex", &v_lex, &idx, false, &index_url);
+        index("vec", &v_vec, &idx, true, &index_url);
+
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[provider]
+kind = "openai-compatible"
+base_url = "{search_url}"
+model = "mock-embed"
+native_dims = 8
+
+[search]
+query_cache_enabled = false
+autocut_enabled = false
+
+[[collections]]
+name = "lex"
+path = {}
+include_by_default = true
+embed = false
+
+[[collections]]
+name = "vec"
+path = {}
+include_by_default = true
+embed = true
+"#,
+            serde_json::json!(v_lex),
+            serde_json::json!(v_vec)
+        ))
+        .unwrap();
+        let _ = Engine::new(&cfg, idx.clone())
+            .search(&req("现金流", &["lex", "vec"], crate::switches::Mode::Hybrid))
+            .unwrap();
+        assert_eq!(log.lock().unwrap().len(), 1, "one embed collection => exactly one query embedding");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lexical_mode_sends_zero_embedding_requests_even_with_embed_collections() {
+        let (index_url, _ilog) = start_stub();
+        let (search_url, log) = start_stub();
+        let root = std::env::temp_dir().join(format!("keen-lex-mode-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let v_vec = root.join("vec");
+        fs::create_dir_all(&v_vec).unwrap();
+        fs::write(v_vec.join("b.md"), "# 现金流\n\n现金流是资金流入与流出的时间序列。\n").unwrap();
+        let idx = root.join("state");
+        index("vec", &v_vec, &idx, true, &index_url);
+
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[provider]
+kind = "openai-compatible"
+base_url = "{search_url}"
+model = "mock-embed"
+native_dims = 8
+
+[[collections]]
+name = "vec"
+path = {}
+include_by_default = true
+embed = true
+"#,
+            serde_json::json!(v_vec)
+        ))
+        .unwrap();
+        let r = Engine::new(&cfg, idx.clone())
+            .search(&req("现金流", &["vec"], crate::switches::Mode::Lexical))
+            .unwrap();
+        assert_eq!(log.lock().unwrap().len(), 0, "lexical mode must not embed");
+        assert!(r.notes.iter().any(|n| n == "mode:lexical"), "mode note: {:?}", r.notes);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- Item 41: search_pool_no_sync keeps every fused candidate ----------
+
+    #[test]
+    fn search_pool_no_sync_returns_every_fused_candidate_past_the_limit() {
+        let (url, _log) = start_stub();
+        let root = std::env::temp_dir().join(format!("keen-pool-all-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        for i in 0..5 {
+            fs::write(
+                vault.join(format!("d{i}.md")),
+                format!("# 现金流 {i}\n\n现金流是资金流入与流出的时间序列，第{i}篇。\n"),
+            )
+            .unwrap();
+        }
+        let idx = root.join("state");
+        index("wiki", &vault, &idx, false, &url);
+
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[provider]
+kind = "none"
+
+[search]
+full_blood = false
+autocut_enabled = false
+per_document_quota = false
+dedup_adjacent = false
+mmr = false
+
+[[collections]]
+name = "wiki"
+path = {}
+include_by_default = true
+embed = false
+"#,
+            serde_json::json!(vault)
+        ))
+        .unwrap();
+        let engine = Engine::new(&cfg, idx.clone());
+
+        // A normal search honours the limit.
+        let normal = {
+            let mut r = req("现金流", &["wiki"], crate::switches::Mode::Hybrid);
+            r.limit = 10;
+            engine.search(&r).unwrap()
+        };
+        assert!(normal.hits.len() >= 5, "five matching docs: {}", normal.hits.len());
+
+        // A normal search with a small limit is capped, but the pool search
+        // returns every fused candidate in a single pass.
+        let mut pool_req = req("现金流", &["wiki"], crate::switches::Mode::Hybrid);
+        pool_req.limit = 3;
+        let capped = engine.search(&pool_req).unwrap();
+        assert_eq!(capped.hits.len(), 3, "normal search must respect req.limit");
+        let pool = engine.search_pool_no_sync(&pool_req, None).unwrap();
+        assert!(
+            pool.hits.len() > pool_req.limit,
+            "pool must return more than req.limit: {}",
+            pool.hits.len()
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

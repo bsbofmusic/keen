@@ -19,6 +19,7 @@
 //! know whether a value is a boolean or a number.
 
 use crate::chunk::Strategy;
+use crate::search::{MAX_CONTEXT_CHUNKS, MAX_LIMIT};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -502,7 +503,9 @@ pub struct Collection {
     /// are never indexed. They apply even when `respect_ignore = false`.
     #[serde(default)]
     pub exclude_globs: Vec<String>,
-    #[serde(default = "d_embed_true", deserialize_with = "bool01")]
+    /// Embed this collection's chunks. `false` keeps it lexical-only; the
+    /// collection is still indexed and searchable through BM25F.
+    #[serde(default = "d_true", deserialize_with = "bool01")]
     pub embed: bool,
     /// `window` (default) or `markdown`. Chunk text is the key of every stored
     /// embedding: changing this on an indexed collection re-embeds the chunks
@@ -551,7 +554,6 @@ fn d_mmr() -> f32 { 0.72 }
 fn d_max_per_path() -> usize { 2 }
 fn d_int8() -> String { "int8".into() }
 fn d_true() -> bool { true }
-fn d_embed_true() -> bool { true }
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
@@ -568,6 +570,7 @@ impl Config {
     /// Reject settings that would otherwise fail later, far from their cause.
     pub fn validate(&self) -> Result<()> {
         crate::provider::validate_provider(&self.provider)?;
+        self.validate_numbers()?;
         let mut seen = std::collections::HashSet::new();
         for c in &self.collections {
             if c.name.is_empty()
@@ -590,6 +593,59 @@ impl Config {
             }
             crate::scan::exclude_matcher(Path::new("/"), &c.exclude_globs)
                 .with_context(|| format!("collection `{}`: exclude_globs", c.name))?;
+        }
+        Ok(())
+    }
+
+    /// Reject numbers that cannot mean what the field says they mean.
+    ///
+    /// `limit = 0`, a `NaN` lambda or a negative half-life do not fail at parse
+    /// time — TOML parses them happily — and they do not fail where they are
+    /// used either: they silently produce an empty result set, a diversity pass
+    /// that compares everything with `NaN`, or a recency decay that runs
+    /// backwards. Checking them here names the offending field instead.
+    ///
+    /// The bounds are the same ones the engine enforces per request
+    /// ([`crate::search::MAX_LIMIT`], [`crate::search::MAX_CONTEXT_CHUNKS`]), so
+    /// a config value can never be one the engine would refuse at query time.
+    fn validate_numbers(&self) -> Result<()> {
+        let s = &self.search;
+        if !(1..=MAX_LIMIT).contains(&s.limit) {
+            anyhow::bail!("search.limit must be between 1 and {MAX_LIMIT}, got {}", s.limit);
+        }
+        if s.context_chunks > MAX_CONTEXT_CHUNKS {
+            anyhow::bail!(
+                "search.context_chunks must be between 0 and {MAX_CONTEXT_CHUNKS}, got {}",
+                s.context_chunks
+            );
+        }
+        // Every unit-scaled score parameter shares one contract: a finite number
+        // in `0.0..=1.0`. `NaN` deserves the mention: it is finite-looking in a
+        // config diff and every comparison against it is `false`, which is how a
+        // guard rails its way into a no-op.
+        for (field, value) in [
+            ("search.min_score", s.min_score),
+            ("search.mmr_lambda", s.mmr_lambda),
+            ("search.autocut_ratio", s.autocut_ratio),
+            ("reranker.margin_bypass.margin", self.reranker.margin_bypass.margin),
+            ("reranker.margin_bypass.floor", self.reranker.margin_bypass.floor),
+        ] {
+            if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+                anyhow::bail!("{field} must be a finite value between 0.0 and 1.0, got {value}");
+            }
+        }
+        for c in &self.collections {
+            // `0.0` is legal and means "decay off", which is the documented way to
+            // mix a book collection into a config that decays notes elsewhere.
+            if let Some(days) = c.recency_half_life_days {
+                if !days.is_finite() || days < 0.0 {
+                    anyhow::bail!(
+                        "collection `{}`: recency_half_life_days must be a finite value >= 0.0 \
+                         (0.0 disables the decay), got {days}",
+                        c.name
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -816,6 +872,100 @@ mrl_dimensions = 512
         assert_eq!(custom.index.embed_limit, 250);
         assert!(!custom.search.auto_sync);
         assert_eq!(custom.search.auto_sync_cooldown_secs, 15);
+    }
+
+    /// An empty file is the documented "everything at its default" config, so it
+    /// must pass the same validation a hand-written one does.
+    #[test]
+    fn an_empty_config_passes_validation_with_defaults() {
+        let cfg: Config = toml::from_str("").unwrap();
+        cfg.validate().unwrap();
+    }
+
+    /// `nan`/`inf` parse fine in TOML and then quietly turn a comparison into a
+    /// no-op, so each one must be refused by name instead of surviving to query
+    /// time.
+    #[test]
+    fn non_finite_numbers_are_refused_and_name_their_field() {
+        for (toml, field) in [
+            ("[search]\nmmr_lambda = nan\n", "search.mmr_lambda"),
+            ("[search]\nmin_score = nan\n", "search.min_score"),
+            ("[search]\nautocut_ratio = inf\n", "search.autocut_ratio"),
+            ("[reranker.margin_bypass]\nmargin = nan\n", "reranker.margin_bypass.margin"),
+            ("[reranker.margin_bypass]\nfloor = -inf\n", "reranker.margin_bypass.floor"),
+            (
+                "[[collections]]\nname = \"books\"\npath = \"/b\"\nrecency_half_life_days = nan\n",
+                "recency_half_life_days",
+            ),
+        ] {
+            let cfg: Config = toml::from_str(toml).unwrap();
+            let err = format!("{:#}", cfg.validate().unwrap_err());
+            assert!(err.contains(field), "{toml:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn out_of_range_numbers_are_refused_and_name_their_field() {
+        // The limit edges come from the engine's own constants, so this test
+        // cannot disagree with the cap a query actually meets.
+        let cases = [
+            ("[search]\nlimit = 0\n".to_string(), "search.limit"),
+            (
+                format!("[search]\nlimit = {}\n", MAX_LIMIT + 1),
+                "search.limit",
+            ),
+            (
+                format!("[search]\ncontext_chunks = {}\n", MAX_CONTEXT_CHUNKS + 1),
+                "search.context_chunks",
+            ),
+            ("[search]\nmmr_lambda = 1.5\n".to_string(), "search.mmr_lambda"),
+            ("[search]\nmin_score = -0.1\n".to_string(), "search.min_score"),
+            (
+                "[[collections]]\nname = \"books\"\npath = \"/b\"\nrecency_half_life_days = -1.0\n"
+                    .to_string(),
+                "recency_half_life_days",
+            ),
+        ];
+        for (toml, field) in cases {
+            let cfg: Config = toml::from_str(&toml).unwrap();
+            let err = format!("{:#}", cfg.validate().unwrap_err());
+            assert!(err.contains(field), "{toml:?}: {err}");
+        }
+    }
+
+    /// The inclusive edges of every range are legal values, not off-by-one bugs:
+    /// `limit = 1` is a valid one-hit answer and `recency_half_life_days = 0.0`
+    /// is the documented "decay off" spelling.
+    #[test]
+    fn the_boundary_values_pass_validation() {
+        let cases = [
+            "[search]\nlimit = 1\n".to_string(),
+            format!("[search]\nlimit = {MAX_LIMIT}\n"),
+            "[search]\ncontext_chunks = 0\n".to_string(),
+            format!("[search]\ncontext_chunks = {MAX_CONTEXT_CHUNKS}\n"),
+            "[search]\nmmr_lambda = 0.0\n".to_string(),
+            "[search]\nmmr_lambda = 1.0\n".to_string(),
+            "[search]\nmin_score = 0.0\n".to_string(),
+            "[search]\nmin_score = 1.0\n".to_string(),
+            "[reranker.margin_bypass]\nmargin = 0.0\nfloor = 1.0\n".to_string(),
+            "[[collections]]\nname = \"notes\"\npath = \"/n\"\nrecency_half_life_days = 0.0\n"
+                .to_string(),
+        ];
+        for toml in cases {
+            let cfg: Config = toml::from_str(&toml).unwrap();
+            cfg.validate().unwrap_or_else(|e| panic!("{toml:?} must pass: {e:#}"));
+        }
+    }
+
+    /// The collection's own name belongs in a half-life error: with several
+    /// collections configured, a bare field name cannot say which one is wrong.
+    #[test]
+    fn a_bad_half_life_names_the_collection() {
+        let toml = "[[collections]]\nname = \"books\"\npath = \"/b\"\nrecency_half_life_days = -2.0\n";
+        let cfg: Config = toml::from_str(toml).unwrap();
+        let err = format!("{:#}", cfg.validate().unwrap_err());
+        assert!(err.contains("collection `books`"), "{err}");
+        assert!(err.contains("recency_half_life_days"), "{err}");
     }
 
     /// v0.4.0 breaking change: the pre-query `auto_sync_budget_ms` is gone, and

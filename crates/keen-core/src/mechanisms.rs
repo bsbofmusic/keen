@@ -59,7 +59,10 @@ pub fn global(cfg: &Config) -> Vec<Mechanism> {
         layer: "default-on".into(),
         enabled: true,
         value: "sha256(provider|model|dims|text_hash)".into(),
-        note: "unchanged paragraphs are never re-embedded; identical text is shared across collections".into(),
+        note: "unchanged paragraphs are never re-embedded; within one collection, \
+               identical body text reuses the stored vector across documents. Each \
+               collection owns its own SQLite database, so nothing is shared between \
+               collections".into(),
     });
 
     out.push(Mechanism {
@@ -75,20 +78,39 @@ pub fn global(cfg: &Config) -> Vec<Mechanism> {
         layer: "default-on".into(),
         enabled: true,
         value: "[path]/[heading]/[date]/[src]".into(),
-        note: "zero-LLM contextual chunking; indexed by BM25 and embedded with the text".into(),
+        note: "zero-LLM contextual chunking; the header is prepended to the FTS5 body \
+               column only, so BM25 can match on path/heading/metadata. It is not part \
+               of the chunk text and never enters the embedding input".into(),
     });
 
+    // The strategy is per collection, so a single global claim would be a lie as
+    // soon as one collection differs. The window sizes are global (they are the
+    // same `ChunkOptions` default for every collection) but which of the two
+    // strategies runs is not. The parenthesised form keeps the per-collection
+    // list from running into the global sizes that follow it.
+    let chunking_strategy = if cfg.collections.is_empty() {
+        "strategy(window, the default)".to_string()
+    } else {
+        format!(
+            "strategy({})",
+            collection_values(cfg, |c| c.chunking.as_str().into())
+        )
+    };
     out.push(Mechanism {
         name: "chunking".into(),
         layer: "default-on".into(),
         enabled: true,
         value: format!(
-            "target={} chars, overlap={} chars, min={} chars, breakpoint-decay",
+            "{}, target={} chars, overlap={} chars, min={} chars",
+            chunking_strategy,
             crate::chunk::TARGET_CHARS,
             crate::chunk::OVERLAP_CHARS,
             crate::chunk::MIN_CHARS
         ),
-        note: "heading-weighted break points with squared-distance decay; code fences are never split".into(),
+        note: "`window` cuts at heading-weighted break points with squared-distance \
+               decay, preferring to avoid code fences (a fence longer than the target \
+               still has to take a low-scored break inside it); `markdown` splits along \
+               document structure instead".into(),
     });
 
     out.push(Mechanism {
@@ -248,7 +270,13 @@ pub fn global(cfg: &Config) -> Vec<Mechanism> {
         layer: "default-on".into(),
         enabled: sw.query_cache,
         value: if sw.query_cache {
-            format!("{} entries in <index_dir>/query_cache.db", cfg.search.query_cache_max_entries)
+            // The capacity the cache actually runs with, not the number typed in
+            // the config: below the floor the LRU policy cannot work, so the
+            // cache clamps.
+            format!(
+                "{} entries in <index_dir>/query_cache.db",
+                crate::qcache::effective_capacity(cfg.search.query_cache_max_entries)
+            )
         } else {
             "off".into()
         },
@@ -448,7 +476,13 @@ pub fn capabilities(cfg: &Config, index_dir: &std::path::Path) -> Vec<Capability
             Ok(()) => Capability {
                 name: "query_cache",
                 state: "on",
-                detail: format!("up to {} embeddings", cfg.search.query_cache_max_entries),
+                // Same clamp as the mechanism row: the operator asked for
+                // `query_cache_max_entries`, the cache runs with the effective
+                // capacity, and the report must show the number that governs.
+                detail: format!(
+                    "up to {} embeddings",
+                    crate::qcache::effective_capacity(cfg.search.query_cache_max_entries)
+                ),
             },
             Err(err) => Capability {
                 name: "query_cache",
@@ -560,5 +594,152 @@ recency_half_life_days = 0
             let m = ms.iter().find(|m| m.name == name).unwrap_or_else(|| panic!("missing {name}"));
             assert!(m.enabled, "{name} must default on");
         }
+    }
+
+    fn find<'a>(ms: &'a [Mechanism], name: &str) -> &'a Mechanism {
+        ms.iter()
+            .find(|m| m.name == name)
+            .unwrap_or_else(|| panic!("missing {name}"))
+    }
+
+    /// Strategies are per collection, so mixing them must show both instead of
+    /// picking one and describing it as the global truth.
+    #[test]
+    fn mixed_chunking_strategies_are_reported_per_collection() {
+        let cfg: Config = toml::from_str(
+            r#"
+[provider]
+kind = "none"
+
+[[collections]]
+name = "notes"
+path = "/n"
+
+[[collections]]
+name = "books"
+path = "/b"
+chunking = "markdown"
+"#,
+        )
+        .unwrap();
+        let ms = global(&cfg);
+        let m = find(&ms, "chunking");
+        assert!(m.value.contains("notes=window"), "{}", m.value);
+        assert!(m.value.contains("books=markdown"), "{}", m.value);
+        // The window sizes are global defaults and are still reported.
+        assert!(m.value.contains(&format!("target={}", crate::chunk::TARGET_CHARS)), "{}", m.value);
+        assert!(m.value.contains(&format!("overlap={}", crate::chunk::OVERLAP_CHARS)), "{}", m.value);
+        assert!(m.value.contains(&format!("min={}", crate::chunk::MIN_CHARS)), "{}", m.value);
+    }
+
+    /// With nothing configured there is no collection to describe, and the
+    /// default strategy is what will run, so that is what the row must say.
+    #[test]
+    fn chunking_reports_the_default_strategy_without_collections() {
+        let cfg: Config = toml::from_str("[provider]\nkind = \"none\"\n").unwrap();
+        let ms = global(&cfg);
+        assert!(find(&ms, "chunking").value.contains("window"), "{:?}", find(&ms, "chunking").value);
+    }
+
+    /// A pure-lexical install must not claim a vector-dependent mechanism is on.
+    #[test]
+    fn a_lexical_only_config_reports_the_vector_layer_as_off() {
+        let cfg: Config = toml::from_str("[provider]\nkind = \"none\"\n").unwrap();
+        let ms = global(&cfg);
+        assert!(!find(&ms, "vector_search").enabled);
+        assert!(!find(&ms, "query_embedding_cache").enabled);
+        assert_eq!(find(&ms, "query_embedding_cache").value, "off");
+        // BM25F still answers, so the local layer stays on.
+        assert!(find(&ms, "bm25f").enabled);
+        assert!(find(&ms, "convex_combination").enabled);
+        let caps = capabilities(&cfg, &temp_index_dir("lexical"));
+        let cache = caps.iter().find(|c| c.name == "query_cache").unwrap();
+        assert_eq!(cache.state, "off", "{cache:?}");
+        assert!(cache.detail.contains("no query embedding to cache"), "{}", cache.detail);
+    }
+
+    /// `auto_sync` spawns a process, so its switch must be reported as written
+    /// instead of being overridden by `full_blood` or defaulted to on.
+    #[test]
+    fn auto_sync_off_is_reported_as_off() {
+        let cfg: Config = toml::from_str(
+            "[provider]\nkind = \"none\"\n[search]\nauto_sync = false\n",
+        )
+        .unwrap();
+        let ms = global(&cfg);
+        assert!(!find(&ms, "auto_sync").enabled);
+        assert_eq!(find(&ms, "auto_sync").value, "off");
+    }
+
+    fn wired_cfg(extra: &str) -> Config {
+        toml::from_str(&format!(
+            r#"
+[provider]
+kind = "openai-compatible"
+base_url = "https://example.invalid/v1"
+model = "test-embed"
+native_dims = 8
+{extra}
+"#
+        ))
+        .unwrap()
+    }
+
+    fn temp_index_dir(name: &str) -> std::path::PathBuf {
+        // `QueryCache::check` only looks, so a path that never exists is enough
+        // and nothing is created on disk.
+        let dir = std::env::temp_dir().join(format!("keen-mech-{}-{name}", std::process::id()));
+        // Leftover state from an interrupted earlier run must not decide whether
+        // the cache "checks out"; the assertion is about the config, not the disk.
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// The cache clamps its capacity to a floor so the LRU policy stays
+    /// meaningful. Reporting the requested number would make `status` disagree
+    /// with the cache that is actually running.
+    #[test]
+    fn a_tiny_cache_budget_is_reported_at_its_effective_capacity() {
+        let cfg = wired_cfg("[search]\nquery_cache_max_entries = 4\n");
+        let ms = global(&cfg);
+        let m = find(&ms, "query_embedding_cache");
+        assert!(m.enabled, "the cache runs");
+        assert!(m.value.contains("16 entries"), "{}", m.value);
+        assert!(!m.value.contains("4 entries"), "{}", m.value);
+
+        let caps = capabilities(&cfg, &temp_index_dir("tiny-cache"));
+        let cap = caps.iter().find(|c| c.name == "query_cache").unwrap();
+        assert_eq!(cap.state, "on", "{cap:?}");
+        assert!(cap.detail.contains("up to 16 embeddings"), "{}", cap.detail);
+        assert!(!cap.detail.contains("up to 4 embeddings"), "{}", cap.detail);
+    }
+
+    /// Both the status page and the capability table used to describe behaviour
+    /// the engine does not have: breadcrumbs do not reach the embedder, and code
+    /// fences are not protected unconditionally. Guard the wording so the claim
+    /// cannot quietly come back.
+    #[test]
+    fn status_text_does_not_claim_behaviour_the_engine_lacks() {
+        let cfg = wired_cfg(
+            r#"
+[[collections]]
+name = "notes"
+path = "/n"
+"#,
+        );
+        let ms = global(&cfg);
+        let breadcrumb = find(&ms, "breadcrumb_header");
+        assert!(!breadcrumb.note.contains("embedded with the text"), "{}", breadcrumb.note);
+        assert!(breadcrumb.note.contains("FTS5"), "{}", breadcrumb.note);
+        assert!(breadcrumb.note.contains("not part"), "{}", breadcrumb.note);
+
+        let chunking = find(&ms, "chunking");
+        assert!(!chunking.note.contains("never split"), "{}", chunking.note);
+        assert!(chunking.note.contains("window"), "{}", chunking.note);
+        assert!(chunking.note.contains("markdown"), "{}", chunking.note);
+
+        let dedup = find(&ms, "content_addressed_dedup");
+        assert!(!dedup.note.contains("across collections"), "{}", dedup.note);
+        assert!(dedup.note.contains("collection"), "{}", dedup.note);
     }
 }

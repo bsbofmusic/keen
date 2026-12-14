@@ -10,9 +10,10 @@
 //!
 //! - the *pool* run switches off everything after scoring (adjacent dedup,
 //!   per-path quota, MMR, AutoCut, the relevance floor) and asks for every
-//!   fused candidate. Scoring and reranking are untouched, so it shows whether
-//!   either arm produced the file and the exact score the real run gave it
-//!   before pruning;
+//!   fused candidate in a single pass (`search_pool_no_sync`, which keeps all
+//!   fused hits regardless of the request limit). Scoring and reranking are
+//!   untouched, so it shows whether either arm produced the file and the exact
+//!   score the real run gave it before pruning;
 //! - the *real* run is the configured search and alone decides `found`;
 //! - the *uncut* run is the real one with AutoCut off, run only when the file
 //!   cleared the floor but was not returned, to tell AutoCut apart from
@@ -34,11 +35,6 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 use std::collections::HashSet;
 use std::path::Path;
-
-/// Hits the pool run asks for. When search reports more fused candidates than
-/// this, the pool run is repeated with the reported count, so it is never
-/// truncated.
-const POOL_LIMIT: usize = 1000;
 
 /// The note `Engine::search` emits when it returns nothing because only the
 /// vector arm answered and its best match fell in the `low` off-topic band.
@@ -190,15 +186,11 @@ pub fn analyze(cfg: &Config, index_dir: &Path, req: &MissRequest<'_>) -> Result<
     pool_cfg.search.mmr_lambda = 1.0;
     let pool_engine = Engine::new(&pool_cfg, index_dir.to_path_buf());
     let search_pool = |ops: Option<&Operators>| {
-        let mut request = search_request(req, &names, POOL_LIMIT, 0.0);
-        let pool = pool_engine.search_no_sync(&request, ops)?;
-        let fused = pool.routing.as_ref().map_or(0, |r| r.candidates);
-        if fused > POOL_LIMIT && fused > pool.hits.len() {
-            request.limit = fused;
-            pool_engine.search_no_sync(&request, ops)
-        } else {
-            Ok(pool)
-        }
+        // One pool search keeps every fused candidate (`search_pool_no_sync`),
+        // so a large candidate count is answered in a single pass instead of a
+        // second run with a raised limit.
+        let request = search_request(req, &names, 1, 0.0);
+        pool_engine.search_pool_no_sync(&request, ops)
     };
     let pool = search_pool(ops.as_ref())?;
 
@@ -956,5 +948,113 @@ include_by_default = true
         .unwrap_err();
         assert!(format!("{err:#}").contains("unterminated quote"), "{err:#}");
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn analyze_agrees_with_search_on_found_exclusions_and_rerank() {
+        // A reranker is configured and enabled, so both the real run and the pool
+        // run must see the same reranked order; `search_pool_no_sync` keeps every
+        // fused candidate rather than truncating to the request limit.
+        let (rerank_url, _calls) = rerank_stub();
+        let (root, idx, vault) = build("agree-rerank");
+        let cfg = config(
+            &vault,
+            &format!("[reranker]\nenabled = true\nbase_url = \"{rerank_url}\"\nmodel = \"mock-rerank\"\n"),
+        );
+
+        // `found` agrees with a plain configured search for every file.
+        for path in ["a.md", "b.md", "m1.md", "m2.md", "m3.md", "m4.md", "nope.md"] {
+            let r = miss_with_query(&cfg, &idx, QUERY, path, None);
+            assert_eq!(r.found, search_returns(&cfg, &idx, path, None), "{path}: {r:#?}");
+            assert_eq!(r.found, r.dropped_at.is_none(), "{path}: {r:#?}");
+        }
+
+        // The exclusion verdict is unchanged with a reranker in play.
+        let r = miss_with_query(&cfg, &idx, "现金流 -draft", "a.md", None);
+        assert_eq!(r.dropped_at.as_deref(), Some("query_exclusion"), "{r:#?}");
+
+        // The pool run returns every fused candidate in one pass, well past the
+        // limit of 1 the miss request carries.
+        let names = Engine::new(&cfg, idx.clone())
+            .resolve_collections(&[])
+            .unwrap();
+        let mut pool_cfg = materialize_switches(&cfg, &crate::switches::Switches::resolve(&cfg, None, crate::switches::Mode::Hybrid));
+        pool_cfg.search.autocut_enabled = false;
+        pool_cfg.search.per_document_quota = false;
+        pool_cfg.search.max_per_path = 0;
+        pool_cfg.search.dedup_adjacent = false;
+        pool_cfg.search.mmr = false;
+        let pool = Engine::new(&pool_cfg, idx.clone())
+            .search_pool_no_sync(&search_request(
+                &MissRequest { query: QUERY, target_path: "a.md", collections: Vec::new(), filter: None },
+                &names,
+                1,
+                0.0,
+            ), None)
+            .unwrap();
+        assert!(
+            pool.hits.len() > 1,
+            "the pool keeps every fused candidate, not just req.limit=1: {}",
+            pool.hits.len()
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// `analyze` with an explicit query, mirroring the [`miss`] helper.
+    fn miss_with_query(cfg: &Config, idx: &Path, query: &str, path: &str, filter: Option<&str>) -> MissReport {
+        analyze(
+            cfg,
+            idx,
+            &MissRequest {
+                query,
+                target_path: path,
+                collections: Vec::new(),
+                filter: filter.map(String::from),
+            },
+        )
+        .unwrap()
+    }
+
+    /// A minimal reranker stub that scores every document 0.9.
+    fn rerank_stub() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(v) = line.trim().to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; len];
+                let _ = reader.read_exact(&mut body);
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let req: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let n = req["documents"].as_array().map(|a| a.len()).unwrap_or(0);
+                let results: Vec<serde_json::Value> = (0..n)
+                    .map(|i| serde_json::json!({ "index": i, "relevance_score": 0.9 }))
+                    .collect();
+                let out = serde_json::json!({ "results": results }).to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    out.len(),
+                    out
+                );
+            }
+        });
+        (url, calls)
     }
 }

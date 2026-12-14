@@ -7,14 +7,11 @@
 use anyhow::{anyhow, bail, Context, Result};
 use keen_core::config::Config;
 use keen_core::model::CollectionStats;
+pub use keen_core::search::{MAX_CONTEXT_CHUNKS, MAX_LIMIT};
 use keen_core::search::{Engine, MAX_LEX_HINT_BYTES, MAX_LEX_HINTS, MAX_QUERY_BYTES};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-/// Largest `limit` a search may ask for.
-pub const MAX_LIMIT: usize = 50;
-/// Largest `context_chunks` a search may ask for.
-pub const MAX_CONTEXT_CHUNKS: usize = 3;
 /// Most distinct chunk ids one `get` may fetch.
 pub const MAX_GET_IDS: usize = 50;
 /// Largest line window one `get` may return.
@@ -226,14 +223,28 @@ pub fn doctor_checks(cfg: &Config, index_dir: &Path) -> Vec<Value> {
         format!("large_wals=[{}]", items.join(", "))
     });
     let mut diag_detail = if !diag_degraded {
-        format!(
-            "clean (log_bytes={}, 24h: requested={} running={} error={} slow={})",
-            summary.log_bytes,
-            summary.counts_24h.index_refresh_requested,
-            summary.counts_24h.index_refresh_running,
-            summary.counts_24h.index_refresh_error,
-            summary.counts_24h.slow_search,
-        )
+        if summary.counts_24h_truncated {
+            // The 24h window is only partially covered: counts are lower bounds.
+            format!(
+                "clean (log_bytes={}, tail_scanned={} [lower bound], 24h: requested>={} running>={} error>={} slow>={})",
+                summary.log_bytes,
+                summary.tail_bytes_scanned,
+                summary.counts_24h.index_refresh_requested,
+                summary.counts_24h.index_refresh_running,
+                summary.counts_24h.index_refresh_error,
+                summary.counts_24h.slow_search,
+            )
+        } else {
+            format!(
+                "clean (log_bytes={}, tail_scanned={}, 24h: requested={} running={} error={} slow={})",
+                summary.log_bytes,
+                summary.tail_bytes_scanned,
+                summary.counts_24h.index_refresh_requested,
+                summary.counts_24h.index_refresh_running,
+                summary.counts_24h.index_refresh_error,
+                summary.counts_24h.slow_search,
+            )
+        }
     } else {
         let mut fix_names: Vec<&str> = Vec::new();
         let items: Vec<String> = summary
@@ -253,6 +264,12 @@ pub fn doctor_checks(cfg: &Config, index_dir: &Path) -> Vec<Value> {
         };
         format!("lagging=[{}]; {cmd}", items.join(", "))
     };
+    if diag_degraded && summary.counts_24h_truncated {
+        diag_detail.push_str(&format!(
+            "; 24h counts are lower bounds over last {}B",
+            summary.tail_bytes_scanned
+        ));
+    }
     if let Some(advisory) = large_wal_advisory {
         diag_detail.push_str(&format!("; {advisory}"));
     }
@@ -263,6 +280,8 @@ pub fn doctor_checks(cfg: &Config, index_dir: &Path) -> Vec<Value> {
         "detail": diag_detail,
         "log_path": summary.log_path,
         "log_bytes": summary.log_bytes,
+        "tail_bytes_scanned": summary.tail_bytes_scanned,
+        "counts_24h_truncated": summary.counts_24h_truncated,
         "counts_24h": summary.counts_24h,
         "lagging_collections": summary.lagging_collections,
         "large_wals": summary.large_wals,
@@ -1038,5 +1057,63 @@ mod tests {
         let (verdict, failed, degraded) = doctor_verdict(checks, None);
         assert_eq!((failed, degraded), (0, 0));
         assert_eq!(verdict["status"], "ok", "{verdict}");
+    }
+
+    #[test]
+    fn doctor_checks_reports_tail_coverage_for_small_and_oversized_logs() {
+        // Small log: full coverage, no truncation, plain `=` counts.
+        let small = fixture("tail-small", &[("a.md", "# A\n\nhello world\n")], false);
+        index(&small);
+        keen_core::diaglog::record(
+            &small.index_dir,
+            keen_core::diaglog::LogEvent::new("warn", "slow_search")
+                .with_collection("wiki"),
+        );
+        let checks = doctor_checks(&small.cfg, &small.index_dir);
+        let diag = checks
+            .iter()
+            .find(|c| c["component"] == "diagnostics")
+            .unwrap();
+        let small_bytes = diag["log_bytes"].as_u64().unwrap();
+        assert!(small_bytes > 0 && small_bytes < keen_core::diaglog::TAIL_READ_BYTES, "{diag}");
+        assert_eq!(diag["tail_bytes_scanned"].as_u64().unwrap(), small_bytes, "{diag}");
+        assert_eq!(diag["counts_24h_truncated"], false, "{diag}");
+        let small_detail = diag["detail"].as_str().unwrap();
+        assert!(small_detail.contains(&format!("tail_scanned={small_bytes},")), "{small_detail}");
+        assert!(!small_detail.contains("[lower bound]"), "{small_detail}");
+
+        // Oversized log: 800 events blow past 64 KiB -> tail capped, lower bound.
+        let big = fixture("tail-big", &[("a.md", "# A\n\nhello world\n")], false);
+        index(&big);
+        for i in 0..800 {
+            keen_core::diaglog::record(
+                &big.index_dir,
+                keen_core::diaglog::LogEvent::new("warn", "slow_search")
+                    .with_collection("wiki")
+                    .with_detail(format!("event-{i:04}-{}", "x".repeat(120))),
+            );
+        }
+        let checks = doctor_checks(&big.cfg, &big.index_dir);
+        let diag = checks
+            .iter()
+            .find(|c| c["component"] == "diagnostics")
+            .unwrap();
+        let big_bytes = diag["log_bytes"].as_u64().unwrap();
+        assert!(big_bytes > keen_core::diaglog::TAIL_READ_BYTES, "{diag}");
+        assert_eq!(
+            diag["tail_bytes_scanned"].as_u64().unwrap(),
+            keen_core::diaglog::TAIL_READ_BYTES,
+            "{diag}"
+        );
+        assert_eq!(diag["counts_24h_truncated"], true, "{diag}");
+        let big_detail = diag["detail"].as_str().unwrap();
+        assert!(
+            big_detail.contains(&format!(
+                "tail_scanned={} [lower bound]",
+                keen_core::diaglog::TAIL_READ_BYTES
+            )),
+            "{big_detail}"
+        );
+        assert!(big_detail.contains("requested>="), "{big_detail}");
     }
 }

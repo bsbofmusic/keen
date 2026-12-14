@@ -3,10 +3,7 @@ name = "keen-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-
-[features]
-default = []
-mock-embeddings = []
+rust-version.workspace = true
 
 [dependencies]
 anyhow.workspace = true

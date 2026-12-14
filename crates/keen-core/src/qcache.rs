@@ -19,6 +19,23 @@ use rusqlite::{params, Connection};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
+/// Smallest capacity the cache will run with.
+///
+/// The LRU policy only bumps `last_used` once the table is at least half full
+/// (`max_entries / 2`). Below 16 that window is a couple of rows, so the
+/// "half full" trigger would fire on nearly every hit and the tick churn would
+/// dominate the cost of a lookup. Clamping the floor keeps the policy
+/// meaningful; it is also why an operator asking for a tiny cache still gets a
+/// usable one.
+pub const MIN_CAPACITY: usize = 16;
+
+/// The capacity a cache actually runs with: the requested value, but never
+/// below [`MIN_CAPACITY`]. Exposed so callers and tests can see the real bound
+/// instead of re-deriving the clamp.
+pub fn effective_capacity(max_entries: usize) -> usize {
+    max_entries.max(MIN_CAPACITY)
+}
+
 /// Cache key: everything that changes the meaning of a query vector.
 ///
 /// `instruction` is the *effective* query-instruction template (`None` when the
@@ -97,7 +114,7 @@ impl QueryCache {
                  PRAGMA user_version = 1;",
             )?;
         }
-        Ok(Self { conn, max_entries: max_entries.max(16) })
+        Ok(Self { conn, max_entries: effective_capacity(max_entries) })
     }
 
     /// Whether the cache could be used, without creating or changing anything:
@@ -137,7 +154,12 @@ impl QueryCache {
             return None;
         }
         if let Ok((count, max_tick)) = self.conn.query_row(
-            "SELECT COUNT(*), COALESCE(MAX(last_used), 0) FROM query_cache",
+            // The count is a scalar subquery so it does not couple the outer
+            // aggregate; the outer `MAX(last_used)` is then served by
+            // `idx_qc_last_used` as a covering index-max scan (`SEARCH ...
+            // USING COVERING INDEX`), never a row-by-row walk. See
+            // `max_last_used_uses_the_index` below.
+            "SELECT (SELECT COUNT(*) FROM query_cache), COALESCE(MAX(last_used), 0) FROM query_cache",
             [],
             |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
         ) {
@@ -345,6 +367,95 @@ mod tests {
             .unwrap();
         assert_eq!(hits_after, hits_before, "below half capacity must not bump hits");
         assert_eq!(last_after, last_before, "below half capacity must not bump last_used");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    fn row_stats(c: &QueryCache, k: &str) -> (i64, i64) {
+        c.conn
+            .query_row("SELECT hits, last_used FROM query_cache WHERE k = ?1", [k], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn effective_capacity_has_a_sixteen_floor() {
+        for requested in [0usize, 1, 15] {
+            assert_eq!(effective_capacity(requested), MIN_CAPACITY);
+        }
+        assert_eq!(MIN_CAPACITY, 16);
+        for requested in [16usize, 64, 1024] {
+            assert_eq!(effective_capacity(requested), requested);
+        }
+        // `open` must store the effective value, not the requested one.
+        let p = tmp("effcap-low");
+        let low = QueryCache::open(&p, 1).unwrap();
+        assert_eq!(low.max_entries, MIN_CAPACITY, "open must clamp a tiny budget up to the floor");
+        let _ = std::fs::remove_file(&p);
+        let p = tmp("effcap-high");
+        let high = QueryCache::open(&p, 64).unwrap();
+        assert_eq!(high.max_entries, 64, "open must honour a budget above the floor");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn empty_cache_misses_without_writing_anything() {
+        let p = tmp("empty");
+        let c = QueryCache::open(&p, 16).unwrap();
+        assert!(c.is_empty());
+        assert!(c.get("absent", 0).is_none(), "empty cache must miss");
+        assert!(c.is_empty(), "a miss must not write a row");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn hit_tracking_needs_both_half_full_and_age() {
+        let p = tmp("aged");
+        let c = QueryCache::open(&p, 16).unwrap();
+        // Half-full threshold for capacity 16 is 8 rows.
+        let k = key("p", "http://x/v1/embeddings", "m", 4, None, "q0");
+        c.put(&k, 4, &[1.0; 4]).unwrap();
+        let (h0, l0) = row_stats(&c, &k);
+        assert!(c.get(&k, 4).is_some());
+        assert_eq!(row_stats(&c, &k), (h0, l0), "below half capacity: no hit/age bump");
+
+        // Fill up to the half-full threshold. `q0` was written first, so its
+        // last_used sits far enough behind the max for the age gate to open.
+        for i in 1..8 {
+            c.put(&key("p", "http://x/v1/embeddings", "m", 4, None, &format!("q{i}")), 4, &[i as f32; 4]).unwrap();
+        }
+        assert_eq!(c.len(), 8, "at half capacity");
+        let (h0, l0) = row_stats(&c, &k);
+        assert!(c.get(&k, 4).is_some());
+        let (h1, l1) = row_stats(&c, &k);
+        assert_eq!(h1, h0 + 1, "half full + aged: hits must advance");
+        assert!(l1 > l0, "half full + aged: last_used must advance");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn max_last_used_uses_the_index() {
+        let p = tmp("plan");
+        let c = QueryCache::open(&p, 16).unwrap();
+        // Populate so the planner reasons about a non-trivial table.
+        for i in 0..32 {
+            c.put(&key("p", "http://x/v1/embeddings", "m", 4, None, &format!("q{i}")), 4, &[i as f32; 4]).unwrap();
+        }
+        let mut stmt = c
+            .conn
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT (SELECT COUNT(*) FROM query_cache), COALESCE(MAX(last_used), 0) FROM query_cache",
+            )
+            .unwrap();
+        let plan: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert!(
+            plan.iter().any(|d| d.contains("idx_qc_last_used")),
+            "the scalar-subquery form must let SQLite serve MAX(last_used) from the index; plan = {plan:?}"
+        );
         let _ = std::fs::remove_file(&p);
     }
 }
