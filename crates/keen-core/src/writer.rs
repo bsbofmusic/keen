@@ -7,7 +7,7 @@
 //!   2. Vectors are keyed by content, not by chunk id. Re-flowing a note must
 //!      not invalidate the embeddings of paragraphs that did not change.
 
-use crate::chunk::{breadcrumb, chunk_body_for, ChunkOptions};
+use crate::chunk::{breadcrumb, chunk_body_with_links, ChunkOptions};
 use crate::model::{Chunk, Doc};
 use crate::parse::{parse_document, sha256_hex};
 use crate::scan::ScanOptions;
@@ -97,9 +97,6 @@ pub struct IndexPlan<'a> {
 /// Embedding work, deliberately executed outside any transaction.
 pub struct EmbedPass<'a> {
     pub embedder: &'a crate::provider::Embedder,
-    /// Storage dimension (after optional MRL truncation).
-    pub dims: usize,
-    pub quant: &'a str,
     /// Number of batches in flight at once.
     pub concurrency: usize,
     /// Spend guard: when more chunks than this are waiting for a vector, the
@@ -130,6 +127,11 @@ pub struct EmbedPass<'a> {
 /// counting. Chunk text, boundaries and lines are unchanged, so only
 /// `chunks.heading` and the FTS rows are rewritten and no vector is re-embedded.
 pub const FORMAT_REV: &str = "3";
+
+/// `meta` key recording the chunking strategy the whole collection was last
+/// fully cut with. Absent means "built before strategies existed", i.e. the
+/// historical default `Window`.
+pub const CHUNK_STRATEGY_META: &str = "chunk_strategy";
 
 /// Largest Markdown file the indexer reads. A note this size is an export or a
 /// log, not a note; reading it whole (plus per-character offsets for chunking)
@@ -267,7 +269,10 @@ pub fn read_doc_bounded(path: &Path, max_bytes: u64) -> Result<(String, FileStam
 /// the profile metadata keys. Returns `(conn, format_changed)`.
 fn prepare_db(plan: &IndexPlan<'_>) -> Result<(Connection, bool)> {
     let conn = open_rw(plan.db_path, plan.dims, plan.quant)?;
-    let format_changed = get_meta(&conn, "format_rev").as_deref() != Some(FORMAT_REV);
+    let stored_strategy = get_meta(&conn, CHUNK_STRATEGY_META);
+    let format_changed = get_meta(&conn, "format_rev").as_deref() != Some(FORMAT_REV)
+        || stored_strategy.as_deref().unwrap_or(crate::chunk::Strategy::Window.as_str())
+            != plan.chunk.strategy.as_str();
 
     let want_profile = profile_hash(plan.provider_id, plan.model_id, plan.dims, plan.quant);
     if let Some(existing) = get_meta(&conn, "profile_hash") {
@@ -612,9 +617,10 @@ pub fn index_paths(
         upsert_meta(&conn, "built_at", &now_iso())?;
     }
 
-    finalize_links(&conn, &mut report)?;
+    finalize_links(&conn, &mut report, Some(plan.vault_root))?;
     if fresh_db {
         upsert_meta(&conn, "format_rev", FORMAT_REV)?;
+        upsert_meta(&conn, CHUNK_STRATEGY_META, plan.chunk.strategy.as_str())?;
     }
     refresh_cached_stats(&conn)?;
     let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
@@ -1091,8 +1097,9 @@ fn run_prescan_plan(
         upsert_meta(conn, "built_at", &now_iso())?;
     }
 
-    finalize_links(conn, &mut report)?;
+    finalize_links(conn, &mut report, Some(plan.vault_root))?;
     upsert_meta(conn, "format_rev", FORMAT_REV)?;
+    upsert_meta(conn, CHUNK_STRATEGY_META, plan.chunk.strategy.as_str())?;
     if report.indexed + report.updated + report.removed + report.embedded > 0
         || read_cached_stats(conn).is_none()
     {
@@ -1104,7 +1111,11 @@ fn run_prescan_plan(
 
 /// Resolve the backlink edge table once per run when anything changed or the
 /// index predates `links_rev`. Idle runs keep their existing edges in O(1).
-fn finalize_links(conn: &Connection, report: &mut IndexReport) -> Result<()> {
+///
+/// On a `links_rev` upgrade the source documents are still on disk, so backfill
+/// re-reads their real wikilinks (code fences excluded) rather than trusting the
+/// reconstructed chunk text — without touching a single vector.
+fn finalize_links(conn: &Connection, report: &mut IndexReport, vault_root: Option<&Path>) -> Result<()> {
     let links_meta = get_meta(conn, crate::backlink::LINKS_META);
     let needs_links = report.indexed + report.updated + report.removed > 0
         || links_meta.as_deref() != Some(crate::backlink::LINKS_REV);
@@ -1112,7 +1123,7 @@ fn finalize_links(conn: &Connection, report: &mut IndexReport) -> Result<()> {
         report.links_resolved = crate::backlink::count_links(conn);
         return Ok(());
     }
-    let res = crate::backlink::backfill_targets_if_needed(conn).and_then(|_| {
+    let res = crate::backlink::backfill_targets_if_needed_from_vault(conn, vault_root).and_then(|_| {
         upsert_meta(conn, crate::backlink::LINKS_META, crate::backlink::LINKS_DIRTY)?;
         crate::backlink::rebuild_links(conn)
     });
@@ -1149,7 +1160,7 @@ fn write_document(
     rebuild_fts: bool,
     force: bool,
 ) -> Result<(usize, usize)> {
-    let mut chunks = chunk_body_for(&doc.path, &doc.body, *chunk_opts);
+    let (mut chunks, wikilinks) = chunk_body_with_links(&doc.path, &doc.body, *chunk_opts);
     // Chunk offsets are body-relative; shift them into file coordinates so a
     // reported `line_start` can actually be opened at that line.
     let shift = doc.body_first_line.saturating_sub(1);
@@ -1303,7 +1314,7 @@ fn write_document(
         }
 
         let vhash = vector_hash(plan, &chunk.text_hash);
-        let rowid = insert_chunk(&tx, doc, chunk, &meta_json, &tags)?;
+        let rowid = insert_chunk(&tx, doc, chunk, &meta_json)?;
         insert_fts(&tx, rowid, doc, chunk, &tags)?;
         tx.execute(
             "INSERT OR REPLACE INTO vectors(rowid, chunk_id, vhash) VALUES(?1, ?2, ?3)",
@@ -1323,16 +1334,11 @@ fn write_document(
         }
     }
 
-    // Link edges are derived from text the writer already holds, so recording
-    // them costs no provider call and invalidates no vector. Only the raw targets
-    // are stored here; resolving them needs the full document set and happens
-    // once per index run (`rebuild_links`).
-    let mut body = String::with_capacity(doc.body.len());
-    for chunk in &chunks {
-        body.push_str(&chunk.text);
-        body.push('\n');
-    }
-    crate::backlink::write_document_targets(&tx, &doc.path, &body, &meta_json)?;
+    // Link edges are derived from the source body the chunker already parsed, so
+    // recording them costs no provider call and invalidates no vector. Only the
+    // raw targets are stored here; resolving them needs the full document set
+    // and happens once per index run (`rebuild_links`).
+    crate::backlink::write_document_targets_with_wikilinks(&tx, &doc.path, &wikilinks, &meta_json)?;
 
     clear_cached_stats(&tx)?;
     tx.commit()?;
@@ -1553,7 +1559,6 @@ fn insert_chunk(
     doc: &Doc,
     chunk: &Chunk,
     meta_json: &str,
-    _tags: &str,
 ) -> Result<i64> {
     conn.execute(
         "INSERT INTO chunks(chunk_id, path, seq, line_start, line_end, heading, meta_json, text, text_hash)
@@ -1661,15 +1666,11 @@ fn delete_document(conn: &Connection, path: &str) -> Result<()> {
     delete_chunk_rows(&tx, path)?;
     tx.execute("UPDATE docs SET active = 0 WHERE path = ?1", [path])?;
     // A retired note must not keep emitting edges: its outbound links were
-    // evidence about the corpus, and the note is no longer part of it. Before
-    // link extraction ever ran the table does not exist, and there is nothing
-    // to clean up — that is the only case where the delete may fail.
-    if let Err(e) = tx.execute("DELETE FROM link_targets WHERE src_path = ?1", [path]) {
-        if !e.to_string().contains("no such table") {
-            return Err(anyhow::Error::new(e))
-                .with_context(|| format!("delete link targets of {path}"));
-        }
-    }
+    // evidence about the corpus, and the note is no longer part of it. The
+    // `link_targets` table already exists (created by `init_schema`), so the
+    // delete can no longer fail with a missing table.
+    tx.execute("DELETE FROM link_targets WHERE src_path = ?1", [path])
+        .with_context(|| format!("delete link targets of {path}"))?;
     clear_cached_stats(&tx)?;
     tx.commit()?;
     Ok(())
@@ -1893,7 +1894,6 @@ mod tests {
                 target_chars: 60,
                 overlap_chars: 0,
                 min_chars: 10,
-                breadcrumbs: true,
                 ..ChunkOptions::default()
             },
             dims: 8,
@@ -1969,6 +1969,365 @@ mod tests {
     }
 }
 
+/// Regressions for chunk-strategy awareness in the derived-format decision, and
+/// for the single-pass title + wikilink extraction with source-document backfill.
+#[cfg(test)]
+mod strategy_and_links_tests {
+    use super::*;
+    use crate::schema::open_rw;
+    use crate::testutil::start_stub;
+    use std::fs;
+
+    fn root(name: &str) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("keen-w-strat-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    /// A document with many real headings and paragraphs, so `Window` and
+    /// `Markdown` cut it into genuinely different chunk sequences.
+    fn multichapter(title: &str) -> String {
+        let mut s = format!("# {title}\n\n开篇段落说明这份多章节文档的用途与背景。\n\n");
+        for i in 0..12 {
+            s.push_str(&format!(
+                "## 章节{i}\n\n第{i}节的正文内容，讨论现金流、沉没成本与检索底座的分层设计，\
+                 口径和账期要一起看，不能只看余额。\n\n\
+                 - 第{i}项要点甲\n- 第{i}项要点乙\n\n"
+            ));
+        }
+        s
+    }
+
+    fn snap(db: &Path) -> Vec<(i64, i64, i64, String, String)> {
+        let conn = crate::schema::open_ro(db).unwrap();
+        let mut st = conn
+            .prepare("SELECT seq, line_start, line_end, chunk_id, text FROM chunks ORDER BY seq")
+            .unwrap();
+        let rows = st
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap();
+        rows.map(|r| r.unwrap()).collect()
+    }
+
+    fn vec_blob_of(db: &Path, chunk_id: &str) -> Vec<u8> {
+        let conn = crate::schema::open_ro(db).unwrap();
+        let rowid: i64 = conn
+            .query_row("SELECT id FROM chunks WHERE chunk_id = ?1", [chunk_id], |r| r.get(0))
+            .unwrap();
+        conn.query_row("SELECT embedding FROM vec WHERE rowid = ?1", [rowid], |r| {
+            r.get::<_, Vec<u8>>(0)
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn switching_chunk_strategy_rechunks_to_match_fresh_db_and_reuses_vectors() {
+        let (url, log) = start_stub();
+        let cfg: crate::config::Config = toml::from_str(&format!(
+            "[provider]\nkind = \"openai-compatible\"\nbase_url = \"{url}\"\nmodel = \"mock-embed\"\nnative_dims = 8\nbatch_size = 16\n"
+        ))
+        .unwrap();
+        let embedder = crate::provider::Embedder::from_config(&cfg).unwrap().unwrap();
+
+        let base = root("switch");
+        let vault = base.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        let body = multichapter("多章节");
+        fs::write(vault.join("alpha.md"), &body).unwrap();
+        // A short note chunks identically under both strategies, so switching
+        // must reuse its vector blob verbatim without sending it again.
+        fs::write(vault.join("short.md"), "# 短文\n\n短文内容在两种分块策略下完全一致。\n").unwrap();
+
+        let run = |db: &Path, strategy: crate::chunk::Strategy| {
+            let plan = IndexPlan {
+                vault_root: &vault,
+                db_path: db,
+                collection: "c",
+                scan: ScanOptions::default(),
+                chunk: ChunkOptions { strategy, ..ChunkOptions::default() },
+                dims: 8,
+                quant: "int8",
+                provider_id: embedder.provider_id(),
+                model_id: embedder.model_id(),
+                embed: Some(EmbedPass { embedder: &embedder, concurrency: 1, max_pending: 0 }),
+            };
+            index_collection(&plan, IndexMode::Manual).unwrap()
+        };
+
+        // 1. Build the collection under `Window` (embedding every chunk).
+        let db_w = base.join("w.sqlite");
+        let r = run(&db_w, crate::chunk::Strategy::Window);
+        assert_eq!(r.errors, 0, "{:?}", r.first_error);
+        let sent_window = log.lock().unwrap().len();
+        let window_snap = snap(&db_w);
+        let window_blobs: HashMap<String, Vec<u8>> = window_snap
+            .iter()
+            .map(|(_, _, _, cid, _)| (cid.clone(), vec_blob_of(&db_w, cid)))
+            .collect();
+
+        // 2. Switch the SAME db to `Markdown`: a full rescan re-chunks everything,
+        //    and unchanged chunk text reuses its vector blob verbatim.
+        log.lock().unwrap().clear();
+        let r = run(&db_w, crate::chunk::Strategy::Markdown);
+        assert_eq!(r.errors, 0, "{:?}", r.first_error);
+        let switched = snap(&db_w);
+
+        // 3. A brand-new db built directly under `Markdown`.
+        let db_m = base.join("m.sqlite");
+        let r_fresh = run(&db_m, crate::chunk::Strategy::Markdown);
+        assert_eq!(r_fresh.errors, 0, "{:?}", r_fresh.first_error);
+        let fresh = snap(&db_m);
+
+        // Every `(seq, line_start, line_end, chunk_id, text)` must match exactly.
+        assert_eq!(switched, fresh, "a strategy switch must reproduce a fresh Markdown index");
+        assert_ne!(switched, window_snap, "Window and Markdown must produce different chunks for multichapter");
+        assert!(!switched.is_empty());
+
+        // The short note kept its exact chunk_id and text, so its vector blob
+        // must be reused verbatim and never re-sent to the embedding provider.
+        let mut reused_checked = 0usize;
+        for (_, _, _, cid, _) in &switched {
+            if let Some(before) = window_blobs.get(cid) {
+                assert_eq!(
+                    vec_blob_of(&db_w, cid),
+                    *before,
+                    "chunk {cid} kept its text, so its vector blob must be unchanged"
+                );
+                reused_checked += 1;
+            }
+        }
+        assert!(reused_checked >= 1, "at least short.md must reuse its vector verbatim");
+        assert!(r.chunks_reused >= reused_checked, "report must count reused chunks: {r:?}");
+        assert!(
+            r.embedded < switched.len(),
+            "reused chunks must not be re-embedded: embedded={} total={}",
+            r.embedded,
+            switched.len()
+        );
+        assert!(sent_window > 0, "the initial Window build must have embedded something");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn legacy_db_without_chunk_strategy_defaults_to_window_and_stays_unchanged() {
+        let base = root("legacy");
+        let vault = base.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        fs::write(vault.join("a.md"), multichapter("旧库")).unwrap();
+        let db = base.join("c.sqlite");
+        let mk = |strategy: crate::chunk::Strategy| IndexPlan {
+            vault_root: &vault,
+            db_path: &db,
+            collection: "c",
+            scan: ScanOptions::default(),
+            chunk: ChunkOptions { strategy, ..ChunkOptions::default() },
+            dims: 8,
+            quant: "int8",
+            provider_id: "none",
+            model_id: "",
+            embed: None,
+        };
+
+        // Build; then simulate a legacy index: keep `format_rev` correct (so only
+        // the missing `chunk_strategy` key is under test) and DELETE that key.
+        index_collection(&mk(crate::chunk::Strategy::Window), IndexMode::Manual).unwrap();
+        let before = snap(&db);
+        {
+            let conn = open_rw(&db, 8, "int8").unwrap();
+            conn.execute("DELETE FROM meta WHERE k = ?1", [CHUNK_STRATEGY_META]).unwrap();
+            assert!(get_meta(&conn, CHUNK_STRATEGY_META).is_none());
+        }
+
+        // Default `Window` on a legacy (strategy-less) db must be a no-op: no
+        // re-chunk, no re-embed, zero bytes re-read.
+        let r = index_collection(&mk(crate::chunk::Strategy::Window), IndexMode::Manual).unwrap();
+        assert_eq!(r.errors, 0, "{:?}", r.first_error);
+        assert_eq!(r.unchanged, 1, "legacy default-Window db must be recognised as unchanged: {r:?}");
+        assert_eq!(r.indexed + r.updated, 0, "{r:?}");
+        assert_eq!(snap(&db), before, "no chunk may move on a zero-diff legacy run");
+
+        // Switching that same legacy db to `Markdown` now forces the rescan.
+        let r = index_collection(&mk(crate::chunk::Strategy::Markdown), IndexMode::Manual).unwrap();
+        assert_eq!(r.errors, 0, "{:?}", r.first_error);
+        assert!(r.updated >= 1, "a real strategy change must rebuild: {r:?}");
+        let conn = crate::schema::open_ro(&db).unwrap();
+        assert_eq!(
+            get_meta(&conn, CHUNK_STRATEGY_META).as_deref(),
+            Some(crate::chunk::Strategy::Markdown.as_str())
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn index_paths_single_file_refresh_never_pins_chunk_strategy() {
+        let base = root("paths");
+        let vault = base.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        fs::write(vault.join("a.md"), multichapter("单文件A")).unwrap();
+        fs::write(vault.join("b.md"), multichapter("单文件B")).unwrap();
+        let db = base.join("c.sqlite");
+        let mk = |strategy: crate::chunk::Strategy| IndexPlan {
+            vault_root: &vault,
+            db_path: &db,
+            collection: "c",
+            scan: ScanOptions::default(),
+            chunk: ChunkOptions { strategy, ..ChunkOptions::default() },
+            dims: 8,
+            quant: "int8",
+            provider_id: "none",
+            model_id: "",
+            embed: None,
+        };
+
+        // Fresh db via `--path`: it MUST stamp both keys so repeat calls are incremental.
+        index_paths(&mk(crate::chunk::Strategy::Window), &["a.md".into()], false).unwrap();
+        {
+            let conn = crate::schema::open_ro(&db).unwrap();
+            assert_eq!(get_meta(&conn, "format_rev").as_deref(), Some(FORMAT_REV));
+            assert_eq!(
+                get_meta(&conn, CHUNK_STRATEGY_META).as_deref(),
+                Some(crate::chunk::Strategy::Window.as_str()),
+                "a fresh db still records its strategy"
+            );
+        }
+
+        // Now simulate a legacy collection: drop the strategy key but keep the
+        // (correct) format_rev, and do a NON-fresh single-file refresh of b.md.
+        {
+            let conn = open_rw(&db, 8, "int8").unwrap();
+            conn.execute("DELETE FROM meta WHERE k = ?1", [CHUNK_STRATEGY_META]).unwrap();
+        }
+        index_paths(&mk(crate::chunk::Strategy::Window), &["b.md".into()], false).unwrap();
+        {
+            let conn = crate::schema::open_ro(&db).unwrap();
+            assert!(
+                get_meta(&conn, CHUNK_STRATEGY_META).is_none(),
+                "a non-fresh single-file refresh must NOT decide the whole collection's strategy"
+            );
+        }
+
+        // Only a complete scan (`index_collection`) may confirm the strategy.
+        index_collection(&mk(crate::chunk::Strategy::Window), IndexMode::Manual).unwrap();
+        let conn = crate::schema::open_ro(&db).unwrap();
+        assert_eq!(
+            get_meta(&conn, CHUNK_STRATEGY_META).as_deref(),
+            Some(crate::chunk::Strategy::Window.as_str()),
+            "a full prescan must write the strategy back"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn failed_document_is_recorded_and_a_readable_retry_completes_after_strategy_switch() {
+        let base = root("fail");
+        let vault = base.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        fs::write(vault.join("ok.md"), multichapter("正常")).unwrap();
+        fs::write(vault.join("bad.md"), [0xffu8, 0xfe]).unwrap();
+        let db = base.join("c.sqlite");
+        let mk = |strategy: crate::chunk::Strategy| IndexPlan {
+            vault_root: &vault,
+            db_path: &db,
+            collection: "c",
+            scan: ScanOptions::default(),
+            chunk: ChunkOptions { strategy, ..ChunkOptions::default() },
+            dims: 8,
+            quant: "int8",
+            provider_id: "none",
+            model_id: "",
+            embed: None,
+        };
+
+        index_collection(&mk(crate::chunk::Strategy::Window), IndexMode::Manual).unwrap();
+        {
+            let conn = open_rw(&db, 8, "int8").unwrap();
+            conn.execute("DELETE FROM meta WHERE k = ?1", [CHUNK_STRATEGY_META]).unwrap();
+        }
+
+        // Strategy switch rescans; the unreadable file fails and lands in `failed_docs`.
+        let r = index_collection(&mk(crate::chunk::Strategy::Markdown), IndexMode::Manual).unwrap();
+        assert_eq!(r.errors, 1, "{r:?}");
+        let conn = crate::schema::open_ro(&db).unwrap();
+        assert_eq!(get_meta(&conn, FAILED_DOCS_META).as_deref(), Some("[\"bad.md\"]"));
+        drop(conn);
+
+        // Fix the file; the retry list forces a re-read even though the strategy is unchanged.
+        fs::write(vault.join("bad.md"), multichapter("修好")).unwrap();
+        let r = index_collection(&mk(crate::chunk::Strategy::Markdown), IndexMode::Manual).unwrap();
+        assert_eq!(r.errors, 0, "{r:?}");
+        assert!(r.indexed + r.updated >= 1, "the fixed document must be picked up: {r:?}");
+        let conn = crate::schema::open_ro(&db).unwrap();
+        assert_eq!(get_meta(&conn, FAILED_DOCS_META).as_deref(), Some("[]"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn code_fence_wikilinks_do_not_create_backlinks_and_delete_cleans_targets() {
+        let base = root("links");
+        let vault = base.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        // `tgt.md` is a real document, so a genuine link to it would resolve.
+        fs::write(vault.join("tgt.md"), "# 目标\n\n真实存在的目标文档。\n").unwrap();
+        let src = "\
+# 源文档\n\n\
+正文里真实的双链：[[tgt]]。\n\n\
+```\n\
+围栏里的假双链不应生边：[[tgt]]\n\
+```\n\n\
+行内代码里的假双链 `[[fake_inline]]` 也不应生边。\n";
+        fs::write(vault.join("src.md"), src).unwrap();
+        let db = base.join("c.sqlite");
+        let plan = IndexPlan {
+            vault_root: &vault,
+            db_path: &db,
+            collection: "c",
+            scan: ScanOptions::default(),
+            chunk: ChunkOptions::default(),
+            dims: 8,
+            quant: "int8",
+            provider_id: "none",
+            model_id: "",
+            embed: None,
+        };
+
+        let r = index_collection(&plan, IndexMode::Manual).unwrap();
+        assert_eq!(r.errors, 0, "{:?}", r.first_error);
+
+        let conn = crate::schema::open_ro(&db).unwrap();
+        // Exactly one raw target for src.md: the real `[[tgt]]`, not the fenced or
+        // inline-code impostors.
+        let targets: Vec<String> = {
+            let mut st = conn
+                .prepare("SELECT target FROM link_targets WHERE src_path = 'src.md'")
+                .unwrap();
+            let rows = st.query_map([], |x| x.get::<_, String>(0)).unwrap();
+            rows.map(|x| x.unwrap()).collect()
+        };
+        assert_eq!(targets, vec!["tgt".to_string()], "only the real [[tgt]] may be recorded: {targets:?}");
+        assert_eq!(crate::backlink::count_links(&conn), 1, "exactly one resolved edge src.md -> tgt.md");
+        drop(conn);
+
+        // Delete src.md: its outbound targets must disappear, so a rebuild is empty.
+        fs::remove_file(vault.join("src.md")).unwrap();
+        let r = index_collection(&plan, IndexMode::Manual).unwrap();
+        assert_eq!(r.errors, 0, "{:?}", r.first_error);
+        assert_eq!(r.removed, 1, "{r:?}");
+        let conn = crate::schema::open_ro(&db).unwrap();
+        let leftovers: i64 = conn
+            .query_row("SELECT COUNT(*) FROM link_targets WHERE src_path = 'src.md'", [], |x| x.get(0))
+            .unwrap();
+        assert_eq!(leftovers, 0, "delete_document must clean link_targets directly");
+        assert_eq!(crate::backlink::count_links(&conn), 0, "no edges may survive the delete");
+        drop(conn);
+        let rw = open_rw(&db, 8, "int8").unwrap();
+        assert_eq!(crate::backlink::rebuild_links(&rw).unwrap(), 0, "rebuilding after delete stays empty");
+        let _ = fs::remove_dir_all(&base);
+    }
+}
+
 /// The reuse invariant through the real embedding client, against a local
 /// OpenAI-compatible stub that records every text it is asked to embed.
 #[cfg(test)]
@@ -2010,12 +2369,12 @@ mod mock_embedding_tests {
             db_path: &db,
             collection: "c",
             scan: ScanOptions::default(),
-            chunk: ChunkOptions { target_chars: 60, overlap_chars: 0, min_chars: 10, breadcrumbs: true, ..ChunkOptions::default() },
+            chunk: ChunkOptions { target_chars: 60, overlap_chars: 0, min_chars: 10, ..ChunkOptions::default() },
             dims: 8,
             quant: "int8",
             provider_id: embedder.provider_id(),
             model_id: embedder.model_id(),
-            embed: Some(EmbedPass { embedder: &embedder, dims: 8, quant: "int8", concurrency: 2, max_pending: 0 }),
+            embed: Some(EmbedPass { embedder: &embedder, concurrency: 2, max_pending: 0 }),
         };
         let orphans = "SELECT COUNT(*) FROM vec WHERE rowid NOT IN (SELECT id FROM chunks)";
         let unembedded = "SELECT COUNT(*) FROM chunks c WHERE NOT EXISTS (SELECT 1 FROM vec e WHERE e.rowid = c.id)";
@@ -2187,7 +2546,7 @@ mod mock_embedding_tests {
             quant: "int8",
             provider_id: embedder.provider_id(),
             model_id: embedder.model_id(),
-            embed: Some(EmbedPass { embedder: &embedder, dims: 8, quant: "int8", concurrency: 1, max_pending }),
+            embed: Some(EmbedPass { embedder: &embedder, concurrency: 1, max_pending }),
         };
         let guarded = index_collection(&mk(2), IndexMode::Manual).unwrap();
         assert_eq!(guarded.errors, 0);
@@ -2226,12 +2585,12 @@ mod mock_embedding_tests {
             db_path: &db,
             collection: "c",
             scan: ScanOptions::default(),
-            chunk: ChunkOptions { target_chars: 200, overlap_chars: 0, min_chars: 10, breadcrumbs: true, ..ChunkOptions::default() },
+            chunk: ChunkOptions { target_chars: 200, overlap_chars: 0, min_chars: 10, ..ChunkOptions::default() },
             dims: 8,
             quant: "int8",
             provider_id: embedder.provider_id(),
             model_id: embedder.model_id(),
-            embed: Some(EmbedPass { embedder: &embedder, dims: 8, quant: "int8", concurrency: 1, max_pending: 0 }),
+            embed: Some(EmbedPass { embedder: &embedder, concurrency: 1, max_pending: 0 }),
         };
         let first = index_collection(&mk(), IndexMode::Manual).unwrap();
         assert_eq!((first.errors, first.embedded), (0, 1), "{:?}", first.first_error);
@@ -2278,12 +2637,12 @@ mod mock_embedding_tests {
             db_path: &db,
             collection: "c",
             scan: ScanOptions::default(),
-            chunk: ChunkOptions { target_chars: 60, overlap_chars: 0, min_chars: 10, breadcrumbs: true, ..ChunkOptions::default() },
+            chunk: ChunkOptions { target_chars: 60, overlap_chars: 0, min_chars: 10, ..ChunkOptions::default() },
             dims: 8,
             quant: "int8",
             provider_id: embedder.provider_id(),
             model_id: embedder.model_id(),
-            embed: Some(EmbedPass { embedder: &embedder, dims: 8, quant: "int8", concurrency: 1, max_pending: 0 }),
+            embed: Some(EmbedPass { embedder: &embedder, concurrency: 1, max_pending: 0 }),
         };
         let first = index_collection(&plan, IndexMode::Manual).unwrap();
         assert_eq!(first.errors, 0, "{:?}", first.first_error);
@@ -2364,12 +2723,12 @@ mod mock_embedding_tests {
             db_path: &db,
             collection: "c",
             scan: ScanOptions::default(),
-            chunk: ChunkOptions { target_chars: 200, overlap_chars: 0, min_chars: 10, breadcrumbs: true, ..ChunkOptions::default() },
+            chunk: ChunkOptions { target_chars: 200, overlap_chars: 0, min_chars: 10, ..ChunkOptions::default() },
             dims: 8,
             quant: "int8",
             provider_id: embedder.provider_id(),
             model_id: embedder.model_id(),
-            embed: Some(EmbedPass { embedder: &embedder, dims: 8, quant: "int8", concurrency: 1, max_pending: 0 }),
+            embed: Some(EmbedPass { embedder: &embedder, concurrency: 1, max_pending: 0 }),
         };
         let r = index_collection(&plan, IndexMode::Manual).unwrap();
         assert_eq!(r.errors, 0, "{:?}", r.first_error);
@@ -2449,7 +2808,7 @@ mod mock_embedding_tests {
             quant: "int8",
             provider_id: embedder.provider_id(),
             model_id: embedder.model_id(),
-            embed: Some(EmbedPass { embedder: &embedder, dims: 8, quant: "int8", concurrency: 1, max_pending: 0 }),
+            embed: Some(EmbedPass { embedder: &embedder, concurrency: 1, max_pending: 0 }),
         };
         let r = index_collection(&plan, IndexMode::Manual).unwrap();
         assert_eq!(r.errors, MAX_CONSECUTIVE_EMBED_FAILURES, "{r:?}");
@@ -2478,7 +2837,7 @@ mod mock_embedding_tests {
             quant: "int8",
             provider_id: embedder2.provider_id(),
             model_id: embedder2.model_id(),
-            embed: Some(EmbedPass { embedder: &embedder2, dims: 8, quant: "int8", concurrency: 1, max_pending: 0 }),
+            embed: Some(EmbedPass { embedder: &embedder2, concurrency: 1, max_pending: 0 }),
         };
         let r2 = index_collection(&plan2, IndexMode::Manual).unwrap();
         assert_eq!(r2.errors, 1, "{r2:?}");
@@ -2514,15 +2873,13 @@ mod mock_embedding_tests {
             db_path: &db,
             collection: "c",
             scan: ScanOptions::default(),
-            chunk: ChunkOptions { target_chars: 300, overlap_chars: 0, min_chars: 10, breadcrumbs: true, ..ChunkOptions::default() },
+            chunk: ChunkOptions { target_chars: 300, overlap_chars: 0, min_chars: 10, ..ChunkOptions::default() },
             dims: 8,
             quant: "int8",
             provider_id: embedder.provider_id(),
             model_id: embedder.model_id(),
             embed: with_embed.then_some(EmbedPass {
                 embedder: &embedder,
-                dims: 8,
-                quant: "int8",
                 concurrency: 1,
                 max_pending: 0,
             }),
@@ -2684,7 +3041,6 @@ mod mock_embedding_tests {
                 target_chars: 45,
                 overlap_chars: 0,
                 min_chars: 10,
-                breadcrumbs: true,
                 ..ChunkOptions::default()
             },
             dims: 8,
@@ -2693,8 +3049,6 @@ mod mock_embedding_tests {
             model_id: embedder.model_id(),
             embed: Some(EmbedPass {
                 embedder: &embedder,
-                dims: 8,
-                quant: "int8",
                 concurrency: 1,
                 max_pending: 0,
             }),
@@ -3032,8 +3386,6 @@ mod background_refresh_tests {
         let guarded = IndexPlan {
             embed: Some(EmbedPass {
                 embedder: &embedder,
-                dims: 8,
-                quant: "int8",
                 concurrency: 1,
                 max_pending: 1, // two chunks wait, one may not be sent
             }),
@@ -3086,8 +3438,6 @@ mod background_refresh_tests {
             model_id: embedder.model_id(),
             embed: Some(EmbedPass {
                 embedder: &embedder,
-                dims: 4,
-                quant: "f32",
                 concurrency: 2,
                 max_pending: 0,
             }),
@@ -3114,8 +3464,6 @@ mod background_refresh_tests {
             model_id: embedder.model_id(),
             embed: Some(EmbedPass {
                 embedder,
-                dims: 4,
-                quant: "f32",
                 concurrency: 1,
                 max_pending: 0,
             }),

@@ -71,7 +71,7 @@ impl Env {
             db_path: &db,
             collection: "wiki",
             scan: Default::default(),
-            chunk: ChunkOptions { target_chars: 80, overlap_chars: 30, min_chars: 10, breadcrumbs: true, ..Default::default() },
+            chunk: ChunkOptions { target_chars: 80, overlap_chars: 30, min_chars: 10, ..Default::default() },
             dims: 8,
             quant: "int8",
             provider_id: "none",

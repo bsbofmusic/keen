@@ -380,18 +380,40 @@ pub fn get_windowed(
     let stale = keen_core::parse::doc_hash_of(&raw) != indexed_hash;
 
     let body = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-    // Split on `\n` only, so a CRLF file keeps its `\r`; a final newline does
-    // not start another line.
-    let mut lines: Vec<&str> = if body.is_empty() { Vec::new() } else { body.split('\n').collect() };
-    if body.ends_with('\n') {
-        lines.pop();
+    // One pass over the file: count its lines and remember only the byte span
+    // of the requested window. Splitting the whole body into a `Vec<&str>` and
+    // joining the window back allocated one entry per line — a 5,000-line
+    // manuscript cost a vector of 5,000 slices and a rebuilt string to answer
+    // "give me 20 lines". Lines break on `\n` only, so a CRLF file keeps its
+    // `\r`, and a final newline does not start another line.
+    let wanted_end = from.saturating_add(max - 1);
+    let (mut total, mut win_start, mut last_end, mut offset) = (0usize, 0usize, 0usize, 0usize);
+    for line in body.split_inclusive('\n') {
+        total += 1;
+        let content_end = offset + line.len() - usize::from(line.ends_with('\n'));
+        if total == from {
+            win_start = offset;
+        }
+        if total == wanted_end {
+            last_end = content_end;
+        }
+        offset += line.len();
     }
-    let total = lines.len();
     if from > total {
         bail!("from_line {from} is past the end of `{rel}` ({total} lines)");
     }
-    let end = from.saturating_add(max - 1).min(total);
-    let text = lines[from - 1..end].join("\n");
+    let end = wanted_end.min(total);
+    // Either the scan reached the window's last line, or the window runs past
+    // EOF: then the text ends at the last line's content, which is one byte
+    // earlier than the body when the file ends with a newline.
+    let win_end = if end == wanted_end {
+        last_end
+    } else if body.ends_with('\n') {
+        body.len() - 1
+    } else {
+        body.len()
+    };
+    let text = &body[win_start..win_end];
     Ok(json!({
         "ok": true,
         "path": rel,
@@ -670,7 +692,6 @@ pub(crate) mod testutil {
                 target_chars: 80,
                 overlap_chars: 30,
                 min_chars: 10,
-                breadcrumbs: true,
                 ..Default::default()
             },
             dims: 8,
@@ -825,6 +846,38 @@ mod tests {
         let v = get_windowed(&f.cfg, &f.index_dir, vec![], Some("a.md"), Some(1), Some(2), &[]).unwrap();
         assert_eq!(v["chunks"][0]["text"], "one\r\ntwo\r");
         assert_eq!(v["window"]["total_lines"], 3);
+    }
+
+    #[test]
+    fn window_handles_empty_single_line_and_last_line_edges() {
+        let f = fixture(
+            "window-edges",
+            &[
+                ("no-nl.md", "single line without newline"),
+                ("with-nl.md", "single line with newline\n"),
+                ("three.md", "first\nsecond\nthird"),
+                ("empty.md", "seed\n"),
+            ],
+            false,
+        );
+        index(&f);
+        let v = get_windowed(&f.cfg, &f.index_dir, vec![], Some("no-nl.md"), Some(1), Some(5), &[]).unwrap();
+        assert_eq!(v["chunks"][0]["text"], "single line without newline");
+        assert_eq!(v["window"]["total_lines"], 1);
+        assert_eq!(v["window"]["line_end"], 1);
+
+        let v = get_windowed(&f.cfg, &f.index_dir, vec![], Some("with-nl.md"), Some(1), Some(1), &[]).unwrap();
+        assert_eq!(v["chunks"][0]["text"], "single line with newline");
+        assert_eq!(v["window"]["total_lines"], 1);
+
+        let v = get_windowed(&f.cfg, &f.index_dir, vec![], Some("three.md"), Some(3), Some(1), &[]).unwrap();
+        assert_eq!(v["chunks"][0]["text"], "third");
+        assert_eq!(v["window"]["total_lines"], 3);
+
+        // Truncate an indexed file to empty: from_line 1 must be past EOF.
+        std::fs::write(f.vault.join("empty.md"), "").unwrap();
+        let e = get_windowed(&f.cfg, &f.index_dir, vec![], Some("empty.md"), Some(1), Some(1), &[]).unwrap_err();
+        assert!(format!("{e:#}").contains("past the end"), "{e:#}");
     }
 
     #[test]

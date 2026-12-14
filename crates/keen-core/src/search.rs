@@ -671,7 +671,6 @@ impl<'a> Engine<'a> {
                     slot.has_vectors,
                     hits,
                     None,
-                    &slot.dates,
                 );
             }
             for hits in slot.hint_hits {
@@ -680,8 +679,13 @@ impl<'a> Engine<'a> {
                     slot.has_vectors,
                     hits,
                     Some(lexical::FALLBACK_DAMPING),
-                    &slot.dates,
                 );
+            }
+            // Business dates are cached per document path *inside this
+            // collection*; the merge keys them by `(collection, path)` so two
+            // collections holding the same relative path never share a date.
+            for (p, d) in slot.dates {
+                cands.doc_date.insert((name.clone(), p), d);
             }
             if slot.any_vector_evidence {
                 any_vector_evidence = true;
@@ -690,9 +694,6 @@ impl<'a> Engine<'a> {
                 let VectorRow { chunk_id: cid, path, line_start, line_end, distance } = row;
                 let key = (name.clone(), cid);
                 cands.chunk_vec_capable.insert(key.clone(), slot.has_vectors);
-                if let Some(d) = slot.dates.get(&key.1) {
-                    cands.chunk_date.entry(key.clone()).or_insert_with(|| d.clone());
-                }
                 cands.chunk_identity.entry(key.clone()).or_insert_with(|| ChunkIdentity {
                     key: (name.clone(), path),
                     line_start,
@@ -826,18 +827,21 @@ impl<'a> Engine<'a> {
             let bm = *cands.bm25_norm.get(&cand.key).unwrap_or(&0.0);
             let vs = *cands.vec_sim.get(&cand.key).unwrap_or(&0.0);
             let raw = *cands.bm25_raw.get(&cand.key).unwrap_or(&0.0);
-            let bdate = cands.chunk_date.get(&cand.key);
-            let recency = fuse::recency_bonus(
-                bdate.map(|d| d.secs).unwrap_or(0),
-                now_secs,
-                *cands.chunk_half_life.get(&cand.key).unwrap_or(&None),
-            );
             let prox = *cands.proximity.get(&cand.key).unwrap_or(&0.0);
             // Identity is recorded by the arm that produced the chunk; a fused
             // id without it is a bug, so skip rather than emit an anonymous hit.
             let Some(id) = cands.chunk_identity.get(&cand.key) else {
                 continue;
             };
+            // The business date belongs to the document, not the chunk, and is
+            // looked up by the same `(collection, path)` key the backlink graph
+            // uses: a same-named file in another collection keeps its own date.
+            let bdate = cands.doc_date.get(&id.key);
+            let recency = fuse::recency_bonus(
+                bdate.map(|d| d.secs).unwrap_or(0),
+                now_secs,
+                *cands.chunk_half_life.get(&cand.key).unwrap_or(&None),
+            );
             // Total bonus ceiling (`MAX_BONUS = 0.25`) accommodates recency
             // (0.05) + proximity (0.06) + backlink (0.05) = 0.16, so folding
             // all three into `clamp_bonus` keeps `fuse::finalize` as the single
@@ -1329,7 +1333,7 @@ impl<'a> Engine<'a> {
                 }
                 if need_date {
                     for h in &hits {
-                        load_chunk_date(&conn, &h.chunk_id, &mut slot.dates);
+                        load_doc_date(&conn, &h.path, &mut slot.dates);
                     }
                 }
                 slot.lex_hits = Some(hits);
@@ -1359,7 +1363,7 @@ impl<'a> Engine<'a> {
                 Ok((hits, _)) => {
                     if need_date {
                         for h in &hits {
-                            load_chunk_date(&conn, &h.chunk_id, &mut slot.dates);
+                            load_doc_date(&conn, &h.path, &mut slot.dates);
                         }
                     }
                     slot.hint_hits.push(hits);
@@ -1424,7 +1428,7 @@ impl<'a> Engine<'a> {
                             ctx.explain || collection.recency_half_life_days.unwrap_or(0.0) > 0.0;
                         if need_date {
                             for row in &rows {
-                                load_chunk_date(&conn, &row.chunk_id, &mut slot.dates);
+                                load_doc_date(&conn, &row.path, &mut slot.dates);
                             }
                         }
                         slot.vec_rows = rows;
@@ -1632,6 +1636,10 @@ struct CollectionSlot {
     hint_hits: Vec<Vec<lexical::LexicalCandidate>>,
     vec_rows: Vec<VectorRow>,
     any_vector_evidence: bool,
+    /// Business date per *document path inside this collection*. Chunk ids are
+    /// content-derived and repeat across collections, and a relative path such
+    /// as `shared.md` exists in many vaults, so this map is never merged by
+    /// path alone — the merge keys it by `(collection, path)`.
     dates: HashMap<String, crate::dates::BusinessDate>,
     backlinks: Vec<(String, f32)>,
 }
@@ -1693,11 +1701,18 @@ struct CandidatePool {
     bm25_norm: HashMap<ChunkKey, f32>,
     bm25_raw: HashMap<ChunkKey, f32>,
     vec_sim: HashMap<ChunkKey, f32>,
-    // Business date per chunk, resolved from frontmatter/path and only
+    // Business date per document, resolved from frontmatter/path and only
     // finally from mtime. A bulk re-clean (`.wxclean`) rewrites old files
     // with a fresh mtime, so using mtime directly would make a 2022 chat
     // and a 2026 chat tie on recency.
-    chunk_date: HashMap<ChunkKey, crate::dates::BusinessDate>,
+    //
+    // Keyed like `chunk_backlink`: by `(collection, path)`, never by chunk id
+    // and never by path alone. Chunk ids are content-derived, so an identical
+    // file yields the same id in two collections, and the same relative path
+    // exists in two vaults; either key would let one collection's date leak
+    // into the other's hits. Every chunk of one document shares the date, so
+    // this also removes the per-chunk lookup the old map implied.
+    doc_date: HashMap<(String, String), crate::dates::BusinessDate>,
     proximity: HashMap<ChunkKey, f32>,
     chunk_half_life: HashMap<ChunkKey, Option<f32>>,
     // Bounded graph bonus per (collection, path). Keyed by path because the
@@ -1729,7 +1744,6 @@ impl CandidatePool {
         has_vectors: bool,
         hits: Vec<lexical::LexicalCandidate>,
         damping: Option<f32>,
-        dates: &HashMap<String, crate::dates::BusinessDate>,
     ) {
         for h in hits {
             let key = (collection.name.clone(), h.chunk_id.clone());
@@ -1751,35 +1765,37 @@ impl CandidatePool {
                 self.bm25_norm.insert(key.clone(), h.bm25_norm);
                 self.bm25_raw.insert(key.clone(), h.bm25_raw);
             }
-            if let Some(d) = dates.get(&h.chunk_id) {
-                self.chunk_date.entry(key.clone()).or_insert_with(|| d.clone());
-            }
             self.chunk_half_life.insert(key, collection.recency_half_life_days);
         }
     }
 }
 
-/// Resolve and cache a chunk's business date from SQLite if not already present.
-fn load_chunk_date(
+/// Resolve and cache one document's business date from SQLite.
+///
+/// Keyed by the document path *inside the collection being searched*: every
+/// chunk of that document resolves to the same date, so one query per document
+/// replaces one query per chunk. Two collections searching concurrently each
+/// own a separate map, so the same path never shares a resolved date.
+fn load_doc_date(
     conn: &rusqlite::Connection,
-    cid: &str,
-    chunk_date: &mut HashMap<String, crate::dates::BusinessDate>,
+    path: &str,
+    doc_dates: &mut HashMap<String, crate::dates::BusinessDate>,
 ) {
-    if chunk_date.contains_key(cid) {
+    if doc_dates.contains_key(path) {
         return;
     }
     let Ok(mut stmt) = conn.prepare_cached(
-        "SELECT d.mtime, c.meta_json, c.path FROM chunks c \
-         JOIN docs d ON d.path = c.path WHERE c.chunk_id = ?1",
+        "SELECT d.mtime, c.meta_json FROM docs d \
+         JOIN chunks c ON c.path = d.path WHERE d.path = ?1 LIMIT 1",
     ) else {
         return;
     };
-    let Ok((m, meta, p)) = stmt.query_row([cid], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+    let Ok((mtime, meta)) = stmt.query_row([path], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
     }) else {
         return;
     };
-    chunk_date.insert(cid.to_string(), crate::dates::resolve(&p, &meta, m));
+    doc_dates.insert(path.to_string(), crate::dates::resolve(path, &meta, mtime));
 }
 
 /// Drop the tail below the sharpest score cliff; returns how many were dropped.
@@ -2527,7 +2543,7 @@ include_by_default = true
             quant: "int8",
             provider_id: e.provider_id(),
             model_id: e.model_id(),
-            embed: Some(EmbedPass { embedder: &e, dims: 8, quant: "int8", concurrency: 1, max_pending: 0 }),
+            embed: Some(EmbedPass { embedder: &e, concurrency: 1, max_pending: 0 }),
         }, IndexMode::Manual)
         .unwrap();
         assert_eq!(r.errors, 0, "{:?}", r.first_error);
@@ -2623,8 +2639,6 @@ include_by_default = true
             model_id: emb.model_id(),
             embed: Some(EmbedPass {
                 embedder: &emb,
-                dims: 8,
-                quant: "int8",
                 concurrency: 1,
                 max_pending: 0,
             }),
@@ -2775,7 +2789,7 @@ mod hot_swap {
                 quant: "int8",
                 provider_id: e.provider_id(),
                 model_id: e.model_id(),
-                embed: Some(EmbedPass { embedder: &e, dims: 8, quant: "int8", concurrency: 1, max_pending: 0 }),
+                embed: Some(EmbedPass { embedder: &e, concurrency: 1, max_pending: 0 }),
             }, IndexMode::Manual)
             .unwrap();
             assert_eq!(r.errors, 0, "{:?}", r.first_error);
@@ -3523,8 +3537,6 @@ include_by_default = true
                 model_id: emb.model_id(),
                 embed: Some(EmbedPass {
                     embedder: &emb,
-                    dims: 8,
-                    quant: "int8",
                     concurrency: 1,
                     max_pending: 0,
                 }),
@@ -3725,8 +3737,6 @@ include_by_default = true
             model_id: emb.model_id(),
             embed: Some(EmbedPass {
                 embedder: &emb,
-                dims: 8,
-                quant: "int8",
                 concurrency: 1,
                 max_pending: 0,
             }),
@@ -3946,5 +3956,168 @@ include_by_default = true
                 );
             }
         }
+    }
+}
+
+/// Business dates are a document property, cached per document path *inside one
+/// collection* and merged across collections by `(collection, path)`.
+#[cfg(test)]
+mod doc_date_isolation {
+    use super::*;
+    use crate::chunk::ChunkOptions;
+    use crate::scan::ScanOptions;
+    use crate::writer::{index_collection, IndexMode, IndexPlan};
+    use std::fs;
+
+    /// Enough matching text to split into several chunks per document.
+    fn body(date: &str) -> String {
+        format!(
+            "---\ndate: {date}\n---\n# Zebra\n\nzebra alpha one\n\nzebra alpha two\n\n\
+             zebra alpha three\n\nzebra alpha four\n\nzebra alpha five\n\n\
+             zebra alpha six\n\nzebra alpha seven\n\nzebra alpha eight\n"
+        )
+    }
+
+    fn build(name: &str) -> (std::path::PathBuf, Config) {
+        let root = std::env::temp_dir().join(format!("keen-docdate-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        for coll in ["coll_a", "coll_b"] {
+            fs::create_dir_all(vault.join(coll)).unwrap();
+            let date = if coll == "coll_a" { "2020-01-01" } else { "2026-06-01" };
+            fs::write(vault.join(coll).join("shared.md"), body(date)).unwrap();
+        }
+        let idx = root.join("state");
+        fs::create_dir_all(idx.join("collections")).unwrap();
+        for coll in ["coll_a", "coll_b"] {
+            index_collection(
+                &IndexPlan {
+                    vault_root: &vault.join(coll),
+                    db_path: &idx.join(format!("collections/{coll}.sqlite")),
+                    collection: coll,
+                    scan: ScanOptions::default(),
+                    chunk: ChunkOptions {
+                        target_chars: 40,
+                        overlap_chars: 0,
+                        min_chars: 5,
+                        ..ChunkOptions::default()
+                    },
+                    dims: 8,
+                    quant: "int8",
+                    provider_id: "none",
+                    model_id: "",
+                    embed: None,
+                },
+                IndexMode::Manual,
+            )
+            .unwrap();
+        }
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[provider]
+kind = "none"
+
+[search]
+full_blood = false
+autocut_enabled = false
+max_per_path = 0
+per_document_quota = false
+dedup_adjacent = false
+mmr = false
+
+[[collections]]
+name = "coll_a"
+path = {a}
+include_by_default = true
+recency_half_life_days = 3650.0
+
+[[collections]]
+name = "coll_b"
+path = {b}
+include_by_default = true
+recency_half_life_days = 3650.0
+"#,
+            a = serde_json::json!(vault.join("coll_a")),
+            b = serde_json::json!(vault.join("coll_b")),
+        ))
+        .unwrap();
+        (idx, cfg)
+    }
+
+    fn search(e: &Engine) -> crate::model::SearchResponse {
+        e.search(&SearchRequest {
+            query: "zebra",
+            collections: vec!["coll_a".into(), "coll_b".into()],
+            limit: 50,
+            min_score: 0.0,
+            filter: None,
+            context_chunks: 0,
+            rerank: Some(false),
+            explain: true,
+            lex_hints: Vec::new(),
+            mode: Default::default(),
+            full_blood: None,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn same_named_doc_keeps_its_own_collections_business_date() {
+        let (idx, cfg) = build("merged");
+        let e = Engine::new(&cfg, idx.clone());
+        let resp = search(&e);
+        // Several chunks per document must reach the pool, otherwise the
+        // per-document cache would not be exercised at all.
+        for coll in ["coll_a", "coll_b"] {
+            let n = resp.hits.iter().filter(|h| h.collection == coll).count();
+            assert!(n >= 2, "{coll} produced {n} hits, notes={:?}", resp.notes);
+        }
+        // Each collection's hits carry that collection's own frontmatter date.
+        // `shared.md` exists in both vaults, so anything shared here would show
+        // up as one collection reporting the other's date.
+        for hit in &resp.hits {
+            assert_eq!(hit.path, "shared.md");
+            let bd = hit
+                .score_breakdown
+                .as_ref()
+                .unwrap_or_else(|| panic!("explain=true must fill score_breakdown: {hit:?}"));
+            let want = if hit.collection == "coll_a" { "2020-01-01" } else { "2026-06-01" };
+            assert_eq!(
+                bd.recency_date.as_deref(),
+                Some(want),
+                "{} leaked a foreign business date (source {:?})",
+                hit.collection,
+                bd.recency_date_source
+            );
+            assert_eq!(bd.recency_date_source.as_deref(), Some("frontmatter.date"), "{}", hit.collection);
+        }
+        let _ = fs::remove_dir_all(&idx);
+    }
+
+    #[test]
+    fn load_doc_date_resolves_each_path_once_and_never_across_collections() {
+        let (idx, _cfg) = build("cache");
+        let mut doc_dates: HashMap<String, crate::dates::BusinessDate> = HashMap::new();
+
+        let conn_a = schema::open_ro(&idx.join("collections/coll_a.sqlite")).unwrap();
+        load_doc_date(&conn_a, "shared.md", &mut doc_dates);
+        assert_eq!(doc_dates.len(), 1);
+        assert_eq!(doc_dates["shared.md"].text, "2020-01-01");
+        // A repeated path reuses the cached entry instead of querying again.
+        load_doc_date(&conn_a, "shared.md", &mut doc_dates);
+        assert_eq!(doc_dates.len(), 1, "a repeated path must not add a second entry");
+        assert_eq!(doc_dates["shared.md"].text, "2020-01-01");
+
+        // One map per collection is what keeps the same relative path isolated:
+        // each resolves to its own collection's frontmatter date.
+        let mut doc_dates_b: HashMap<String, crate::dates::BusinessDate> = HashMap::new();
+        let conn_b = schema::open_ro(&idx.join("collections/coll_b.sqlite")).unwrap();
+        load_doc_date(&conn_b, "shared.md", &mut doc_dates_b);
+        assert_eq!(doc_dates_b["shared.md"].text, "2026-06-01");
+        assert_eq!(
+            doc_dates["shared.md"].text, "2020-01-01",
+            "coll_b must not overwrite coll_a's cached date"
+        );
+        let _ = fs::remove_dir_all(&idx);
     }
 }

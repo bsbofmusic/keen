@@ -615,8 +615,6 @@ fn run_index(
         let embed_pass = match (&embedder, c.embed, args.no_embed) {
             (Some(e), true, false) => Some(EmbedPass {
                 embedder: e,
-                dims,
-                quant: &c.quantization,
                 concurrency: cfg.provider.concurrency,
                 max_pending,
             }),
