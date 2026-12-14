@@ -189,6 +189,8 @@ quantization = "{quant}"
                 explain: true,
                 lex_hints: Vec::new(),
                 mode: Default::default(),
+                mode_explicit: false,
+                view: keen_core::model::SearchView::Hits,
                 full_blood: None,
             })
             .unwrap();
@@ -427,6 +429,8 @@ quantization = "{quant}"
                 explain: true,
                 lex_hints: Vec::new(),
                 mode: Default::default(),
+                mode_explicit: false,
+                view: keen_core::model::SearchView::Hits,
                 full_blood: None,
             })
             .unwrap()

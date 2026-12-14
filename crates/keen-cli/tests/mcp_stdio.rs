@@ -37,6 +37,11 @@ impl Env {
 
     /// `search` is appended to the generated config as a `[search]` body.
     fn with_search(search: &str) -> Env {
+        Self::with_notes(search, &[])
+    }
+
+    /// [`Env::with_search`] plus extra vault notes written before indexing.
+    fn with_notes(search: &str, extra: &[(&str, &str)]) -> Env {
         let root = std::env::temp_dir().join(format!(
             "keen-mcp-stdio-{}-{}",
             std::process::id(),
@@ -51,7 +56,10 @@ impl Env {
             ("draft.md", "---\nstatus: draft\n---\n# Zebra draft\n\nzebra herds cross the plain\n"),
             ("quokka.md", "# Quokka\n\nthe quokka is a small smiling animal\n"),
             ("long.md", long.as_str()),
-        ] {
+        ]
+        .into_iter()
+        .chain(extra.iter().copied())
+        {
             std::fs::write(vault.join(rel), body).unwrap();
         }
         let config = root.join("config.toml");
@@ -578,6 +586,83 @@ fn a_path_window_returns_exactly_those_lines() {
     // A whole number written as a float is still an integer.
     let r = payload(&c.call("keen_get", json!({ "path": "long.md", "from_line": 29.0, "max_lines": 5.0 })));
     assert_eq!((&r["window"]["line_start"], &r["window"]["line_end"]), (&json!(29), &json!(30)));
+}
+
+#[test]
+fn mcp_search_view_files_and_get_max_bytes() {
+    // Chinese prose so a byte cap is exercised with three-byte characters.
+    let zh: String = (1..=40)
+        .map(|i| format!("第{i}行：中文笔记用于检验严格字节预算与断点续读。\n"))
+        .collect();
+    let body_a = format!("# 甲笔记\n\n{zh}");
+    let body_b = format!("# 乙笔记\n\n{zh}");
+    let env = Env::with_notes("", &[("zh_a.md", body_a.as_str()), ("zh_b.md", body_b.as_str())]);
+    let mut c = Client::start(&env);
+
+    // --- view = files ---------------------------------------------------
+    let files = payload(&c.call("keen_search", json!({ "query": "中文", "view": "files", "limit": 10 })));
+    assert_eq!(files["view"], "files", "{files}");
+    assert!(files.get("hits").is_none(), "the files view must not emit hits: {files}");
+    let arr = files["files"].as_array().expect("files array");
+    assert!(!arr.is_empty(), "the files view must list the matching files: {files}");
+    for f in arr {
+        assert!(f["collection"].is_string() && f["path"].is_string(), "{f}");
+        assert!(f.get("snippet").is_none(), "a file entry carries no snippet: {f}");
+    }
+
+    // --- an unknown view is a tool error naming the bad value -----------
+    let invalid = c.call("keen_search", json!({ "query": "zebra", "view": "invalid" }));
+    assert_eq!(invalid["isError"], true, "{invalid}");
+    let msg = tool_error(&invalid);
+    assert!(msg.contains("invalid params"), "must be an invalid-params error: {msg}");
+    assert!(msg.contains("view"), "{msg}");
+
+    // --- keen_get with a max_bytes cap, then resume ---------------------
+    // Chunk ids come from search hits (path-mode chunks carry no id).
+    let hits = payload(&c.call("keen_search", json!({ "query": "中文", "limit": 10 })));
+    let id_for = |path_name: &str| -> String {
+        hits["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["path"] == path_name)
+            .unwrap_or_else(|| panic!("no hit for {path_name}: {hits}"))["chunk_id"]
+            .as_str()
+            .expect("a chunk id")
+            .to_string()
+    };
+    let id1 = id_for("zh_a.md");
+    let id2 = id_for("zh_b.md");
+    let joined = vec![id1.clone(), id2.clone()];
+
+    let one_len = serde_json::to_vec(&payload(&c.call("keen_get", json!({ "ids": [id1.clone()] })))).unwrap().len();
+    let both_len = serde_json::to_vec(&payload(&c.call("keen_get", json!({ "ids": joined.clone() })))).unwrap().len();
+    assert!(both_len > one_len, "two chunks must be bigger than one: {both_len} vs {one_len}");
+    let cap = both_len - 40;
+    assert!(cap > one_len, "the cap must still fit a single chunk: {cap} vs {one_len}");
+    assert!(cap < both_len, "the cap must be below the two-chunk payload: {cap} vs {both_len}");
+
+    let capped = payload(&c.call("keen_get", json!({ "ids": joined.clone(), "max_bytes": cap })));
+    // The real compact UTF-8 length of the logical payload is within the budget.
+    let ser_len = serde_json::to_vec(&capped).unwrap().len();
+    assert!(ser_len <= cap, "payload is {ser_len} bytes, over the {cap}-byte cap: {capped}");
+    assert_eq!(capped["truncated"], true, "{capped}");
+    let next_id = capped["next_id"].as_str().expect("a resume cursor").to_string();
+    assert_eq!(next_id, id2, "the cursor points at the chunk that did not fit: {capped}");
+
+    // Resume from the cursor and confirm the second chunk now arrives.
+    let resumed = payload(&c.call("keen_get", json!({ "ids": [next_id.clone()], "max_bytes": cap })));
+    assert_eq!(resumed["chunks"][0]["chunk_id"], next_id.as_str(), "{resumed}");
+    assert!(
+        resumed["chunks"][0]["text"].as_str().map(|t| !t.is_empty()).unwrap_or(false),
+        "the resumed chunk carries its text: {resumed}"
+    );
+
+    // --- max_bytes = 0 is a tool error ---------------------------------
+    let zero = c.call("keen_get", json!({ "ids": joined, "max_bytes": 0 }));
+    assert_eq!(zero["isError"], true, "{zero}");
+    let zmsg = tool_error(&zero);
+    assert!(zmsg.contains("max_bytes"), "must name max_bytes: {zmsg}");
 }
 
 #[test]

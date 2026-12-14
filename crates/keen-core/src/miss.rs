@@ -563,6 +563,8 @@ fn search_request<'q>(req: &MissRequest<'q>, names: &[String], limit: usize, min
         // master switch: a diagnostic that ran a different pipeline would report
         // on a run that never happens.
         mode: crate::switches::Mode::Hybrid,
+        mode_explicit: false,
+        view: crate::model::SearchView::Hits,
         full_blood: None,
     }
 }
@@ -742,6 +744,8 @@ include_by_default = true
                 explain: false,
                 lex_hints: Vec::new(),
                 mode: Default::default(),
+                mode_explicit: false,
+                view: crate::model::SearchView::Hits,
                 full_blood: None,
             })
             .unwrap();

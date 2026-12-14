@@ -150,12 +150,12 @@ pub(crate) fn pushdown_bare_exclusions(
 /// Guard ensuring none of the five metadata fields injected into the FTS
 /// breadcrumb (`date`, `status`, `confidence`, `source_type`, `extra.type`)
 /// contains non-ASCII characters (so a CJK match cannot come from breadcrumbs).
-const META_BREADCRUMB_ASCII_SQL: &str = "json_valid(c.meta_json) \
-    AND length(COALESCE(json_extract(c.meta_json, '$.date'), '')) = octet_length(COALESCE(json_extract(c.meta_json, '$.date'), '')) \
-    AND length(COALESCE(json_extract(c.meta_json, '$.status'), '')) = octet_length(COALESCE(json_extract(c.meta_json, '$.status'), '')) \
-    AND length(COALESCE(json_extract(c.meta_json, '$.confidence'), '')) = octet_length(COALESCE(json_extract(c.meta_json, '$.confidence'), '')) \
-    AND length(COALESCE(json_extract(c.meta_json, '$.source_type'), '')) = octet_length(COALESCE(json_extract(c.meta_json, '$.source_type'), '')) \
-    AND NOT EXISTS (SELECT 1 FROM json_each(c.meta_json, '$.extra') e \
+const META_BREADCRUMB_ASCII_SQL: &str = "json_valid(c2.meta_json) \
+    AND length(COALESCE(json_extract(c2.meta_json, '$.date'), '')) = octet_length(COALESCE(json_extract(c2.meta_json, '$.date'), '')) \
+    AND length(COALESCE(json_extract(c2.meta_json, '$.status'), '')) = octet_length(COALESCE(json_extract(c2.meta_json, '$.status'), '')) \
+    AND length(COALESCE(json_extract(c2.meta_json, '$.confidence'), '')) = octet_length(COALESCE(json_extract(c2.meta_json, '$.confidence'), '')) \
+    AND length(COALESCE(json_extract(c2.meta_json, '$.source_type'), '')) = octet_length(COALESCE(json_extract(c2.meta_json, '$.source_type'), '')) \
+    AND NOT EXISTS (SELECT 1 FROM json_each(c2.meta_json, '$.extra') e \
         WHERE json_extract(e.value, '$[0]') = 'type' \
           AND length(COALESCE(json_extract(e.value, '$[1]'), '')) != octet_length(COALESCE(json_extract(e.value, '$[1]'), '')))";
 
@@ -183,6 +183,26 @@ pub(crate) fn knn_with_filter(
     exclusions: Option<&PushdownExclusions>,
 ) -> Result<Vec<(i64, f32)>> {
     validate_embedding_prefix(query, dims)?;
+    let (sql, args) = build_knn_sql(query, dims, quant, k, filter, exclusions);
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(args.iter()), |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, f32>(1)?))
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+fn build_knn_sql(
+    query: &[f32],
+    dims: usize,
+    quant: &str,
+    k: usize,
+    filter: Option<&CompiledFilter>,
+    exclusions: Option<&PushdownExclusions>,
+) -> (String, Vec<Value>) {
     let expr = encode_expr(dims, quant).replace("{BLOB}", "1");
     let mut sql = format!("SELECT rowid, distance FROM vec WHERE embedding MATCH {expr} AND k = ?2");
     let mut args = vec![Value::Blob(f32_blob(query)), Value::Integer(k.max(1) as i64)];
@@ -195,6 +215,11 @@ pub(crate) fn knn_with_filter(
             args.extend(filter.args.iter().cloned());
         }
         if let Some(excl) = excl {
+            // Each exclusion runs its guards inside a `c.id NOT IN (SELECT c2.id ...)`
+            // subquery driven by `c2.id IN (SELECT rowid FROM fts WHERE fts MATCH ?)`.
+            // SQLite resolves the FTS hit set first and probes `chunks` by primary key,
+            // so `GLOB` / `json_extract` / `json_each` never scan non-matching rows
+            // even on a 200k+ chunk collection.
             for (fts_phrase, raw, is_multi) in &excl.cjk_phrases {
                 args.push(Value::Text(fts_phrase.clone()));
                 let p_fts = args.len();
@@ -206,18 +231,20 @@ pub(crate) fn knn_with_filter(
                     // Confirm either a real substring in one of the indexed
                     // text columns or that heading+path are pure ASCII.
                     clauses.push(format!(
-                        "NOT (c.id IN (SELECT rowid FROM fts WHERE fts MATCH ?{p_fts}) \
+                        "c.id NOT IN (SELECT c2.id FROM chunks c2 LEFT JOIN docs d2 ON d2.path = c2.path \
+                         WHERE c2.id IN (SELECT rowid FROM fts WHERE fts MATCH ?{p_fts}) \
                          AND {META_BREADCRUMB_ASCII_SQL} \
-                         AND (INSTR(c.text, ?{p_raw}) > 0 \
-                              OR INSTR(COALESCE(c.heading, ''), ?{p_raw}) > 0 \
-                              OR INSTR(COALESCE(d.title, ''), ?{p_raw}) > 0 \
-                              OR INSTR(c.path, ?{p_raw}) > 0 \
-                              OR (length(COALESCE(c.heading, '')) = octet_length(COALESCE(c.heading, '')) \
-                                  AND length(c.path) = octet_length(c.path))))"
+                         AND (INSTR(c2.text, ?{p_raw}) > 0 \
+                              OR INSTR(COALESCE(c2.heading, ''), ?{p_raw}) > 0 \
+                              OR INSTR(COALESCE(d2.title, ''), ?{p_raw}) > 0 \
+                              OR INSTR(c2.path, ?{p_raw}) > 0 \
+                              OR (length(COALESCE(c2.heading, '')) = octet_length(COALESCE(c2.heading, '')) \
+                                  AND length(c2.path) = octet_length(c2.path))))"
                     ));
                 } else {
                     clauses.push(format!(
-                        "NOT (c.id IN (SELECT rowid FROM fts WHERE fts MATCH ?{p_fts}) \
+                        "c.id NOT IN (SELECT c2.id FROM chunks c2 \
+                         WHERE c2.id IN (SELECT rowid FROM fts WHERE fts MATCH ?{p_fts}) \
                          AND {META_BREADCRUMB_ASCII_SQL})"
                     ));
                 }
@@ -226,11 +253,11 @@ pub(crate) fn knn_with_filter(
                 args.push(Value::Text(DIACRITIC_OR_FULLWIDTH_GLOB.to_string()));
                 let p_glob = args.len();
                 let no_diacritics = format!(
-                    "NOT (c.path GLOB ?{p_glob} \
-                     OR COALESCE(d.title, '') GLOB ?{p_glob} \
-                     OR COALESCE(c.heading, '') GLOB ?{p_glob} \
-                     OR c.text GLOB ?{p_glob} \
-                     OR c.meta_json GLOB ?{p_glob})"
+                    "NOT (c2.path GLOB ?{p_glob} \
+                     OR COALESCE(d2.title, '') GLOB ?{p_glob} \
+                     OR COALESCE(c2.heading, '') GLOB ?{p_glob} \
+                     OR c2.text GLOB ?{p_glob} \
+                     OR c2.meta_json GLOB ?{p_glob})"
                 );
                 for (fts_phrase, lower) in &excl.ascii_words {
                     args.push(Value::Text(fts_phrase.clone()));
@@ -238,13 +265,14 @@ pub(crate) fn knn_with_filter(
                     args.push(Value::Text(lower.clone()));
                     let p_low = args.len();
                     clauses.push(format!(
-                        "NOT (c.id IN (SELECT rowid FROM fts WHERE fts MATCH ?{p_fts}) \
+                        "c.id NOT IN (SELECT c2.id FROM chunks c2 LEFT JOIN docs d2 ON d2.path = c2.path \
+                         WHERE c2.id IN (SELECT rowid FROM fts WHERE fts MATCH ?{p_fts}) \
                          AND {META_BREADCRUMB_ASCII_SQL} \
-                         AND INSTR(lower(COALESCE(json_extract(c.meta_json, '$.date'), '')), ?{p_low}) = 0 \
-                         AND INSTR(lower(COALESCE(json_extract(c.meta_json, '$.status'), '')), ?{p_low}) = 0 \
-                         AND INSTR(lower(COALESCE(json_extract(c.meta_json, '$.confidence'), '')), ?{p_low}) = 0 \
-                         AND INSTR(lower(COALESCE(json_extract(c.meta_json, '$.source_type'), '')), ?{p_low}) = 0 \
-                         AND NOT EXISTS (SELECT 1 FROM json_each(c.meta_json, '$.extra') e \
+                         AND INSTR(lower(COALESCE(json_extract(c2.meta_json, '$.date'), '')), ?{p_low}) = 0 \
+                         AND INSTR(lower(COALESCE(json_extract(c2.meta_json, '$.status'), '')), ?{p_low}) = 0 \
+                         AND INSTR(lower(COALESCE(json_extract(c2.meta_json, '$.confidence'), '')), ?{p_low}) = 0 \
+                         AND INSTR(lower(COALESCE(json_extract(c2.meta_json, '$.source_type'), '')), ?{p_low}) = 0 \
+                         AND NOT EXISTS (SELECT 1 FROM json_each(c2.meta_json, '$.extra') e \
                              WHERE json_extract(e.value, '$[0]') = 'type' \
                                AND INSTR(lower(COALESCE(json_extract(e.value, '$[1]'), '')), ?{p_low}) > 0) \
                          AND {no_diacritics})"
@@ -252,22 +280,13 @@ pub(crate) fn knn_with_filter(
                 }
             }
         }
-        let docs_join = if excl.is_some() { " LEFT JOIN docs d ON d.path = c.path" } else { "" };
         sql.push_str(&format!(
-            " AND rowid IN (SELECT v.rowid FROM chunks c JOIN vectors v ON v.chunk_id = c.chunk_id{docs_join} WHERE {})",
+            " AND rowid IN (SELECT v.rowid FROM chunks c JOIN vectors v ON v.chunk_id = c.chunk_id WHERE {})",
             clauses.join(" AND ")
         ));
     }
     sql.push_str(" ORDER BY distance ASC");
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(args.iter()), |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, f32>(1)?))
-    })?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r?);
-    }
-    Ok(out)
+    (sql, args)
 }
 
 /// Populate the `vec` table for every chunk that has a computed embedding.
@@ -758,6 +777,31 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, vec!["c.md", "b.md"]);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn bare_exclusion_pushdown_drives_guard_subquery_from_fts_by_pk() {
+        let p = tmpdb("pushdown-plan");
+        let conn = open_rw(&p, 8, "int8").unwrap();
+        let excl = pushdown_bare_exclusions(
+            &["blocked".to_string(), "草稿".to_string()],
+            crate::tokenize::TokenizeOptions::default(),
+        );
+        let q = [1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let (sql, args) = build_knn_sql(&q, 8, "int8", 10, None, Some(&excl));
+        let explain_sql = format!("EXPLAIN QUERY PLAN {sql}");
+        let mut stmt = conn.prepare(&explain_sql).unwrap();
+        let plan: Vec<String> = stmt
+            .query_map(rusqlite::params_from_iter(args.iter()), |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        let joined = plan.join("\n");
+        assert!(
+            joined.contains("SEARCH c2 USING INTEGER PRIMARY KEY (rowid=?)"),
+            "expected inner exclusion guard to probe c2 by FTS rowid PK, got:\n{joined}"
+        );
         let _ = std::fs::remove_file(&p);
     }
 }

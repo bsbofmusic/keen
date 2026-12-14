@@ -127,6 +127,14 @@ pub struct SearchRequest<'a> {
     /// reranker: a caller asking for BM25F wants the work not done, not merely
     /// a different blend.
     pub mode: crate::switches::Mode,
+    /// `true` when the caller explicitly requested `mode` (e.g. `--mode hybrid`).
+    /// Explicit `Mode::Hybrid` opts out of the automatic strict-exact lexical
+    /// fast path; omitted default mode (`false`) lets unambiguous exact queries
+    /// short-circuit before provider construction.
+    pub mode_explicit: bool,
+    /// Result projection: `Hits` (default) or `Files` (deduplicated per-file
+    /// list skipping snippet and neighbour hydration).
+    pub view: crate::model::SearchView,
     /// Per-call override of `[search].full_blood`. `None` uses the config.
     pub full_blood: Option<bool>,
 }
@@ -169,8 +177,10 @@ const MIN_RERANK_TIMEOUT: Duration = Duration::from_millis(100);
 /// *and* the rerank is optional (`optional` is `!live_probe && req.rerank !=
 /// Some(true)`): a caller who did not ask for reranking gets the fusion order
 /// back immediately instead of a doomed call. An explicit `rerank = true` or a
-/// `live_probe` doctor probe is never silently dropped — it gets at least
-/// [`MIN_RERANK_TIMEOUT`] so the attempt (and its failure) is observable.
+/// `live_probe` doctor probe is never silently dropped — it always gets
+/// `client_cap.max(MIN_RERANK_TIMEOUT)`, independent of how much wall is left, so
+/// the value never jumps non-monotonically at the 100 ms boundary as elapsed
+/// grows.
 ///
 /// With budget left it returns `client_cap.min(remaining)`, floored at
 /// [`MIN_RERANK_TIMEOUT`]: the real remainder, never padded up to two seconds.
@@ -180,16 +190,41 @@ fn rerank_timeout_budget(
     client_cap: Duration,
     optional: bool,
 ) -> Option<Duration> {
+    if !optional {
+        return Some(client_cap.max(MIN_RERANK_TIMEOUT));
+    }
     let remaining = soft_wall.saturating_sub(elapsed);
     if remaining < MIN_RERANK_TIMEOUT {
-        if optional {
-            None
-        } else {
-            Some(client_cap.max(MIN_RERANK_TIMEOUT))
-        }
+        None
     } else {
         Some(client_cap.min(remaining).max(MIN_RERANK_TIMEOUT))
     }
+}
+
+/// Deduplicate rerank input texts within a single request while preserving
+/// first-seen order. Returns `(unique_docs, doc_to_unique_index)`.
+///
+/// Identical chunk bodies are common — the same note copied into two
+/// collections, or two adjacent chunks with the same text — and a reranker bills
+/// per document. Collapsing them keeps the wire payload and the cost
+/// proportional to distinct texts while every source still receives its score
+/// through `doc_to_unique_index`. There is no cross-request cache: the map lives
+/// and dies with the call.
+fn dedup_rerank_docs(docs: Vec<String>) -> (Vec<String>, Vec<usize>) {
+    let mut unique: Vec<String> = Vec::with_capacity(docs.len());
+    let mut seen: HashMap<String, usize> = HashMap::with_capacity(docs.len());
+    let mut index_map: Vec<usize> = Vec::with_capacity(docs.len());
+    for doc in docs {
+        if let Some(&uidx) = seen.get(&doc) {
+            index_map.push(uidx);
+            continue;
+        }
+        let uidx = unique.len();
+        seen.insert(doc.clone(), uidx);
+        unique.push(doc);
+        index_map.push(uidx);
+    }
+    (unique, index_map)
 }
 
 /// Index files left behind by a collection or capability that is no longer
@@ -370,10 +405,69 @@ impl<'a> Engine<'a> {
 
         // Resolve every switch once, here. Nothing below reads `cfg.search.*`
         // directly: a switch with two readers is a switch with two meanings.
-        let sw = crate::switches::Switches::resolve_for(self.cfg, req.full_blood, req.mode, live_probe);
-        if sw.mode == crate::switches::Mode::Lexical && req.rerank == Some(true) {
+        //
+        // The base switches follow the caller's `req.mode`, so the explicit
+        // `--mode lexical` + `rerank = true` conflict is caught against what the
+        // caller asked for, not against a fast-path downgrade.
+        let base_sw = crate::switches::Switches::resolve_for(
+            self.cfg,
+            req.full_blood,
+            req.mode,
+            live_probe,
+        );
+        if base_sw.mode == crate::switches::Mode::Lexical && req.rerank == Some(true) {
             anyhow::bail!("mode `lexical` cannot be combined with rerank = true");
         }
+
+        // `"exact phrase"` / `-exclusion`. With the switch off the whole query
+        // is literal text, including any quote characters, which is what a
+        // caller who turned the feature off asked for.
+        let ops = if let Some(ops) = ops_override {
+            ops.clone()
+        } else if base_sw.query_operators {
+            crate::query::Operators::parse(req.query)?
+        } else {
+            crate::query::Operators::literal(req.query)
+        };
+        ops.ensure_quote_anchor()?;
+        if ops.text.trim().is_empty() && ops.phrases.is_empty() {
+            // Preserve the historical routing record on this early return: the
+            // caller asked for a mode and a master switch, so report them even
+            // though nothing was searched.
+            trace.routing.full_blood = base_sw.full_blood;
+            trace.routing.mode = base_sw.mode.as_str().to_string();
+            trace.notes.push("nothing_to_search_for".into());
+            return Ok(PrepareOutcome::Empty(self.empty_routed(
+                req,
+                names,
+                std::mem::take(&mut trace.notes),
+                trace.started,
+                std::mem::take(&mut trace.routing),
+            )));
+        }
+
+        // Strict-exact lexical fast path: an unambiguous exact query under the
+        // default (omitted) mode, with no explicit rerank, answers from BM25F
+        // alone. Downgrading the *effective* switches to `Mode::Lexical` before
+        // they are read means `vectors`/`query_cache`/`rerank` are all false, so
+        // no Embedder, no `query_cache.db`, no KNN, and no RerankerClient is even
+        // constructed. `base_sw` is kept for the background-refresh gate so a
+        // fast-path answer never silently drops the refresh embedding.
+        let fast_path_exact = !live_probe
+            && !req.mode_explicit
+            && req.mode == crate::switches::Mode::Hybrid
+            && req.rerank != Some(true)
+            && fuse::is_strict_exact_query(&ops);
+        let sw = if fast_path_exact {
+            crate::switches::Switches::resolve_for(
+                self.cfg,
+                req.full_blood,
+                crate::switches::Mode::Lexical,
+                live_probe,
+            )
+        } else {
+            base_sw.clone()
+        };
         trace.routing.full_blood = sw.full_blood;
         trace.routing.mode = sw.mode.as_str().to_string();
         if req.explain {
@@ -386,28 +480,6 @@ impl<'a> Engine<'a> {
         let unavailable = sw.unavailable_names();
         if !unavailable.is_empty() {
             trace.notes.push(format!("unavailable:{}", unavailable.join(",")));
-        }
-
-        // `"exact phrase"` / `-exclusion`. With the switch off the whole query
-        // is literal text, including any quote characters, which is what a
-        // caller who turned the feature off asked for.
-        let ops = if let Some(ops) = ops_override {
-            ops.clone()
-        } else if sw.query_operators {
-            crate::query::Operators::parse(req.query)?
-        } else {
-            crate::query::Operators::literal(req.query)
-        };
-        ops.ensure_quote_anchor()?;
-        if ops.text.trim().is_empty() && ops.phrases.is_empty() {
-            trace.notes.push("nothing_to_search_for".into());
-            return Ok(PrepareOutcome::Empty(self.empty_routed(
-                req,
-                names,
-                std::mem::take(&mut trace.notes),
-                trace.started,
-                std::mem::take(&mut trace.routing),
-            )));
         }
         if !ops.is_plain() {
             trace.notes.push(format!(
@@ -473,6 +545,8 @@ impl<'a> Engine<'a> {
         Ok(PrepareOutcome::Ready(PreparedSearch {
             names,
             sw,
+            refresh_sw: base_sw,
+            fast_path_exact,
             ops,
             clean_query,
             intent,
@@ -516,7 +590,12 @@ impl<'a> Engine<'a> {
                 }
             }
         } else {
-            if prep.sw.mode == crate::switches::Mode::Lexical {
+            // Name *why* the provider stayed out of the picture. An automatic
+            // fast-path downgrade and an explicit `--mode lexical` both land in
+            // this branch, and the two are not the same promise to the caller.
+            if prep.fast_path_exact {
+                trace.notes.push("fast_path:strict_exact".into());
+            } else if prep.sw.mode == crate::switches::Mode::Lexical {
                 trace.notes.push("mode:lexical".into());
             }
             None
@@ -1033,17 +1112,22 @@ impl<'a> Engine<'a> {
                                     .unwrap_or_default()
                             })
                             .collect();
+                        // Collapse identical bodies within this one request so
+                        // the reranker sees distinct texts only; each source's
+                        // score is fanned back by `index_map` below.
+                        let (unique_docs, index_map) = dedup_rerank_docs(docs);
                         let t_r = Instant::now();
                         let rerank_res =
-                            client.rerank_bounded(&prep.clean_query, &docs, rerank_timeout);
+                            client.rerank_bounded(&prep.clean_query, &unique_docs, rerank_timeout);
                         trace.routing.rerank_ms = t_r.elapsed().as_millis();
                         match rerank_res {
-                            Ok(scores) => {
-                                for (h, rs) in scored.iter_mut().zip(scores.iter()) {
+                            Ok(unique_scores) => {
+                                for (h, uidx) in scored[..pool].iter_mut().zip(index_map.iter()) {
+                                    let rs = unique_scores[*uidx];
                                     let blended = 0.4 * h.score + 0.6 * rs;
                                     h.score = blended.clamp(0.0, 1.0);
                                     if let Some(bd) = h.score_breakdown.as_mut() {
-                                        bd.rerank = *rs;
+                                        bd.rerank = rs;
                                         bd.rerank_applied = true;
                                         bd.final_score = h.score;
                                     }
@@ -1107,6 +1191,20 @@ impl<'a> Engine<'a> {
             trace.notes.push(format!("autocut:{dropped}"));
         }
 
+        // Files view: a deduplicated per-file list. Collapse to one entry per
+        // `(collection, path)`, keeping the first occurrence (highest score,
+        // since `pruned` is score-descending), and skip body/title/neighbour
+        // hydration entirely — this projection exists to answer "which files"
+        // without paying for snippets. The merged list may be shorter than
+        // `req.limit`; never widen recall to pad it back up.
+        if req.view == crate::model::SearchView::Files && !keep_all {
+            let mut seen: std::collections::HashSet<(String, String)> =
+                std::collections::HashSet::new();
+            pruned.retain(|h| seen.insert((h.collection.clone(), h.path.clone())));
+            trace.routing.hydrate_ms = trace.hydrate_elapsed.as_millis();
+            return pruned;
+        }
+
         // Only the survivors need snippets and neighbour windows.
         let context = if prep.sw.neighbour_readback { req.context_chunks } else { 0 };
         let t_h = Instant::now();
@@ -1138,11 +1236,39 @@ impl<'a> Engine<'a> {
     ) -> SearchResponse {
         let took_ms = trace.started.elapsed().as_millis();
         trace.routing.total_ms = took_ms;
+
+        // Display-only scope notes: one per matched `(collection, prefix)`, in
+        // hit order. Computed from `hits` before they are consumed by either
+        // projection, and emitted for both views. Never injects body/FTS/embed.
+        let contexts =
+            self.collect_contexts(hits.iter().map(|h| (h.collection.as_str(), h.path.as_str())));
+
+        let (hits_out, view, files) = if req.view == crate::model::SearchView::Files {
+            let file_hits: Vec<crate::model::FileHit> = hits
+                .into_iter()
+                .map(|h| crate::model::FileHit {
+                    chunk_id: h.chunk_id,
+                    collection: h.collection,
+                    path: h.path,
+                    line_start: h.line_start,
+                    line_end: h.line_end,
+                    score: h.score,
+                    score_breakdown: h.score_breakdown,
+                })
+                .collect();
+            (Vec::new(), Some("files".to_string()), Some(file_hits))
+        } else {
+            (hits, None, None)
+        };
+
         let mut resp = SearchResponse {
             ok: true,
             query: req.query.to_string(),
             collections: prep.names,
-            hits,
+            hits: hits_out,
+            view,
+            files,
+            contexts,
             notes: trace.notes,
             took_ms,
             off_topic: trace.routing.off_topic.clone(),
@@ -1153,14 +1279,19 @@ impl<'a> Engine<'a> {
         // number a caller reads is the retrieval and never a spawn. Launched up
         // front it would detach a `keen index --background` that saturates a
         // small box for seconds and slow the very query that asked for it.
+        //
+        // It reads `prep.refresh_sw` (the caller's mode), not `prep.sw`: a
+        // single automatic strict-exact fast-path answer must not flip the
+        // background refresh to `--no-embed`, while an explicit `--mode lexical`
+        // still does.
         resp.notes
-            .extend(self.refresh_notes(allow_auto_sync, &resp.collections, &prep.sw));
+            .extend(self.refresh_notes(allow_auto_sync, &resp.collections, &prep.refresh_sw));
         if should_log_slow_search(allow_auto_sync, took_ms) {
             self.log_slow_search(
                 req.query.len(),
                 &trace.routing,
                 &resp.collections,
-                resp.hits.len(),
+                resp.files.as_ref().map_or(resp.hits.len(), Vec::len),
                 took_ms,
             );
         }
@@ -1246,16 +1377,59 @@ impl<'a> Engine<'a> {
     ) -> SearchResponse {
         let took_ms = started.elapsed().as_millis();
         routing.total_ms = took_ms;
+        let (view, files, hits) = if req.view == crate::model::SearchView::Files {
+            (Some("files".to_string()), Some(Vec::new()), Vec::new())
+        } else {
+            (None, None, Vec::new())
+        };
         SearchResponse {
             ok: true,
             query: req.query.to_string(),
             collections,
-            hits: Vec::new(),
+            hits,
+            view,
+            files,
+            contexts: Vec::new(),
             notes,
             took_ms,
             off_topic: routing.off_topic.clone(),
             routing: if req.explain { Some(routing) } else { None },
         }
+    }
+
+    /// Display-only one-line scope notes for the collections/directories that
+    /// actually matched, deduplicated to one note per `(collection, prefix)` in
+    /// first-seen order.
+    ///
+    /// Matching is delegated to [`crate::config::Collection::describe_path`], so
+    /// `api` never matches `api-old/`, the longest configured prefix wins, and a
+    /// collection-level `description` is the fallback. This runs on the hit
+    /// list alone: it reads no body text, FTS, embeddings, or the reranker.
+    fn collect_contexts<'b>(
+        &self,
+        items: impl Iterator<Item = (&'b str, &'b str)>,
+    ) -> Vec<crate::model::ContextNote> {
+        let mut out: Vec<crate::model::ContextNote> = Vec::new();
+        let mut seen: std::collections::HashSet<(String, Option<String>)> =
+            std::collections::HashSet::new();
+        for (coll, path) in items {
+            let Some(collection) = self.cfg.collection(coll) else {
+                continue;
+            };
+            let Some((prefix, desc)) = collection.describe_path(path) else {
+                continue;
+            };
+            let key = (coll.to_string(), prefix.clone());
+            if !seen.insert(key) {
+                continue;
+            }
+            out.push(crate::model::ContextNote {
+                collection: coll.to_string(),
+                prefix,
+                description: desc.to_string(),
+            });
+        }
+        out
     }
 
     /// Group each hit's chunk id by the collection it already carries.
@@ -1674,6 +1848,13 @@ impl SearchTrace {
 struct PreparedSearch {
     names: Vec<String>,
     sw: crate::switches::Switches,
+    /// The switches `req.mode` alone resolves to, kept off the fast-path
+    /// downgrade so the background-refresh gate embeds exactly what the caller's
+    /// mode implies (a single automatic fast-path query must not stop the
+    /// refresh embeddings; an explicit `--mode lexical` still passes `--no-embed`).
+    refresh_sw: crate::switches::Switches,
+    /// `true` when the strict-exact lexical fast path fired.
+    fast_path_exact: bool,
     ops: crate::query::Operators,
     clean_query: String,
     intent: crate::model::Intent,
@@ -2040,6 +2221,8 @@ include_by_default = true
             explain: true,
             lex_hints: Vec::new(),
             mode: Default::default(),
+            mode_explicit: false,
+            view: crate::model::SearchView::Hits,
             full_blood: None,
         }
     }
@@ -2273,6 +2456,8 @@ include_by_default = true
                 explain: true,
                 lex_hints: Vec::new(),
             mode: Default::default(),
+            mode_explicit: false,
+            view: crate::model::SearchView::Hits,
             full_blood: None,
                 })
             .unwrap()
@@ -2417,6 +2602,8 @@ recency_half_life_days = 365
                 explain: true,
                 lex_hints: Vec::new(),
             mode: Default::default(),
+            mode_explicit: false,
+            view: crate::model::SearchView::Hits,
             full_blood: None,
                 })
             .unwrap()
@@ -2531,6 +2718,8 @@ include_by_default = true
                 explain: true,
                 lex_hints: Vec::new(),
             mode: Default::default(),
+            mode_explicit: false,
+            view: crate::model::SearchView::Hits,
             full_blood: None,
                 })
             .unwrap();
@@ -2559,6 +2748,8 @@ include_by_default = true
                 explain: true,
                 lex_hints: Vec::new(),
             mode: Default::default(),
+            mode_explicit: false,
+            view: crate::model::SearchView::Hits,
             full_blood: None,
                 })
             .unwrap();
@@ -2648,6 +2839,8 @@ include_by_default = true
             explain: true,
             lex_hints: Vec::new(),
             mode: Default::default(),
+            mode_explicit: false,
+            view: crate::model::SearchView::Hits,
             full_blood: None,
         }
     }
@@ -2921,6 +3114,8 @@ include_by_default = true
             explain: true,
             lex_hints: Vec::new(),
             mode: Default::default(),
+            mode_explicit: false,
+            view: crate::model::SearchView::Hits,
             full_blood: None,
         }
     }
@@ -3230,6 +3425,8 @@ groups = [["K8s", "Kubernetes"]]"#,
             explain: true,
             lex_hints: Vec::new(),
             mode: crate::switches::Mode::Hybrid,
+            mode_explicit: false,
+            view: crate::model::SearchView::Hits,
             full_blood: None,
         }
     }
@@ -3641,6 +3838,8 @@ include_by_default = true
             explain: true,
             lex_hints: vec!["检索底座".into()],
             mode: crate::switches::Mode::Hybrid,
+            mode_explicit: false,
+            view: crate::model::SearchView::Hits,
             full_blood: None,
         };
 
@@ -3753,6 +3952,8 @@ include_by_default = true
                 explain: true,
                 lex_hints: Vec::new(),
                 mode: crate::switches::Mode::Hybrid,
+                mode_explicit: false,
+                view: crate::model::SearchView::Hits,
                 full_blood: None,
             })
             .unwrap();
@@ -3773,6 +3974,8 @@ include_by_default = true
                 explain: true,
                 lex_hints: Vec::new(),
                 mode: crate::switches::Mode::Hybrid,
+                mode_explicit: false,
+                view: crate::model::SearchView::Hits,
                 full_blood: None,
             })
             .unwrap();
@@ -3839,6 +4042,8 @@ include_by_default = true
                 explain: true,
                 lex_hints: Vec::new(),
                 mode: crate::switches::Mode::Hybrid,
+                mode_explicit: false,
+                view: crate::model::SearchView::Hits,
                 full_blood: None,
             })
             .unwrap();
@@ -3974,6 +4179,8 @@ include_by_default = true
             explain: true,
             lex_hints: hints.iter().map(|s| s.to_string()).collect(),
             mode: Default::default(),
+            mode_explicit: false,
+            view: crate::model::SearchView::Hits,
             full_blood: None,
         })
         .unwrap()
@@ -4141,6 +4348,8 @@ recency_half_life_days = 3650.0
             explain: true,
             lex_hints: Vec::new(),
             mode: Default::default(),
+            mode_explicit: false,
+            view: crate::model::SearchView::Hits,
             full_blood: None,
         })
         .unwrap()
@@ -4308,6 +4517,8 @@ mod dynamic_caps {
             explain: true,
             lex_hints: Vec::new(),
             mode,
+            mode_explicit: false,
+            view: crate::model::SearchView::Hits,
             full_blood: None,
         }
     }
@@ -4592,6 +4803,595 @@ embed = false
             "pool must return more than req.limit: {}",
             pool.hits.len()
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+// ---- Wave 2: files view, strict-exact fast path, contexts, rerank dedup -----
+
+#[cfg(test)]
+mod wave2_tests {
+    use super::*;
+    use crate::chunk::ChunkOptions;
+    use crate::model::SearchView;
+    use crate::scan::ScanOptions;
+    use crate::writer::{index_collection, EmbedPass, IndexMode, IndexPlan};
+    use std::fs;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    fn fresh_root(tag: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "keen-wave2-{}-{}",
+            tag,
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn index_coll(coll: &str, vault: &Path, idx: &Path, embed_url: Option<&str>) {
+        let db = idx.join("collections").join(format!("{coll}.sqlite"));
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let plan = IndexPlan {
+            vault_root: vault,
+            db_path: &db,
+            collection: coll,
+            scan: ScanOptions::default(),
+            chunk: ChunkOptions::default(),
+            dims: 8,
+            quant: "int8",
+            provider_id: "none",
+            model_id: "",
+            embed: None,
+        };
+        match embed_url {
+            Some(url) => {
+                let ecfg: Config = toml::from_str(&format!(
+                    "[provider]\nkind = \"openai-compatible\"\nbase_url = \"{url}\"\nmodel = \"mock-embed\"\nnative_dims = 8\n"
+                ))
+                .unwrap();
+                let e = crate::provider::Embedder::from_config(&ecfg).unwrap().unwrap();
+                index_collection(
+                    &IndexPlan {
+                        embed: Some(EmbedPass { embedder: &e, concurrency: 1, max_pending: 0 }),
+                        ..plan
+                    },
+                    IndexMode::Manual,
+                )
+                .unwrap();
+            }
+            None => {
+                index_collection(&plan, IndexMode::Manual).unwrap();
+            }
+        }
+    }
+
+    fn request<'a>(q: &'a str, colls: &[&str], limit: usize) -> SearchRequest<'a> {
+        SearchRequest {
+            query: q,
+            collections: colls.iter().map(|s| s.to_string()).collect(),
+            limit,
+            min_score: 0.0,
+            filter: None,
+            context_chunks: 0,
+            rerank: Some(false),
+            explain: true,
+            lex_hints: Vec::new(),
+            mode: crate::switches::Mode::Hybrid,
+            mode_explicit: false,
+            view: SearchView::Hits,
+            full_blood: None,
+        }
+    }
+
+    fn has_note(r: &SearchResponse, want: &str) -> bool {
+        r.notes.iter().any(|n| n == want)
+    }
+
+    /// `(base_url, every request's documents array, request count)`.
+    type CapturingRerankStub = (String, Arc<Mutex<Vec<Vec<String>>>>, Arc<AtomicUsize>);
+
+    /// Rerank stub that records the `documents` array of every request.
+    fn capturing_rerank_stub() -> CapturingRerankStub {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let seen_docs = Arc::new(Mutex::new(Vec::new()));
+        let seen_docs2 = seen_docs.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls2 = calls.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(v) =
+                        line.trim().to_ascii_lowercase().strip_prefix("content-length:")
+                    {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; len];
+                let _ = reader.read_exact(&mut body);
+                calls2.fetch_add(1, Ordering::SeqCst);
+                let req: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let docs: Vec<String> = req["documents"]
+                    .as_array()
+                    .map(|a| a.iter().map(|v| v.as_str().unwrap_or("").to_string()).collect())
+                    .unwrap_or_default();
+                seen_docs2.lock().unwrap().push(docs);
+                let n = req["documents"].as_array().map(|a| a.len()).unwrap_or(0);
+                let results: Vec<serde_json::Value> = (0..n)
+                    .map(|i| serde_json::json!({ "index": i, "relevance_score": 0.9 }))
+                    .collect();
+                let out = serde_json::json!({ "results": results }).to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    out.len(),
+                    out
+                );
+            }
+        });
+        (url, seen_docs, calls)
+    }
+
+    // ---- Item 1: files view -------------------------------------------------
+
+    #[test]
+    fn files_view_deduplicates_per_collection_and_path_and_skips_hydration() {
+        let root = fresh_root("files-view");
+        let va = root.join("va");
+        let vb = root.join("vb");
+        fs::create_dir_all(&va).unwrap();
+        fs::create_dir_all(&vb).unwrap();
+        // `big.md` is long enough to produce several matching chunks; after the
+        // per-path quota the Hits view shows more than one, the Files view one.
+        let para = "现金流是资金流入与流出的时间序列，每一段都在复盘现金流。\n\n";
+        let big = format!("# 现金流\n\n{}", para.repeat(40));
+        assert!(big.chars().count() > 1000, "fixture must span several windows");
+        fs::write(va.join("big.md"), &big).unwrap();
+        fs::write(va.join("shared.md"), "# 共享\n\n这里的现金流记录同一路径不同集合。\n").unwrap();
+        fs::write(vb.join("shared.md"), "# 共享\n\n另一个集合里也有现金流。\n").unwrap();
+
+        let (rerank_url, _docs, rerank_calls) = capturing_rerank_stub();
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[provider]
+kind = "none"
+
+[reranker]
+enabled = true
+base_url = "{rerank_url}"
+model = "mock-rerank"
+timeout_secs = 5
+
+[reranker.margin_bypass]
+enabled = false
+
+[search]
+auto_sync = false
+full_blood = false
+autocut_enabled = false
+
+[[collections]]
+name = "a"
+path = {va}
+include_by_default = true
+
+[[collections]]
+name = "b"
+path = {vb}
+include_by_default = true
+"#,
+            va = serde_json::json!(va),
+            vb = serde_json::json!(vb),
+        ))
+        .unwrap();
+        let idx = root.join("state");
+        index_coll("a", &va, &idx, None);
+        index_coll("b", &vb, &idx, None);
+        let engine = Engine::new(&cfg, idx.clone());
+
+        // Hits view: `big.md` yields more than one surviving chunk before dedup.
+        let mut hreq = request("现金流", &["a", "b"], 10);
+        hreq.rerank = Some(false);
+        let hits_view = engine.search(&hreq).unwrap();
+        let big_hits = hits_view.hits.iter().filter(|h| h.path == "big.md").count();
+        assert!(
+            big_hits >= 2,
+            "fixture: Hits view must keep multiple big.md chunks, got {big_hits}: {:?}",
+            hits_view.hits.iter().map(|h| (&h.collection, &h.path)).collect::<Vec<_>>()
+        );
+
+        // Files view without rerank: one entry per (collection, path), zero hydration.
+        let mut freq = request("现金流", &["a", "b"], 10);
+        freq.view = SearchView::Files;
+        freq.rerank = Some(false);
+        let before_no_rr = rerank_calls.load(Ordering::SeqCst);
+        let files_view = engine.search(&freq).unwrap();
+        assert_eq!(rerank_calls.load(Ordering::SeqCst), before_no_rr, "rerank=false skips reranker");
+        let big_files = files_view.files.as_ref().unwrap().iter().filter(|f| f.path == "big.md").count();
+        assert_eq!(big_files, 1, "same collection+path must collapse to the top-scoring entry");
+        let shared = files_view.files.as_ref().unwrap().iter().filter(|f| f.path == "shared.md").count();
+        assert_eq!(shared, 2, "same path in two collections must both be kept");
+        assert_eq!(
+            files_view.routing.as_ref().unwrap().hydrate_ms,
+            0,
+            "files view must skip snippet/neighbour hydration"
+        );
+        assert!(files_view.hits.is_empty(), "files view must not populate chunk hits");
+
+        // JSON shape: view="files" + files, no "hits" key.
+        let json = serde_json::to_string(&files_view).unwrap();
+        assert!(json.contains(r#""view":"files""#), "{json}");
+        assert!(json.contains(r#""files":["#), "expected a files array: {json}");
+        assert!(!json.contains(r#""hits":"#), "files view must omit hits: {json}");
+
+        // Rerank still runs under the files view.
+        let mut freq_rr = request("现金流", &["a", "b"], 10);
+        freq_rr.view = SearchView::Files;
+        freq_rr.rerank = Some(true);
+        let before = rerank_calls.load(Ordering::SeqCst);
+        let files_rr = engine.search(&freq_rr).unwrap();
+        assert!(
+            rerank_calls.load(Ordering::SeqCst) > before,
+            "an explicit rerank=true must still call the reranker under the files view"
+        );
+        assert!(
+            files_rr.files.as_ref().unwrap().iter().all(|f| f
+                .score_breakdown
+                .as_ref()
+                .map(|b| b.rerank_applied)
+                .unwrap_or(false)),
+            "files view entries keep the reranked breakdown"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- Item 2: strict-exact fast path -------------------------------------
+
+    #[test]
+    fn strict_exact_fast_path_short_circuits_and_preserves_mixed_and_explicit_modes() {
+        let root = fresh_root("fast-path");
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        fs::write(vault.join("err.md"), "# 编译器\n\nE0425 是未找到名称的编译错误。\n").unwrap();
+        fs::write(vault.join("code.md"), "# 写入\n\natomic_write_json 负责原子写入。\n").unwrap();
+        fs::write(vault.join("path.md"), "# 搜索\n\n实现位于 src/search.rs 之中。\n").unwrap();
+        fs::write(vault.join("http.md"), "# 协议\n\nHTTP/2 支持多路复用。\n").unwrap();
+        fs::write(vault.join("cpp.md"), "# 语言\n\nC++ 的手动内存管理。\n").unwrap();
+        fs::write(vault.join("c.md"), "# 语言\n\n纯 C 语言只有结构体与指针。\n").unwrap();
+        fs::write(vault.join("macro.md"), "# 宏\n\nRust E0425 为什么在宏里才报错，这是个语义问题。\n").unwrap();
+        fs::write(vault.join("cash.md"), "# 复盘\n\n2025 现金流 复盘记录了整年的流水。\n").unwrap();
+        // Two documents sharing one uncached strict-exact code, so the
+        // rerank opt-out below has a multi-candidate pool (a single candidate
+        // is legitimately skipped as `single_candidate`).
+        fs::write(vault.join("dup1.md"), "# 模块\n\nE0433 出现在第一个模块里。\n").unwrap();
+        fs::write(vault.join("dup2.md"), "# 模块\n\nE0433 出现在第二个模块里。\n").unwrap();
+
+        let (embed_url, embed_log) = crate::testutil::start_stub();
+        let (rerank_url, _docs, rerank_calls) = capturing_rerank_stub();
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[provider]
+kind = "openai-compatible"
+base_url = "{embed_url}"
+model = "mock-embed"
+native_dims = 8
+
+[reranker]
+enabled = true
+base_url = "{rerank_url}"
+model = "mock-rerank"
+timeout_secs = 5
+
+[reranker.margin_bypass]
+enabled = false
+
+[search]
+auto_sync = false
+query_cache_enabled = true
+
+[[collections]]
+name = "wiki"
+path = {vault}
+include_by_default = true
+embed = true
+"#,
+            vault = serde_json::json!(vault),
+        ))
+        .unwrap();
+        let idx = root.join("state");
+        index_coll("wiki", &vault, &idx, Some(&embed_url));
+        let engine = Engine::new(&cfg, idx.clone());
+
+        let embed_before = embed_log.lock().unwrap().len();
+        let rerank_before = rerank_calls.load(Ordering::SeqCst);
+
+        // Fast path: no embed, no rerank, no query_cache.db, fast-path note.
+        for (q, want_path) in [
+            ("E0425", "err.md"),
+            ("atomic_write_json", "code.md"),
+            ("src/search.rs", "path.md"),
+            ("HTTP/2", "http.md"),
+            (r#""C++""#, "cpp.md"),
+        ] {
+            let r = engine.search(&request(q, &["wiki"], 10)).unwrap();
+            assert!(
+                has_note(&r, "fast_path:strict_exact"),
+                "query {q:?} must take the fast path; notes={:?}",
+                r.notes
+            );
+            assert!(
+                r.hits.iter().any(|h| h.path == want_path),
+                "query {q:?} must find {want_path}: {:?}",
+                r.hits.iter().map(|h| &h.path).collect::<Vec<_>>()
+            );
+            if q == r#""C++""# {
+                assert!(
+                    !r.hits.iter().any(|h| h.path == "c.md"),
+                    "quoted C++ must not match a pure-C document"
+                );
+            }
+        }
+        assert_eq!(
+            embed_log.lock().unwrap().len(),
+            embed_before,
+            "the strict-exact fast path must send zero embedding requests"
+        );
+        assert_eq!(
+            rerank_calls.load(Ordering::SeqCst),
+            rerank_before,
+            "the strict-exact fast path must send zero rerank requests"
+        );
+        assert!(
+            !idx.join("query_cache.db").exists(),
+            "the strict-exact fast path must not create query_cache.db"
+        );
+
+        // Mixed / semantic queries keep the full engine (embedding runs).
+        for q in ["Rust E0425 为什么在宏里才报错", "2025 现金流 复盘"] {
+            let before = embed_log.lock().unwrap().len();
+            let r = engine.search(&request(q, &["wiki"], 10)).unwrap();
+            assert!(
+                !has_note(&r, "fast_path:strict_exact"),
+                "query {q:?} must not be treated as strict exact"
+            );
+            assert!(
+                embed_log.lock().unwrap().len() > before,
+                "query {q:?} must call the embedder; notes={:?}",
+                r.notes
+            );
+        }
+
+        // Explicit mode opt-out.
+        let mut mreq = request("E0425", &["wiki"], 10);
+        mreq.mode_explicit = true;
+        let before = embed_log.lock().unwrap().len();
+        let r = engine.search(&mreq).unwrap();
+        assert!(!has_note(&r, "fast_path:strict_exact"), "mode_explicit must opt out");
+        assert!(embed_log.lock().unwrap().len() > before, "explicit hybrid must embed");
+
+        // Explicit rerank opt-out: an uncached strict-exact code that lives in
+        // two documents, so the hybrid path both embeds and reranks.
+        let mut rreq = request("E0433", &["wiki"], 10);
+        rreq.rerank = Some(true);
+        let before = embed_log.lock().unwrap().len();
+        let rr_before = rerank_calls.load(Ordering::SeqCst);
+        let r = engine.search(&rreq).unwrap();
+        assert!(!has_note(&r, "fast_path:strict_exact"), "rerank=true must opt out");
+        assert!(embed_log.lock().unwrap().len() > before, "rerank path must embed");
+        assert!(rerank_calls.load(Ordering::SeqCst) > rr_before, "rerank path must call reranker");
+
+        // live_probe (smoke_search) opt-out.
+        let before = embed_log.lock().unwrap().len();
+        let r = engine.smoke_search(&request("E0425", &["wiki"], 10)).unwrap();
+        assert!(!has_note(&r, "fast_path:strict_exact"), "live_probe must opt out");
+        assert!(
+            embed_log.lock().unwrap().len() > before,
+            "live_probe must exercise the provider; notes={:?}",
+            r.notes
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- Item 3: contexts ---------------------------------------------------
+
+    #[test]
+    fn contexts_emits_longest_prefix_once_per_scope_and_never_enters_reranker() {
+        let root = fresh_root("contexts");
+        let vault = root.join("vault");
+        fs::create_dir_all(vault.join("api")).unwrap();
+        fs::create_dir_all(vault.join("api-old")).unwrap();
+        fs::create_dir_all(vault.join("policy/2026")).unwrap();
+        fs::create_dir_all(vault.join("policy/other")).unwrap();
+        fs::write(vault.join("api/x.md"), "# 接口\n\n现金流相关的接口说明。\n").unwrap();
+        fs::write(vault.join("api/y.md"), "# 接口\n\n现金流相关的另一个接口。\n").unwrap();
+        fs::write(vault.join("api-old/x.md"), "# 旧接口\n\n现金流旧的接口记录。\n").unwrap();
+        fs::write(vault.join("policy/2026/a.md"), "# 政策\n\n2026 现金流政策。\n").unwrap();
+        fs::write(vault.join("policy/other/b.md"), "# 政策\n\n其他现金流政策。\n").unwrap();
+
+        let (rerank_url, seen_docs, rerank_calls) = capturing_rerank_stub();
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[provider]
+kind = "none"
+
+[reranker]
+enabled = true
+base_url = "{rerank_url}"
+model = "mock-rerank"
+timeout_secs = 5
+
+[reranker.margin_bypass]
+enabled = false
+
+[search]
+auto_sync = false
+
+[[collections]]
+name = "wiki"
+path = {vault}
+include_by_default = true
+description = "DESC_COLLECTION 通用说明"
+dir_descriptions = {{ api = "DESC_API 接口层", policy = "DESC_POLICY 政策层", "policy/2026" = "DESC_POLICY_2026 二〇二六政策" }}
+"#,
+            vault = serde_json::json!(vault),
+        ))
+        .unwrap();
+        let idx = root.join("state");
+        index_coll("wiki", &vault, &idx, None);
+        let engine = Engine::new(&cfg, idx.clone());
+
+        let mut req = request("现金流", &["wiki"], 10);
+        req.rerank = Some(true);
+        let resp = engine.search(&req).unwrap();
+
+        let ctx = &resp.contexts;
+        let api_notes = ctx.iter().filter(|c| c.prefix.as_deref() == Some("api")).count();
+        assert_eq!(api_notes, 1, "same directory must emit one note: {ctx:?}");
+        let p2026 = ctx.iter().filter(|c| c.prefix.as_deref() == Some("policy/2026")).count();
+        assert_eq!(p2026, 1, "deepest policy prefix appears once: {ctx:?}");
+        let policy_only = ctx.iter().filter(|c| c.prefix.as_deref() == Some("policy")).count();
+        assert_eq!(policy_only, 1, "policy/other yields the policy note: {ctx:?}");
+        assert!(
+            !ctx.iter().any(|c| c.prefix.as_deref() == Some("api-old")),
+            "api-old is not a configured prefix: {ctx:?}"
+        );
+        let fallback = ctx
+            .iter()
+            .find(|c| c.prefix.is_none())
+            .expect("api-old falls back to the collection description");
+        assert_eq!(fallback.description, "DESC_COLLECTION 通用说明");
+        // The 2026 file takes only the deepest description; not stacked.
+        let d2026 = ctx
+            .iter()
+            .find(|c| c.prefix.as_deref() == Some("policy/2026"))
+            .unwrap();
+        assert_eq!(d2026.description, "DESC_POLICY_2026 二〇二六政策");
+
+        // Reranker never receives a description line.
+        assert!(rerank_calls.load(Ordering::SeqCst) >= 1, "rerank stub must be hit");
+        for batch in seen_docs.lock().unwrap().iter() {
+            for doc in batch {
+                assert!(
+                    !doc.contains("DESC_"),
+                    "display-only description leaked into rerank input: {doc:?}"
+                );
+            }
+        }
+
+        // Files view carries the same contexts (order-independent: the two runs
+        // may rank hits differently, but the note set is the same).
+        let mut freq = request("现金流", &["wiki"], 10);
+        freq.view = SearchView::Files;
+        let fresp = engine.search(&freq).unwrap();
+        let mut a = resp.contexts.clone();
+        let mut b = fresp.contexts.clone();
+        let key = |c: &crate::model::ContextNote| (c.collection.clone(), c.prefix.clone(), c.description.clone());
+        a.sort_by_key(key);
+        b.sort_by_key(key);
+        assert_eq!(b, a, "files view must emit the same display-only contexts");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- Item 4: rerank dedup ----------------------------------------------
+
+    #[test]
+    fn rerank_deduplicates_identical_texts_and_fans_scores_back_to_all_sources() {
+        let root = fresh_root("rerank-dedup");
+        let va = root.join("va");
+        let vb = root.join("vb");
+        fs::create_dir_all(&va).unwrap();
+        fs::create_dir_all(&vb).unwrap();
+        // Two distinct bodies, each duplicated across the two collections: four
+        // files -> four candidates -> two distinct rerank documents.
+        let body_x = "# 现金流\n\n现金流是资金流入与流出的时间序列。\n";
+        let body_y = "# 现金流\n\n现金流用于按月复盘记录。\n";
+        fs::write(va.join("one.md"), body_x).unwrap();
+        fs::write(va.join("two.md"), body_y).unwrap();
+        fs::write(vb.join("one.md"), body_x).unwrap();
+        fs::write(vb.join("two.md"), body_y).unwrap();
+
+        let (rerank_url, seen_docs, rerank_calls) = capturing_rerank_stub();
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[provider]
+kind = "none"
+
+[reranker]
+enabled = true
+base_url = "{rerank_url}"
+model = "mock-rerank"
+timeout_secs = 5
+
+[reranker.margin_bypass]
+enabled = false
+
+[search]
+auto_sync = false
+
+[[collections]]
+name = "a"
+path = {va}
+include_by_default = true
+
+[[collections]]
+name = "b"
+path = {vb}
+include_by_default = true
+"#,
+            va = serde_json::json!(va),
+            vb = serde_json::json!(vb),
+        ))
+        .unwrap();
+        let idx = root.join("state");
+        index_coll("a", &va, &idx, None);
+        index_coll("b", &vb, &idx, None);
+        let engine = Engine::new(&cfg, idx.clone());
+
+        let mut req = request("现金流", &["a", "b"], 10);
+        req.rerank = Some(true);
+        let resp = engine.search(&req).unwrap();
+        assert!(rerank_calls.load(Ordering::SeqCst) >= 1, "rerank must run");
+        let last = seen_docs.lock().unwrap().last().cloned().unwrap_or_default();
+        assert_eq!(
+            last.len(),
+            2,
+            "identical bodies must collapse to two rerank documents: {last:?}"
+        );
+
+        let hits = &resp.hits;
+        assert_eq!(hits.len(), 4, "every source survives: {:?}", hits.iter().map(|h| (&h.collection, &h.path)).collect::<Vec<_>>());
+        let mut seen_pairs: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+        for h in hits {
+            let bd = h.score_breakdown.as_ref().expect("explain=true");
+            assert!(bd.rerank_applied, "every source must receive its fanned-back score");
+            assert!((bd.rerank - 0.9).abs() < 1e-6, "rerank score fanned back: {}", bd.rerank);
+            seen_pairs.insert((h.collection.clone(), h.path.clone()));
+        }
+        let expected: std::collections::HashSet<(String, String)> = [
+            ("a".to_string(), "one.md".to_string()),
+            ("a".to_string(), "two.md".to_string()),
+            ("b".to_string(), "one.md".to_string()),
+            ("b".to_string(), "two.md".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(seen_pairs, expected, "collection/path pairs must be preserved");
+
         let _ = fs::remove_dir_all(&root);
     }
 }

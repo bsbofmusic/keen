@@ -79,6 +79,7 @@ pub fn validate_get(
     path: Option<&str>,
     from_line: Option<usize>,
     max_lines: Option<usize>,
+    max_bytes: Option<usize>,
 ) -> Result<Vec<String>> {
     let mut unique: Vec<String> = Vec::new();
     for id in ids {
@@ -107,6 +108,9 @@ pub fn validate_get(
         if !(1..=MAX_WINDOW_LINES).contains(&n) {
             bail!("max_lines must be between 1 and {MAX_WINDOW_LINES}, got {n}");
         }
+    }
+    if max_bytes == Some(0) {
+        bail!("max_bytes must be >= 1, got 0");
     }
     Ok(unique)
 }
@@ -352,6 +356,151 @@ fn names(cs: &[&keen_core::config::Collection]) -> String {
     cs.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ")
 }
 
+/// The serialized byte length of a response: the strict currency of `--max-bytes`
+/// (and the MCP `max_bytes`). This is the real compact UTF-8 JSON length, so a
+/// Chinese character costs 3 bytes and an emoji 4 — never a `LENGTH()`-style
+/// character count.
+///
+/// The trailing newline the CLI line protocol adds is counted too, so a capped
+/// response printed by `print_json_capped` is bounded end to end, not just in
+/// the logical payload.
+fn json_bytes(v: &Value) -> usize {
+    serde_json::to_vec(v).map(|b| b.len() + 1).unwrap_or(usize::MAX)
+}
+
+/// One indexed chunk as the `get` block reports it. Kept in one place so the
+/// id path, the chunk path and the window path cannot drift apart.
+#[allow(clippy::too_many_arguments)]
+fn chunk_value(
+    id: &str,
+    collection: &str,
+    path: String,
+    title: Option<String>,
+    heading: Option<String>,
+    line_start: i64,
+    line_end: i64,
+    text: String,
+) -> Value {
+    json!({
+        "chunk_id": id,
+        "collection": collection,
+        "path": path,
+        "title": title,
+        "heading": heading,
+        "line_start": line_start,
+        "line_end": line_end,
+        "text": text,
+    })
+}
+
+/// What a truncated response says about the unit that would not fit: the bytes
+/// that unit needs and a human hint. `None` when the next unit does fit.
+type OversizeHint = Option<(usize, String)>;
+
+/// The ids-mode resume cursor: `(next_id, remaining, oversize hint)`.
+type IdsTruncation<'a> = Option<(&'a str, usize, OversizeHint)>;
+
+/// The path-chunk resume cursor: `(next_line, remaining, oversize hint)`.
+type PathTruncation = Option<(i64, usize, OversizeHint)>;
+
+/// The ids-mode payload. Without `truncation` this is the plain, back-compatible
+/// shape; with it the response carries the resume cursor (and, for a zero-chunk
+/// response, the size the first chunk needs).
+fn ids_payload(chunks: &[Value], missing_ids: &[String], truncation: IdsTruncation<'_>) -> Value {
+    match truncation {
+        None => json!({
+            "ok": true,
+            "chunks": chunks,
+            "missing": missing_ids.len(),
+            "missing_ids": missing_ids,
+        }),
+        Some((next_id, remaining, hint)) => {
+            let mut obj = serde_json::Map::new();
+            obj.insert("ok".into(), json!(true));
+            obj.insert("chunks".into(), json!(chunks));
+            obj.insert("missing".into(), json!(missing_ids.len()));
+            obj.insert("missing_ids".into(), json!(missing_ids));
+            obj.insert("truncated".into(), json!(true));
+            obj.insert("next_id".into(), json!(next_id));
+            obj.insert("remaining".into(), json!(remaining));
+            if let Some((needed, hint)) = hint {
+                obj.insert("next_chunk_bytes".into(), json!(needed));
+                obj.insert("hint".into(), json!(hint));
+            }
+            Value::Object(obj)
+        }
+    }
+}
+
+/// The path-chunk payload; the truncated form adds `next_line` so a caller can
+/// resume with `--from-line <next_line>`.
+fn path_payload(path: &str, collection: &str, chunks: &[Value], truncation: PathTruncation) -> Value {
+    match truncation {
+        None => json!({
+            "ok": true,
+            "path": path,
+            "collection": collection,
+            "chunks": chunks,
+        }),
+        Some((next_line, remaining, hint)) => {
+            let mut obj = serde_json::Map::new();
+            obj.insert("ok".into(), json!(true));
+            obj.insert("path".into(), json!(path));
+            obj.insert("collection".into(), json!(collection));
+            obj.insert("chunks".into(), json!(chunks));
+            obj.insert("truncated".into(), json!(true));
+            obj.insert("next_line".into(), json!(next_line));
+            obj.insert("remaining".into(), json!(remaining));
+            if let Some((needed, hint)) = hint {
+                obj.insert("next_chunk_bytes".into(), json!(needed));
+                obj.insert("hint".into(), json!(hint));
+            }
+            Value::Object(obj)
+        }
+    }
+}
+
+/// The line-window payload. `chunks` is passed whole so a zero-line minimal
+/// response can carry `chunks: []` and `line_end = from - 1`.
+#[allow(clippy::too_many_arguments)]
+fn window_response(
+    rel: &str,
+    collection: &str,
+    chunks: Value,
+    from: usize,
+    max: usize,
+    line_end: usize,
+    total: usize,
+    stale: bool,
+    truncated: Option<(usize, Option<(usize, String)>)>,
+) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("ok".into(), json!(true));
+    obj.insert("path".into(), json!(rel));
+    obj.insert("collection".into(), json!(collection));
+    obj.insert("chunks".into(), chunks);
+    obj.insert(
+        "window".into(),
+        json!({
+            "from_line": from,
+            "max_lines": max,
+            "line_start": from,
+            "line_end": line_end,
+            "total_lines": total,
+        }),
+    );
+    obj.insert("stale".into(), json!(stale));
+    if let Some((next_line, hint)) = truncated {
+        obj.insert("truncated".into(), json!(true));
+        obj.insert("next_line".into(), json!(next_line));
+        if let Some((needed, hint)) = hint {
+            obj.insert("next_chunk_bytes".into(), json!(needed));
+            obj.insert("hint".into(), json!(hint));
+        }
+    }
+    Value::Object(obj)
+}
+
 /// Fetch chunk text by ids or by path, optionally as an exact line window of
 /// the source file. One implementation, called from `keen get` and from the
 /// `keen_get` MCP tool. Callers run [`validate_get`] first.
@@ -361,6 +510,13 @@ fn names(cs: &[&keen_core::config::Collection]) -> String {
 /// approximate line numbers. The window exists because a caller reading a
 /// 5,000-line manuscript to find one paragraph otherwise pays for the whole
 /// file in its context window.
+///
+/// `max_bytes` caps the whole serialized response — the real UTF-8 byte length
+/// of the compact JSON plus the CLI's trailing newline, never a character count.
+/// Whenever this returns `Ok`, the hard invariant `json_bytes(&out) <= budget`
+/// holds; a response that cannot meet it is either truncated with a resume
+/// cursor or refused with a clear parameter error.
+#[allow(clippy::too_many_arguments)]
 pub fn get_windowed(
     cfg: &Config,
     index_dir: &Path,
@@ -368,19 +524,276 @@ pub fn get_windowed(
     path: Option<&str>,
     from_line: Option<usize>,
     max_lines: Option<usize>,
+    max_bytes: Option<usize>,
     collections: &[String],
 ) -> Result<Value> {
-    if from_line.is_none() && max_lines.is_none() {
-        return get(cfg, index_dir, ids, path, collections);
+    let cs = selected(cfg, index_dir, collections)?;
+    get_bounded(index_dir, &cs, ids, path, from_line, max_lines, max_bytes)
+}
+
+/// Shared core: resolves the mode and validates once, so `get` (no byte cap)
+/// and `get_windowed` (with or without one) never diverge.
+fn get_bounded(
+    index_dir: &Path,
+    cs: &[&keen_core::config::Collection],
+    ids: Vec<String>,
+    path: Option<&str>,
+    from_line: Option<usize>,
+    max_lines: Option<usize>,
+    max_bytes: Option<usize>,
+) -> Result<Value> {
+    let ids = validate_get(ids, path, from_line, max_lines, max_bytes)?;
+    if let Some(p) = path {
+        if from_line.is_none() && max_lines.is_none() {
+            return get_by_path_chunks(index_dir, cs, p, max_bytes);
+        }
+        return get_by_window(index_dir, cs, p, from_line, max_lines, max_bytes);
     }
-    // Cheap, and keeps a direct caller from reaching the slicing below with a
-    // zero-sized or id-based window.
-    validate_get(ids, path, from_line, max_lines)?;
-    let Some(rel) = path else { bail!("either ids or path is required") };
+    get_by_ids(index_dir, cs, &ids, max_bytes)
+}
+
+/// Path A: chunk text by ids. Lookups walk the requested ids in order and, for
+/// each, every opened collection in collection order — so request order is
+/// preserved instead of being scrambled by a collection-outer loop.
+///
+/// With a `max_bytes` budget, ids past the cut are never looked at, so they are
+/// never reported as missing; the response carries `next_id`/`remaining` and the
+/// caller resumes from there.
+fn get_by_ids(
+    index_dir: &Path,
+    cs: &[&keen_core::config::Collection],
+    ids: &[String],
+    max_bytes: Option<usize>,
+) -> Result<Value> {
+    use rusqlite::OptionalExtension;
+
+    let mut conns: Vec<(String, rusqlite::Connection)> = Vec::new();
+    for c in cs {
+        let db = db_path(index_dir, &c.name);
+        if !db.exists() {
+            continue;
+        }
+        let conn =
+            keen_core::schema::open_ro(&db).with_context(|| format!("collection `{}`", c.name))?;
+        conns.push((c.name.clone(), conn));
+    }
+
+    // Does this exact page fit the budget? `None` budget always fits (original
+    // behavior).
+    let fits = |chunks: &[Value], missing: &[String], shell: Option<(&str, usize)>| -> bool {
+        match max_bytes {
+            None => true,
+            Some(budget) => {
+                json_bytes(&ids_payload(chunks, missing, shell.map(|(n, r)| (n, r, None)))) <= budget
+            }
+        }
+    };
+
+    let mut chunks: Vec<Value> = Vec::new();
+    let mut missing_ids: Vec<String> = Vec::new();
+
+    for (idx, id) in ids.iter().enumerate() {
+        let mut matched: Vec<Value> = Vec::new();
+        for (cname, conn) in &conns {
+            type GetRow = (String, Option<String>, Option<String>, i64, i64, String);
+            let mut stmt = conn.prepare(
+                "SELECT c.path, d.title, c.heading, c.line_start, c.line_end, c.text
+                 FROM chunks c LEFT JOIN docs d ON d.path = c.path WHERE c.chunk_id = ?1",
+            )?;
+            let row: Option<GetRow> = stmt
+                .query_row([id.as_str()], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+                })
+                .optional()?;
+            if let Some((p, title, heading, ls, le, text)) = row {
+                matched.push(chunk_value(id.as_str(), cname.as_str(), p, title, heading, ls, le, text));
+            }
+        }
+
+        // The worst-case truncation shell this page needs if a later id is cut:
+        // the resume point is the *next* requested id.
+        let shell = ids.get(idx + 1).map(|next| (next.as_str(), ids.len() - (idx + 1)));
+
+        if matched.is_empty() {
+            missing_ids.push(id.clone());
+            if fits(&chunks, &missing_ids, shell) {
+                continue;
+            }
+            // Undo: this id did not make it in, so it must not be counted as
+            // missing — it is where the next page resumes.
+            missing_ids.pop();
+            if !chunks.is_empty() {
+                return Ok(ids_payload(&chunks, &missing_ids, Some((id.as_str(), ids.len() - idx, None))));
+            }
+            let remaining = ids.len() - idx;
+            let needed =
+                json_bytes(&ids_payload(&chunks, &missing_ids, Some((id.as_str(), remaining, None))));
+            bail!(
+                "max_bytes ({}) is too small for the minimal response ({needed} bytes); it cannot even record the missing ids (raise max_bytes)",
+                max_bytes.unwrap_or(0)
+            );
+        }
+
+        let mut candidate = chunks.clone();
+        candidate.extend(matched);
+        if fits(&candidate, &missing_ids, shell) {
+            chunks = candidate;
+            continue;
+        }
+
+        // This id's chunk does not fit.
+        if !chunks.is_empty() {
+            // The previous iteration already proved this exact page (same shell,
+            // next_id = this id) fits, so returning it is safe.
+            return Ok(ids_payload(&chunks, &missing_ids, Some((id.as_str(), ids.len() - idx, None))));
+        }
+
+        // The very first chunk found does not fit. Report exactly how big a page
+        // holding just it would be.
+        let needed = json_bytes(&ids_payload(
+            &candidate,
+            &missing_ids,
+            shell.map(|(n, r)| (n, r, None)),
+        ));
+        let hint = format!(
+            "increase max_bytes to at least {needed} or fetch by path with from_line/max_lines"
+        );
+        let remaining = ids.len() - idx;
+        let minimal = ids_payload(&[], &missing_ids, Some((id.as_str(), remaining, Some((needed, hint)))));
+        let min_bytes = json_bytes(&minimal);
+        if min_bytes <= max_bytes.unwrap_or(0) {
+            return Ok(minimal);
+        }
+        bail!(
+            "max_bytes ({}) is too small for the minimal response ({min_bytes} bytes); first chunk `{id}` needs {needed} bytes (or use path with from_line/max_lines)",
+            max_bytes.unwrap_or(0)
+        );
+    }
+
+    if chunks.is_empty() {
+        bail!("not_found: none of the {} requested id(s) exists in {}", ids.len(), names(cs));
+    }
+    Ok(ids_payload(&chunks, &missing_ids, None))
+}
+
+/// Path B: the indexed chunks of one document by path, without a line window.
+/// Truncation reports `next_line` (a chunk's `line_start`) so the caller can
+/// continue with `--path <p> --from-line <next_line>`.
+fn get_by_path_chunks(
+    index_dir: &Path,
+    cs: &[&keen_core::config::Collection],
+    p: &str,
+    max_bytes: Option<usize>,
+) -> Result<Value> {
+    let (c, _) = find_document(index_dir, cs, p)?;
+    let conn = keen_core::schema::open_ro(&db_path(index_dir, &c.name))?;
+    let mut stmt = conn.prepare(
+        "SELECT seq, line_start, line_end, heading, text FROM chunks
+         WHERE path = ?1 ORDER BY seq ASC",
+    )?;
+    // (line_start, chunk value) in seq order.
+    let mut rows: Vec<(i64, Value)> = Vec::new();
+    {
+        let iter = stmt.query_map([p], |r| {
+            Ok((
+                r.get::<_, i64>(1)?,
+                json!({
+                    "seq": r.get::<_, i64>(0)?,
+                    "line_start": r.get::<_, i64>(1)?,
+                    "line_end": r.get::<_, i64>(2)?,
+                    "heading": r.get::<_, Option<String>>(3)?,
+                    "text": r.get::<_, String>(4)?,
+                    "collection": c.name,
+                }),
+            ))
+        })?;
+        for row in iter {
+            rows.push(row?);
+        }
+    }
+
+    let total = rows.len();
+    let budget = match max_bytes {
+        None => {
+            let chunks: Vec<Value> = rows.iter().map(|(_, v)| v.clone()).collect();
+            return Ok(path_payload(p, &c.name, &chunks, None));
+        }
+        Some(b) => b,
+    };
+
+    let mut kept: Vec<Value> = Vec::new();
+    let mut i = 0;
+    while i < total {
+        kept.push(rows[i].1.clone());
+        let more = i + 1 < total;
+        let page = if more {
+            let next_line = rows[i + 1].0;
+            let rem = total - (i + 1);
+            path_payload(p, &c.name, &kept, Some((next_line, rem, None)))
+        } else {
+            path_payload(p, &c.name, &kept, None)
+        };
+        if json_bytes(&page) <= budget {
+            i += 1;
+            continue;
+        }
+
+        // This chunk does not fit.
+        if kept.len() > 1 {
+            // Drop it; the previous iteration proved this page (same shell,
+            // next_line = this chunk's line_start) fits.
+            kept.pop();
+            let next_line = rows[i].0;
+            let rem = total - i;
+            return Ok(path_payload(p, &c.name, &kept, Some((next_line, rem, None))));
+        }
+
+        // The first chunk alone does not fit.
+        let next_line = rows[i].0;
+        let rem = total - i;
+        let needed = if more {
+            let n2 = rows[i + 1].0;
+            json_bytes(&path_payload(p, &c.name, &kept, Some((n2, total - (i + 1), None))))
+        } else {
+            json_bytes(&path_payload(p, &c.name, &kept, None))
+        };
+        let hint = format!(
+            "increase max_bytes to at least {needed} or fetch by path with from_line/max_lines"
+        );
+        let minimal = path_payload(p, &c.name, &[], Some((next_line, rem, Some((needed, hint)))));
+        let min_bytes = json_bytes(&minimal);
+        if min_bytes <= budget {
+            return Ok(minimal);
+        }
+        bail!(
+            "max_bytes ({budget}) is too small for the minimal response ({min_bytes} bytes); first chunk of `{p}` needs {needed} bytes (or use from_line/max_lines)"
+        );
+    }
+
+    let out = path_payload(p, &c.name, &kept, None);
+    if json_bytes(&out) > budget {
+        bail!(
+            "max_bytes ({budget}) is too small for the minimal response ({} bytes); `{p}` has no chunks to return",
+            json_bytes(&out)
+        );
+    }
+    Ok(out)
+}
+
+/// Path C: an exact line window read from the source file. Truncation keeps
+/// whole lines and reports `next_line` so a caller stitches the original back
+/// together with `--from-line <next_line>`.
+fn get_by_window(
+    index_dir: &Path,
+    cs: &[&keen_core::config::Collection],
+    rel: &str,
+    from_line: Option<usize>,
+    max_lines: Option<usize>,
+    max_bytes: Option<usize>,
+) -> Result<Value> {
     let from = from_line.unwrap_or(1).max(1);
     let max = max_lines.unwrap_or(DEFAULT_WINDOW_LINES);
-    let cs = selected(cfg, index_dir, collections)?;
-    let (c, indexed_hash) = find_document(index_dir, &cs, rel)?;
+    let (c, indexed_hash) = find_document(index_dir, cs, rel)?;
 
     let root = Path::new(&c.path)
         .canonicalize()
@@ -399,22 +812,21 @@ pub fn get_windowed(
     let stale = keen_core::parse::doc_hash_of(&raw) != indexed_hash;
 
     let body = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-    // One pass over the file: count its lines and remember only the byte span
-    // of the requested window. Splitting the whole body into a `Vec<&str>` and
-    // joining the window back allocated one entry per line — a 5,000-line
-    // manuscript cost a vector of 5,000 slices and a rebuilt string to answer
-    // "give me 20 lines". Lines break on `\n` only, so a CRLF file keeps its
-    // `\r`, and a final newline does not start another line.
+    // One pass over the file: count its lines and remember the content end of
+    // each line from the window start onward. Lines break on `\n` only, so a
+    // CRLF file keeps its `\r`, and a final newline does not start another line.
     let wanted_end = from.saturating_add(max - 1);
-    let (mut total, mut win_start, mut last_end, mut offset) = (0usize, 0usize, 0usize, 0usize);
+    let (mut total, mut win_start) = (0usize, 0usize);
+    let mut win_line_ends: Vec<usize> = Vec::new();
+    let mut offset = 0usize;
     for line in body.split_inclusive('\n') {
         total += 1;
         let content_end = offset + line.len() - usize::from(line.ends_with('\n'));
         if total == from {
             win_start = offset;
         }
-        if total == wanted_end {
-            last_end = content_end;
+        if total >= from {
+            win_line_ends.push(content_end);
         }
         offset += line.len();
     }
@@ -422,31 +834,105 @@ pub fn get_windowed(
         bail!("from_line {from} is past the end of `{rel}` ({total} lines)");
     }
     let end = wanted_end.min(total);
-    // Either the scan reached the window's last line, or the window runs past
-    // EOF: then the text ends at the last line's content, which is one byte
-    // earlier than the body when the file ends with a newline.
-    let win_end = if end == wanted_end {
-        last_end
-    } else if body.ends_with('\n') {
-        body.len() - 1
-    } else {
-        body.len()
+    let win_count = end - from + 1;
+    win_line_ends.truncate(win_count);
+
+    let full_text = &body[win_start..*win_line_ends.last().unwrap()];
+    let full = window_response(
+        rel,
+        &c.name,
+        json!([{ "collection": c.name, "line_start": from, "line_end": end, "text": full_text }]),
+        from,
+        max,
+        end,
+        total,
+        stale,
+        None,
+    );
+
+    let budget = match max_bytes {
+        None => return Ok(full),
+        Some(b) => b,
     };
-    let text = &body[win_start..win_end];
-    Ok(json!({
-        "ok": true,
-        "path": rel,
-        "collection": c.name,
-        "chunks": [{ "collection": c.name, "line_start": from, "line_end": end, "text": text }],
-        "window": {
-            "from_line": from,
-            "max_lines": max,
-            "line_start": from,
-            "line_end": end,
-            "total_lines": total,
-        },
-        "stale": stale,
-    }))
+    if json_bytes(&full) <= budget {
+        return Ok(full);
+    }
+
+    // The full window overflows: find the largest whole-line prefix that fits.
+    let max_k = end - from;
+    if max_k >= 1 {
+        let (mut lo, mut hi, mut best) = (1usize, max_k, None::<usize>);
+        while lo <= hi {
+            let mid = (lo + hi) / 2;
+            let line_end = from + mid - 1;
+            let text = &body[win_start..win_line_ends[mid - 1]];
+            let page = window_response(
+                rel,
+                &c.name,
+                json!([{ "collection": c.name, "line_start": from, "line_end": line_end, "text": text }]),
+                from,
+                max,
+                line_end,
+                total,
+                stale,
+                Some((from + mid, None)),
+            );
+            if json_bytes(&page) <= budget {
+                best = Some(mid);
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        if let Some(k) = best {
+            let line_end = from + k - 1;
+            let text = &body[win_start..win_line_ends[k - 1]];
+            return Ok(window_response(
+                rel,
+                &c.name,
+                json!([{ "collection": c.name, "line_start": from, "line_end": line_end, "text": text }]),
+                from,
+                max,
+                line_end,
+                total,
+                stale,
+                Some((from + k, None)),
+            ));
+        }
+    }
+
+    // Not even the first line fits. Report how many bytes one line needs.
+    let text = &body[win_start..win_line_ends[0]];
+    let needed = json_bytes(&window_response(
+        rel,
+        &c.name,
+        json!([{ "collection": c.name, "line_start": from, "line_end": from, "text": text }]),
+        from,
+        max,
+        from,
+        total,
+        stale,
+        Some((from + 1, None)),
+    ));
+    let hint = format!("increase max_bytes to at least {needed} or read fewer lines with max_lines");
+    let minimal = window_response(
+        rel,
+        &c.name,
+        json!([]),
+        from,
+        max,
+        from.saturating_sub(1),
+        total,
+        stale,
+        Some((from, Some((needed, hint)))),
+    );
+    let min_bytes = json_bytes(&minimal);
+    if min_bytes <= budget {
+        return Ok(minimal);
+    }
+    bail!(
+        "max_bytes ({budget}) is too small for the minimal response ({min_bytes} bytes); one line of `{rel}` needs {needed} bytes (or use max_lines 1)"
+    );
 }
 
 /// The first selected collection holding `rel` as an active document, with
@@ -486,7 +972,9 @@ fn find_document<'c>(
     Err(anyhow!(msg))
 }
 
-/// Fetch indexed chunk text by ids or by path.
+/// Fetch indexed chunk text by ids or by path. Thin wrapper over the shared
+/// core kept for test parity checks against the uncapped behavior.
+#[cfg(test)]
 pub fn get(
     cfg: &Config,
     index_dir: &Path,
@@ -494,79 +982,8 @@ pub fn get(
     path: Option<&str>,
     collections: &[String],
 ) -> Result<Value> {
-    // An explicit collection list is a restriction, not a hint: reading a
-    // path from a collection the caller excluded would make `--collections`
-    // meaningless for the one verb that returns document text.
     let cs = selected(cfg, index_dir, collections)?;
-
-    if let Some(p) = path {
-        let (c, _) = find_document(index_dir, &cs, p)?;
-        let conn = keen_core::schema::open_ro(&db_path(index_dir, &c.name))?;
-        let mut stmt = conn.prepare(
-            "SELECT seq, line_start, line_end, heading, text FROM chunks
-             WHERE path = ?1 ORDER BY seq ASC",
-        )?;
-        let rows = stmt.query_map([p], |r| {
-            Ok(json!({
-                "seq": r.get::<_, i64>(0)?,
-                "line_start": r.get::<_, i64>(1)?,
-                "line_end": r.get::<_, i64>(2)?,
-                "heading": r.get::<_, Option<String>>(3)?,
-                "text": r.get::<_, String>(4)?,
-                "collection": c.name,
-            }))
-        })?;
-        let chunks = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-        return Ok(json!({ "ok": true, "path": p, "collection": c.name, "chunks": chunks }));
-    }
-
-    let ids = validate_get(ids, None, None, None)?;
-    let mut chunks = Vec::new();
-    let mut found: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for c in &cs {
-        let db = db_path(index_dir, &c.name);
-        if !db.exists() {
-            continue;
-        }
-        let conn = keen_core::schema::open_ro(&db)
-            .with_context(|| format!("collection `{}`", c.name))?;
-        let mut stmt = conn.prepare(
-            "SELECT c.path, d.title, c.heading, c.line_start, c.line_end, c.text
-             FROM chunks c LEFT JOIN docs d ON d.path = c.path WHERE c.chunk_id = ?1",
-        )?;
-        for id in &ids {
-            use rusqlite::OptionalExtension;
-            type GetRow = (String, Option<String>, Option<String>, i64, i64, String);
-            let row: Option<GetRow> = stmt
-                .query_row([id.as_str()], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
-                })
-                .optional()?;
-            if let Some((p, title, heading, ls, le, text)) = row {
-                found.insert(id.clone());
-                chunks.push(json!({
-                    "chunk_id": id,
-                    "collection": c.name,
-                    "path": p,
-                    "title": title,
-                    "heading": heading,
-                    "line_start": ls,
-                    "line_end": le,
-                    "text": text,
-                }));
-            }
-        }
-    }
-    let missing_ids: Vec<&String> = ids.iter().filter(|id| !found.contains(*id)).collect();
-    if found.is_empty() {
-        bail!("not_found: none of the {} requested id(s) exists in {}", ids.len(), names(&cs));
-    }
-    Ok(json!({
-        "ok": true,
-        "chunks": chunks,
-        "missing": missing_ids.len(),
-        "missing_ids": missing_ids,
-    }))
+    get_bounded(index_dir, &cs, ids, path, None, None, None)
 }
 
 /// List frontmatter keys and their most common values in a collection.
@@ -780,21 +1197,25 @@ mod tests {
 
     #[test]
     fn get_ranges_are_enforced() {
-        let ids = validate_get(s(&["a", "b", "a", " "]), None, None, None).unwrap();
+        let ids = validate_get(s(&["a", "b", "a", " "]), None, None, None, None).unwrap();
         assert_eq!(ids, s(&["a", "b"]));
         // 60 ids that collapse to 50 distinct ones are fine.
         let many: Vec<String> = (0..60).map(|i| format!("ck_{}", i % 50)).collect();
-        assert_eq!(validate_get(many, None, None, None).unwrap().len(), 50);
+        assert_eq!(validate_get(many, None, None, None, None).unwrap().len(), 50);
         let too_many: Vec<String> = (0..51).map(|i| format!("ck_{i}")).collect();
-        assert!(validate_get(too_many, None, None, None).is_err());
-        assert!(validate_get(vec![], Some("a.md"), Some(0), None).is_err());
-        assert!(validate_get(vec![], Some("a.md"), None, Some(0)).is_err());
-        assert!(validate_get(vec![], Some("a.md"), None, Some(2001)).is_err());
-        assert!(validate_get(vec![], Some("a.md"), Some(1), Some(2000)).is_ok());
-        let e = validate_get(s(&["a"]), None, Some(1), None).unwrap_err();
+        assert!(validate_get(too_many, None, None, None, None).is_err());
+        assert!(validate_get(vec![], Some("a.md"), Some(0), None, None).is_err());
+        assert!(validate_get(vec![], Some("a.md"), None, Some(0), None).is_err());
+        assert!(validate_get(vec![], Some("a.md"), None, Some(2001), None).is_err());
+        assert!(validate_get(vec![], Some("a.md"), Some(1), Some(2000), None).is_ok());
+        let e = validate_get(s(&["a"]), None, Some(1), None, None).unwrap_err();
         assert!(format!("{e:#}").contains("path lookups only"));
-        assert!(validate_get(vec![], None, None, None).is_err());
-        assert!(validate_get(s(&["a"]), Some("a.md"), None, None).is_err());
+        assert!(validate_get(vec![], None, None, None, None).is_err());
+        assert!(validate_get(s(&["a"]), Some("a.md"), None, None, None).is_err());
+        // `max_bytes = 0` is refused with a message that names the field.
+        let e = validate_get(s(&["a"]), None, None, None, Some(0)).unwrap_err();
+        assert!(format!("{e:#}").contains("max_bytes must be >= 1, got 0"), "{e:#}");
+        assert!(validate_get(s(&["a"]), None, None, None, Some(1)).is_ok());
     }
 
     #[test]
@@ -824,7 +1245,7 @@ mod tests {
         assert!(spans > 40, "chunks must overlap, spans={spans}");
 
         let file_lines: Vec<&str> = doc.lines().collect();
-        let v = get_windowed(&f.cfg, &f.index_dir, vec![], Some("notes/long.md"), Some(1), Some(2000), &[]).unwrap();
+        let v = get_windowed(&f.cfg, &f.index_dir, vec![], Some("notes/long.md"), Some(1), Some(2000), None, &[]).unwrap();
         let chunks = v["chunks"].as_array().unwrap();
         assert_eq!(chunks.len(), 1, "{v}");
         let text = chunks[0]["text"].as_str().unwrap();
@@ -834,26 +1255,26 @@ mod tests {
         assert_eq!(v["stale"], false);
         assert_eq!(v["collection"], "wiki");
 
-        let v = get_windowed(&f.cfg, &f.index_dir, vec![], Some("notes/long.md"), Some(7), Some(5), &[]).unwrap();
+        let v = get_windowed(&f.cfg, &f.index_dir, vec![], Some("notes/long.md"), Some(7), Some(5), None, &[]).unwrap();
         let text = v["chunks"][0]["text"].as_str().unwrap();
         assert_eq!(text.lines().collect::<Vec<_>>(), file_lines[6..11].to_vec());
         assert_eq!(v["chunks"][0]["line_start"], 7);
         assert_eq!(v["chunks"][0]["line_end"], 11);
 
         // Only max_lines: from defaults to 1. Only from_line: clipped at EOF.
-        let v = get_windowed(&f.cfg, &f.index_dir, vec![], Some("notes/long.md"), None, Some(3), &[]).unwrap();
+        let v = get_windowed(&f.cfg, &f.index_dir, vec![], Some("notes/long.md"), None, Some(3), None, &[]).unwrap();
         assert_eq!(v["chunks"][0]["text"].as_str().unwrap().lines().count(), 3);
         assert_eq!(v["window"]["from_line"], 1);
-        let v = get_windowed(&f.cfg, &f.index_dir, vec![], Some("notes/long.md"), Some(38), None, &[]).unwrap();
+        let v = get_windowed(&f.cfg, &f.index_dir, vec![], Some("notes/long.md"), Some(38), None, None, &[]).unwrap();
         assert_eq!(v["window"]["max_lines"], DEFAULT_WINDOW_LINES);
         assert_eq!(v["chunks"][0]["text"].as_str().unwrap().lines().collect::<Vec<_>>(), file_lines[37..].to_vec());
 
-        let e = get_windowed(&f.cfg, &f.index_dir, vec![], Some("notes/long.md"), Some(41), None, &[]).unwrap_err();
+        let e = get_windowed(&f.cfg, &f.index_dir, vec![], Some("notes/long.md"), Some(41), None, None, &[]).unwrap_err();
         assert!(format!("{e:#}").contains("past the end"), "{e:#}");
 
         // A changed source file is reported, and the window shows the new text.
         std::fs::write(f.vault.join("notes/long.md"), lines_doc(41)).unwrap();
-        let v = get_windowed(&f.cfg, &f.index_dir, vec![], Some("notes/long.md"), Some(41), Some(1), &[]).unwrap();
+        let v = get_windowed(&f.cfg, &f.index_dir, vec![], Some("notes/long.md"), Some(41), Some(1), None, &[]).unwrap();
         assert_eq!(v["stale"], true);
         assert_eq!(v["chunks"][0]["text"], "line 041 alpha beta gamma");
     }
@@ -862,7 +1283,7 @@ mod tests {
     fn crlf_lines_keep_their_endings() {
         let f = fixture("crlf", &[("a.md", "one\r\ntwo\r\nthree\r\n")], false);
         index(&f);
-        let v = get_windowed(&f.cfg, &f.index_dir, vec![], Some("a.md"), Some(1), Some(2), &[]).unwrap();
+        let v = get_windowed(&f.cfg, &f.index_dir, vec![], Some("a.md"), Some(1), Some(2), None, &[]).unwrap();
         assert_eq!(v["chunks"][0]["text"], "one\r\ntwo\r");
         assert_eq!(v["window"]["total_lines"], 3);
     }
@@ -880,22 +1301,22 @@ mod tests {
             false,
         );
         index(&f);
-        let v = get_windowed(&f.cfg, &f.index_dir, vec![], Some("no-nl.md"), Some(1), Some(5), &[]).unwrap();
+        let v = get_windowed(&f.cfg, &f.index_dir, vec![], Some("no-nl.md"), Some(1), Some(5), None, &[]).unwrap();
         assert_eq!(v["chunks"][0]["text"], "single line without newline");
         assert_eq!(v["window"]["total_lines"], 1);
         assert_eq!(v["window"]["line_end"], 1);
 
-        let v = get_windowed(&f.cfg, &f.index_dir, vec![], Some("with-nl.md"), Some(1), Some(1), &[]).unwrap();
+        let v = get_windowed(&f.cfg, &f.index_dir, vec![], Some("with-nl.md"), Some(1), Some(1), None, &[]).unwrap();
         assert_eq!(v["chunks"][0]["text"], "single line with newline");
         assert_eq!(v["window"]["total_lines"], 1);
 
-        let v = get_windowed(&f.cfg, &f.index_dir, vec![], Some("three.md"), Some(3), Some(1), &[]).unwrap();
+        let v = get_windowed(&f.cfg, &f.index_dir, vec![], Some("three.md"), Some(3), Some(1), None, &[]).unwrap();
         assert_eq!(v["chunks"][0]["text"], "third");
         assert_eq!(v["window"]["total_lines"], 3);
 
         // Truncate an indexed file to empty: from_line 1 must be past EOF.
         std::fs::write(f.vault.join("empty.md"), "").unwrap();
-        let e = get_windowed(&f.cfg, &f.index_dir, vec![], Some("empty.md"), Some(1), Some(1), &[]).unwrap_err();
+        let e = get_windowed(&f.cfg, &f.index_dir, vec![], Some("empty.md"), Some(1), Some(1), None, &[]).unwrap_err();
         assert!(format!("{e:#}").contains("past the end"), "{e:#}");
     }
 
@@ -904,7 +1325,7 @@ mod tests {
         let f = fixture("window-bounded", &[("a.md", "one\ntwo\n")], false);
         index(&f);
         let path = f.vault.join("a.md");
-        let get = || get_windowed(&f.cfg, &f.index_dir, vec![], Some("a.md"), None, Some(1), &[]);
+        let get = || get_windowed(&f.cfg, &f.index_dir, vec![], Some("a.md"), None, Some(1), None, &[]);
         std::fs::File::create(&path).unwrap().set_len(keen_core::writer::MAX_DOC_BYTES + 1).unwrap();
         let err = get().unwrap_err();
         assert!(format!("{err:#}").contains("byte limit"), "{err:#}");
@@ -922,7 +1343,7 @@ mod tests {
         index(&f);
         for p in ["nope.md", "../../etc/passwd", "/etc/passwd", "./a.md"] {
             for window in [None, Some(1)] {
-                let e = get_windowed(&f.cfg, &f.index_dir, vec![], Some(p), window, None, &[]).unwrap_err();
+                let e = get_windowed(&f.cfg, &f.index_dir, vec![], Some(p), window, None, None, &[]).unwrap_err();
                 let msg = format!("{e:#}");
                 assert!(msg.starts_with("not_found:") && msg.contains("wiki"), "{p}: {msg}");
             }
@@ -934,7 +1355,7 @@ mod tests {
     fn unknown_collections_are_rejected_by_get() {
         let f = fixture("unknowncol", &[("a.md", "# A\n\nhello world\n")], false);
         index(&f);
-        let e = get_windowed(&f.cfg, &f.index_dir, vec![], Some("a.md"), None, None, &s(&["nosuch"])).unwrap_err();
+        let e = get_windowed(&f.cfg, &f.index_dir, vec![], Some("a.md"), None, None, None, &s(&["nosuch"])).unwrap_err();
         assert!(format!("{e:#}").contains("unknown collection `nosuch`"), "{e:#}");
         assert!(get(&f.cfg, &f.index_dir, vec![], Some("a.md"), &s(&["wiki"])).is_ok());
     }
@@ -1115,5 +1536,225 @@ mod tests {
             "{big_detail}"
         );
         assert!(big_detail.contains("requested>="), "{big_detail}");
+    }
+
+    /// Serialized byte length — the same currency `--max-bytes` enforces.
+    fn jb(v: &Value) -> usize {
+        json_bytes(v)
+    }
+
+    /// Every distinct chunk id of `path`, in seq order.
+    fn chunk_ids(f: &super::testutil::Fixture, path: &str) -> Vec<String> {
+        let conn = keen_core::schema::open_ro(&f.index_dir.join("collections/wiki.sqlite")).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT chunk_id FROM chunks WHERE path = ?1 ORDER BY seq ASC")
+            .unwrap();
+        let rows = stmt.query_map([path], |r| r.get::<_, String>(0)).unwrap();
+        rows.map(|r| r.unwrap()).collect()
+    }
+
+    #[test]
+    fn validate_get_rejects_zero_max_bytes() {
+        let e = validate_get(s(&["a"]), None, None, None, Some(0)).unwrap_err();
+        assert!(format!("{e:#}").contains("max_bytes must be >= 1, got 0"), "{e:#}");
+        assert!(validate_get(s(&["a"]), None, None, None, Some(1)).is_ok());
+        assert!(validate_get(vec![], Some("a.md"), None, None, Some(0)).is_err());
+    }
+
+    #[test]
+    fn max_bytes_counts_real_utf8_bytes_not_characters() {
+        // Heavy Chinese (3 bytes each) plus JSON-escaped quotes and newlines: the
+        // serialized UTF-8 length is well over double the character count.
+        let doc: String = (0..50)
+            .map(|i| format!("第{i:02}行 中文内容测试：\"引号\"与换行\n"))
+            .collect();
+        let chars = doc.chars().count();
+        let real = doc.len();
+        assert!(real > chars * 2, "utf8 doc must dwarf char count: chars={chars} bytes={real}");
+        let f = fixture("utf8-budget", &[("cn.md", &doc)], false);
+        index(&f);
+
+        // Budget strictly between the char count and the real byte length: a
+        // character-count implementation would think everything fits.
+        let budget = chars + (real - chars) / 2;
+        assert!(budget > chars && budget < real, "budget={budget} chars={chars} bytes={real}");
+
+        let v = get_windowed(
+            &f.cfg, &f.index_dir, vec![], Some("cn.md"), Some(1), Some(2000), Some(budget), &[],
+        )
+        .unwrap();
+        assert!(jb(&v) <= budget, "response {} bytes > budget {budget}: {v}", jb(&v));
+        assert_eq!(v["truncated"], true, "must truncate on byte count, not chars: {v}");
+        assert!(v["next_line"].as_u64().unwrap() > 1, "{v}");
+    }
+
+    #[test]
+    fn ids_truncation_does_not_report_unchecked_ids_as_missing() {
+        let f = fixture("ids-cont", &[("a.md", &lines_doc(30))], false);
+        index(&f);
+        let ids = chunk_ids(&f, "a.md");
+        assert!(ids.len() >= 3, "need a few chunks: {ids:?}");
+        let (c1, c2) = (ids[0].clone(), ids[1].clone());
+        let bad = "ck_after_the_cut".to_string();
+
+        // Budget = exactly the page holding only c1 with a next_id=c2 shell.
+        let single = get(&f.cfg, &f.index_dir, vec![c1.clone()], None, &[]).unwrap();
+        let c1_chunks = single["chunks"].as_array().unwrap().clone();
+        let shell = ids_payload(&c1_chunks, &[], Some((c2.as_str(), 2, None)));
+        let budget = jb(&shell);
+
+        let v = get_windowed(
+            &f.cfg, &f.index_dir, vec![c1.clone(), c2.clone(), bad.clone()], None, None, None,
+            Some(budget), &[],
+        )
+        .unwrap();
+        assert!(jb(&v) <= budget, "{} > {budget}: {v}", jb(&v));
+        assert_eq!(v["chunks"].as_array().unwrap().len(), 1, "{v}");
+        assert_eq!(v["chunks"][0]["chunk_id"], c1);
+        assert_eq!(v["truncated"], true, "{v}");
+        assert_eq!(v["next_id"], c2, "{v}");
+        assert_eq!(v["remaining"], 2, "{v}");
+        // `bad` sits past the cut and must NOT be reported missing.
+        assert_eq!(v["missing"], 0, "{v}");
+        assert_eq!(v["missing_ids"], json!([]), "{v}");
+
+        // Resume from next_id over the remaining ids; now the bad id is seen.
+        let rest = get_windowed(
+            &f.cfg, &f.index_dir, vec![c2.clone(), bad.clone()], None, None, None, None, &[],
+        )
+        .unwrap();
+        assert_eq!(rest.get("truncated"), None, "no more truncation: {rest}");
+        let got: Vec<&str> = rest["chunks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["chunk_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(got, vec![c2.as_str()], "{rest}");
+        assert_eq!(rest["missing_ids"], json!([bad]), "{rest}");
+    }
+
+    #[test]
+    fn first_chunk_too_big_yields_minimal_hint_or_clear_error() {
+        // Long Chinese lines so one chunk's serialized text outweighs the hint.
+        let doc: String = (0..4)
+            .map(|_| format!("{}\n", "中文内容测试".repeat(20)))
+            .collect();
+        let f = fixture("first-chunk", &[("big.md", &doc)], false);
+        index(&f);
+        let c1 = chunk_ids(&f, "big.md")[0].clone();
+
+        let single = get(&f.cfg, &f.index_dir, vec![c1.clone()], None, &[]).unwrap();
+        let needed = jb(&single);
+        let hint = format!("increase max_bytes to at least {needed} or fetch by path with from_line/max_lines");
+        let minimal = ids_payload(&[], &[], Some((c1.as_str(), 1, Some((needed, hint.clone())))));
+        let budget = jb(&minimal);
+        assert!(budget < needed, "minimal ({budget}) must be smaller than full chunk ({needed})");
+
+        let v = get_windowed(&f.cfg, &f.index_dir, vec![c1.clone()], None, None, None, Some(budget), &[])
+            .unwrap();
+        assert!(jb(&v) <= budget, "{} > {budget}: {v}", jb(&v));
+        assert_eq!(v["chunks"], json!([]), "{v}");
+        assert_eq!(v["truncated"], true, "{v}");
+        assert_eq!(v["next_id"], c1, "{v}");
+        assert_eq!(v["next_chunk_bytes"], json!(needed), "{v}");
+        assert_eq!(v["hint"], json!(hint), "{v}");
+
+        // A tiny budget cannot even fit the minimal hint response.
+        let e = get_windowed(&f.cfg, &f.index_dir, vec![c1.clone()], None, None, None, Some(16), &[])
+            .unwrap_err();
+        let msg = format!("{e:#}");
+        assert!(msg.contains("max_bytes") && msg.contains("bytes"), "{msg}");
+        assert!(msg.contains("too small"), "{msg}");
+    }
+
+    #[test]
+    fn path_and_window_max_bytes_truncate_on_whole_units() {
+        let doc: String = (1..=60)
+            .map(|i| format!("第{i:02}行 中文测试内容 \"引号\" 与更多文字\n"))
+            .collect();
+        let f = fixture("path-bytes", &[("cn.md", &doc)], false);
+        index(&f);
+
+        // Path chunk mode: the returned chunks must be a prefix of the full set,
+        // truncated with a resumable next_line, and never over budget.
+        let full = get(&f.cfg, &f.index_dir, vec![], Some("cn.md"), &[]).unwrap();
+        let full_texts: Vec<String> = full["chunks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["text"].as_str().unwrap().to_string())
+            .collect();
+        assert!(full_texts.len() > 1, "fixture must chunk into many blocks");
+
+        let budget = 700usize;
+        let v = get_windowed(&f.cfg, &f.index_dir, vec![], Some("cn.md"), None, None, Some(budget), &[])
+            .unwrap();
+        assert!(jb(&v) <= budget, "{} > {budget}: {v}", jb(&v));
+        assert_eq!(v["truncated"], true, "{v}");
+        let kept: Vec<String> = v["chunks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["text"].as_str().unwrap().to_string())
+            .collect();
+        assert!(kept.len() < full_texts.len(), "must actually truncate: {v}");
+        assert_eq!(kept, full_texts[..kept.len()].to_vec(), "kept blocks must be a prefix");
+        assert!(v["next_line"].as_u64().unwrap() >= 1, "{v}");
+
+        // Window mode: each truncated window keeps whole lines and `next_line`
+        // stitches the original back together.
+        let mut from = 1usize;
+        let mut collected = String::new();
+        let mut guard = 0;
+        loop {
+            let w = get_windowed(
+                &f.cfg, &f.index_dir, vec![], Some("cn.md"), Some(from), Some(60), Some(budget), &[],
+            )
+            .unwrap();
+            assert!(jb(&w) <= budget, "{} > {budget}: {w}", jb(&w));
+            let text = w["chunks"][0]["text"].as_str().unwrap();
+            if !collected.is_empty() {
+                collected.push('\n');
+            }
+            collected.push_str(text);
+            if w["truncated"] != true {
+                break;
+            }
+            let next = w["next_line"].as_u64().unwrap() as usize;
+            assert!(next > from, "next_line must advance: {w}");
+            from = next;
+            guard += 1;
+            assert!(guard < 500, "window loop did not converge");
+        }
+        let expected = doc.lines().collect::<Vec<_>>().join("\n");
+        assert_eq!(collected, expected, "stitched windows must equal the original");
+    }
+
+    #[test]
+    fn no_max_bytes_keeps_the_original_shape() {
+        let f = fixture("no-budget", &[("a.md", &lines_doc(10))], false);
+        index(&f);
+        let ids = chunk_ids(&f, "a.md");
+
+        // ids path: identical to the legacy `get`, and no cursor fields.
+        let legacy = get(&f.cfg, &f.index_dir, ids.clone(), None, &[]).unwrap();
+        let windowed = get_windowed(&f.cfg, &f.index_dir, ids, None, None, None, None, &[]).unwrap();
+        assert_eq!(legacy, windowed, "None budget must equal legacy get");
+        for key in ["truncated", "next_id", "remaining", "next_chunk_bytes"] {
+            assert!(windowed.get(key).is_none(), "unexpected `{key}`: {windowed}");
+        }
+
+        // path chunk mode: no window/cursor fields.
+        let p = get_windowed(&f.cfg, &f.index_dir, vec![], Some("a.md"), None, None, None, &[]).unwrap();
+        for key in ["truncated", "next_line", "remaining"] {
+            assert!(p.get(key).is_none(), "unexpected `{key}`: {p}");
+        }
+
+        // window mode: no truncation fields.
+        let w = get_windowed(&f.cfg, &f.index_dir, vec![], Some("a.md"), Some(1), Some(5), None, &[]).unwrap();
+        for key in ["truncated", "next_line"] {
+            assert!(w.get(key).is_none(), "unexpected `{key}`: {w}");
+        }
     }
 }

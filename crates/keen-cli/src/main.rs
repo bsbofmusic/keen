@@ -220,6 +220,9 @@ struct SearchArgs {
     /// Include the score breakdown and every resolved switch of this run
     #[arg(long)]
     explain: bool,
+    /// Return a lightweight per-file list (deduplicated by collection and path, skipping snippets and neighbours)
+    #[arg(long)]
+    files: bool,
     /// Retrieval mode: `hybrid` (BM25F + vector + rerank) or `lexical` (pure
     /// BM25F: no query embedding, no rerank call) [default: hybrid]
     #[arg(long, value_name = "hybrid|lexical", value_parser = parse_mode)]
@@ -249,6 +252,9 @@ struct GetArgs {
     /// Number of lines in the window (with --path only)
     #[arg(long, value_name = "N")]
     max_lines: Option<usize>,
+    /// Cap the serialized UTF-8 byte length of the JSON response (truncates whole chunks/lines with a resume cursor)
+    #[arg(long, value_name = "N")]
+    max_bytes: Option<usize>,
     /// Restrict the lookup to these collections, comma-separated or repeated [default: all configured]
     #[arg(
         long = "collections",
@@ -463,6 +469,14 @@ fn index_dir_of(common: &Common) -> PathBuf {
 
 fn print_json(v: &Value) {
     println!("{v:#}");
+}
+
+/// The capped form: `--max-bytes` is a promise about the bytes a caller has to
+/// read, so a budgeted response is printed compactly — exactly the encoding the
+/// budget was measured in, plus the single trailing newline the line protocol
+/// adds. Pretty-printing it would silently break that promise.
+fn print_json_capped(v: &Value) {
+    println!("{v}");
 }
 
 // ------------------------------------------------------------------- commands
@@ -805,6 +819,8 @@ fn cmd_search(args: SearchArgs) -> Result<()> {
         explain: args.explain,
         lex_hints: args.lex,
         mode: args.mode.unwrap_or_default(),
+        mode_explicit: args.mode.is_some(),
+        view: if args.files { keen_core::model::SearchView::Files } else { keen_core::model::SearchView::Hits },
         full_blood: args.full_blood,
     })?;
 
@@ -819,7 +835,7 @@ fn cmd_get(args: GetArgs) -> Result<()> {
     if ids.is_empty() && path.is_none() {
         bail!("either --ids or --path is required");
     }
-    let ids = helpers::validate_get(ids, path, args.from_line, args.max_lines)?;
+    let ids = helpers::validate_get(ids, path, args.from_line, args.max_lines, args.max_bytes)?;
     let v = helpers::get_windowed(
         &cfg,
         &index_dir,
@@ -827,9 +843,14 @@ fn cmd_get(args: GetArgs) -> Result<()> {
         path,
         args.from_line,
         args.max_lines,
+        args.max_bytes,
         &distinct(args.collections),
     )?;
-    print_json(&v);
+    if args.max_bytes.is_some() {
+        print_json_capped(&v);
+    } else {
+        print_json(&v);
+    }
     Ok(())
 }
 
@@ -1152,6 +1173,8 @@ fn cmd_doctor(args: DoctorArgs) -> Result<()> {
             explain: false,
             lex_hints: Vec::new(),
             mode: Default::default(),
+            mode_explicit: false,
+            view: keen_core::model::SearchView::Hits,
             full_blood: None,
         }) {
             Ok(r) => {
@@ -1395,6 +1418,25 @@ mod arg_tests {
             assert!(parse(&[verb, "--json"]).is_ok(), "{verb}");
         }
         assert!(parse(&["search", "--query", "x", "--json"]).is_ok());
+    }
+
+    #[test]
+    fn files_and_max_bytes_flags_parse() {
+        // `--files` is a bare switch; absent by default.
+        assert!(search(&["--query", "x", "--files"]).files);
+        assert!(!search(&["--query", "x"]).files);
+        assert!(parse(&["search", "--query", "x", "--files=true"]).is_err());
+
+        // `--max-bytes` takes a positive integer; absent stays absent so the
+        // default (unbounded) payload applies.
+        assert_eq!(get(&["--ids", "a", "--max-bytes", "1024"]).max_bytes, Some(1024));
+        assert_eq!(get(&["--ids", "a"]).max_bytes, None);
+        // It parses as a number, so `0` is accepted here and refused later by
+        // `helpers::validate_get` (a runtime error, not a usage error).
+        assert_eq!(get(&["--ids", "a", "--max-bytes", "0"]).max_bytes, Some(0));
+        // A non-numeric value never parses as a `usize`.
+        assert!(parse(&["get", "--ids", "a", "--max-bytes", "abc"]).is_err());
+        assert!(parse(&["get", "--ids", "a", "--max-bytes", "-1"]).is_err());
     }
 
     #[test]
