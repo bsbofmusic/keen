@@ -1,8 +1,11 @@
 //! `keen` — a read-only hybrid retrieval blade over Markdown.
 //!
-//! Layering rule: nothing in `keen-core` writes to the vault. The only writer
-//! is `write.rs`, and it only ever touches the derived index database, which
-//! lives outside the vault and can be deleted and rebuilt at any time.
+//! Layering rule: nothing in `keen-core` writes to the vault. User notes are
+//! only ever read. What is written is entirely derived and entirely outside the
+//! vault, under `index_dir`: the per-collection index databases, the query
+//! embedding cache (`query_cache.db`), and the diagnostic log (`keen.log`). All
+//! of it can be deleted and rebuilt from the notes at any time, which is what
+//! keeps "read-only over the vault" an honest claim rather than a hope.
 
 pub mod autocut;
 pub mod autosync;

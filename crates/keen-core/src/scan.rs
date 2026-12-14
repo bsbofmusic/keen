@@ -10,8 +10,11 @@
 use anyhow::{bail, Context, Result};
 use ignore::overrides::{Override, OverrideBuilder};
 use ignore::{WalkBuilder, WalkState};
+use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering as Atomic};
 use std::sync::mpsc;
+use std::sync::Arc;
 
 use crate::config::Collection;
 
@@ -115,6 +118,15 @@ fn is_skip_dir_name(name: &std::ffi::OsStr) -> bool {
     SKIP_DIRS.contains(&name.to_string_lossy().as_ref())
 }
 
+/// Whether `path` is a Markdown file, matching the extension case-insensitively
+/// so `CAPS.MD` indexes the same as `notes.md`. Shared by the walk (`accept`)
+/// and single-path validation so the two can never disagree.
+fn is_markdown_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+}
+
 /// Walk `root` and return markdown files as `(absolute, vault-relative)` pairs.
 ///
 /// Silent convenience wrapper over [`scan_report`]; call [`scan_report`]
@@ -148,6 +160,12 @@ fn scan_report_in(root: &Path, opts: &ScanOptions, subtree: Option<PathBuf>) -> 
 
     let mut builder = WalkBuilder::new(root);
     let whole_root = subtree.is_none();
+    // Set when the root or any traversed non-skipped directory carries an
+    // ignore file. `WalkBuilder::filter_entry` does not run on depth-0 `root`,
+    // so seed the flag from `root` and set it for nested directories during
+    // traversal.
+    let saw_ignore_file = Arc::new(AtomicBool::new(opts.respect_ignore && has_ignore_file(root)));
+    let flag = Arc::clone(&saw_ignore_file);
     builder
         .follow_links(false)
         // The old scanner indexed dot-files and dot-directories (bar SKIP_DIRS).
@@ -162,10 +180,14 @@ fn scan_report_in(root: &Path, opts: &ScanOptions, subtree: Option<PathBuf>) -> 
         .filter_entry(move |e| {
             let path = e.path();
             let is_dir = e.file_type().is_some_and(|t| t.is_dir());
-            (!is_dir || !is_skip_dir_name(e.file_name()))
+            let allowed = (!is_dir || !is_skip_dir_name(e.file_name()))
                 && subtree.as_ref().is_none_or(|base| {
                     path.starts_with(base) || (is_dir && base.starts_with(path))
-                })
+                });
+            if allowed && is_dir && has_ignore_file(path) {
+                flag.store(true, Atomic::Relaxed);
+            }
+            allowed
         });
     if opts.respect_ignore {
         builder.add_custom_ignore_filename(KEENIGNORE);
@@ -223,7 +245,7 @@ fn scan_report_in(root: &Path, opts: &ScanOptions, subtree: Option<PathBuf>) -> 
         }
     }
 
-    if whole_root && opts.respect_ignore && has_ignore_file(root) {
+    if whole_root && opts.respect_ignore && saw_ignore_file.load(Atomic::Relaxed) {
         report.ignored = ignored_markdown(root, opts, &report.files);
     }
     if opts.latest_release_only {
@@ -235,9 +257,11 @@ fn scan_report_in(root: &Path, opts: &ScanOptions, subtree: Option<PathBuf>) -> 
     report
 }
 
-/// Whether the root itself carries an ignore file (the only kind honoured).
-fn has_ignore_file(root: &Path) -> bool {
-    [".gitignore", ".ignore", KEENIGNORE].iter().any(|n| root.join(n).is_file())
+/// Whether a directory carries an ignore file whose rules are honoured here
+/// (`.gitignore`, `.ignore` or `.keenignore`). Consulted per directory by the
+/// walk, not just at the root.
+fn has_ignore_file(dir: &Path) -> bool {
+    [".gitignore", ".ignore", KEENIGNORE].iter().any(|n| dir.join(n).is_file())
 }
 
 /// Markdown files the ignore rules hide, found by walking again with them
@@ -283,7 +307,7 @@ pub fn validate_target_file(
     opts: &ScanOptions,
     collection: &str,
 ) -> Result<()> {
-    if abs.extension().and_then(|e| e.to_str()) != Some("md") {
+    if !is_markdown_path(abs) {
         bail!("path `{rel}` is not a Markdown (.md) file in collection `{collection}`");
     }
     if root.file_name().is_some_and(is_skip_dir_name) {
@@ -358,9 +382,10 @@ pub fn validate_target_file(
             let best = report
                 .files
                 .iter()
-                .find_map(|f| release_parts(&f.rel).map(|(_, version)| version));
+                .filter_map(|f| release_parts(&f.rel).map(|(_, v)| v))
+                .max_by(|a, b| compare_versions(a, b));
             if let Some(best) = best {
-                if version != best {
+                if compare_versions(version, best) != Ordering::Equal {
                     bail!(
                         "path `{rel}` is in older release `{version}` (latest_release_only keeps `{best}`)"
                     );
@@ -378,7 +403,7 @@ fn accept(root: &Path, opts: &ScanOptions, entry: &ignore::DirEntry) -> Option<S
         return None;
     }
     let path = entry.path();
-    if path.extension().and_then(|e| e.to_str()) != Some("md") {
+    if !is_markdown_path(path) {
         return None;
     }
     let rel = path.strip_prefix(root).ok()?;
@@ -428,10 +453,10 @@ fn keep_latest_releases(files: Vec<ScannedFile>) -> Vec<ScannedFile> {
         let best = entries
             .iter()
             .map(|(v, _)| v.clone())
-            .max_by(|a, b| version_key(a).cmp(&version_key(b)).then_with(|| a.cmp(b)));
+            .max_by(|a, b| compare_versions(a, b));
         let Some(best) = best else { continue };
         for (v, f) in entries.drain(..) {
-            if v == best {
+            if compare_versions(&v, &best) == Ordering::Equal {
                 passthrough.push(f);
             }
         }
@@ -439,16 +464,113 @@ fn keep_latest_releases(files: Vec<ScannedFile>) -> Vec<ScannedFile> {
     passthrough
 }
 
-fn version_key(v: &str) -> Vec<i64> {
-    let mut key: Vec<i64> = v
-        .split(|c: char| !c.is_ascii_digit())
-        .filter(|s| !s.is_empty())
-        .filter_map(|s| s.parse::<i64>().ok())
-        .collect();
-    if key.is_empty() {
-        key.push(-1);
+/// SemVer-aware comparison of two release directory names.
+///
+/// Handles `v1.2.3`, `1.2`, `v10`, prereleases (`1.2.3-rc.1`) and build metadata
+/// (`1.2.3+build.5`), and orders plain non-version text (`archive`, `latest`)
+/// after any directory that starts with a digit. The rules, in order:
+///
+/// * An optional leading `v`/`V` is dropped and `+build` metadata is stripped;
+///   build metadata never decides precedence (SemVer 2.0). It only breaks a
+///   total tie via the raw-string fallback below, which keeps the result
+///   deterministic.
+/// * A leading run of 1..=3 dot-separated numeric segments is the `major`/
+///   `minor`/`patch` tuple (missing parts count as 0). A directory with such a
+///   numeric prefix outranks a pure-text one, so non-version directories are
+///   never silently dropped — they simply sort last.
+/// * The numeric tuple is compared by value (`1.0.10 > 1.0.9`, `v10 > v9`).
+/// * On equal tuples, a release (no prerelease) outranks a prerelease
+///   (`1.2.3 > 1.2.3-rc.1`).
+/// * Two prereleases compare identifier by identifier per SemVer 2.0: numeric
+///   identifiers compared as numbers, a numeric identifier ranks below a
+///   non-numeric one, non-numeric identifiers compared by ASCII order, and a
+///   shorter sequence ranks first when it is a prefix of the longer.
+/// * Any remaining tie falls back to `a.cmp(b)` on the raw strings.
+fn compare_versions(a: &str, b: &str) -> Ordering {
+    compare_versions_inner(a, b).then_with(|| a.cmp(b))
+}
+
+fn compare_versions_inner(a: &str, b: &str) -> Ordering {
+    let (a_nums, a_pre) = parse_version(a);
+    let (b_nums, b_pre) = parse_version(b);
+    // A numeric version outranks a pure-text directory.
+    let a_is_version = !a_nums.is_empty();
+    let b_is_version = !b_nums.is_empty();
+    match (a_is_version, b_is_version) {
+        (true, false) => return Ordering::Greater,
+        (false, true) => return Ordering::Less,
+        (false, false) => return Ordering::Equal,
+        (true, true) => {}
     }
-    key
+    // Compare the major/minor/patch tuple, zero-padding the shorter one.
+    let len = a_nums.len().max(b_nums.len());
+    for i in 0..len {
+        let x = a_nums.get(i).copied().unwrap_or(0);
+        let y = b_nums.get(i).copied().unwrap_or(0);
+        match x.cmp(&y) {
+            Ordering::Equal => {}
+            other => return other,
+        }
+    }
+    match (a_pre.is_empty(), b_pre.is_empty()) {
+        // A release (no prerelease) outranks any prerelease.
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (true, true) => Ordering::Equal,
+        (false, false) => compare_prerelease(&a_pre, &b_pre),
+    }
+}
+
+/// Split a version string into its numeric tuple and its prerelease string.
+fn parse_version(v: &str) -> (Vec<u64>, String) {
+    let core = v.strip_prefix('v').or_else(|| v.strip_prefix('V')).unwrap_or(v);
+    // Build metadata is ignored for precedence; drop it entirely.
+    let core = match core.split_once('+') {
+        Some((before, _)) => before,
+        None => core,
+    };
+    let (main, pre) = match core.split_once('-') {
+        Some((main, pre)) => (main, pre.to_string()),
+        None => (core, String::new()),
+    };
+    let nums = main
+        .split('.')
+        .take_while(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .filter_map(|s| s.parse::<u64>().ok())
+        .collect();
+    (nums, pre)
+}
+
+/// SemVer 2.0 prerelease comparison: `.`-separated identifiers, numeric vs text.
+fn compare_prerelease(a: &str, b: &str) -> Ordering {
+    let a_ids: Vec<&str> = a.split('.').collect();
+    let b_ids: Vec<&str> = b.split('.').collect();
+    for (x, y) in a_ids.iter().zip(b_ids.iter()) {
+        match compare_identifier(x, y) {
+            Ordering::Equal => {}
+            other => return other,
+        }
+    }
+    // A shorter identifier list is a prefix of the longer and ranks first.
+    a_ids.len().cmp(&b_ids.len())
+}
+
+fn compare_identifier(a: &str, b: &str) -> Ordering {
+    let a_num = !a.is_empty() && a.bytes().all(|c| c.is_ascii_digit());
+    let b_num = !b.is_empty() && b.bytes().all(|c| c.is_ascii_digit());
+    match (a_num, b_num) {
+        // Two numbers compare by value; parse ignores leading zeros.
+        (true, true) => {
+            let x = a.parse::<u128>().unwrap_or(u128::MAX);
+            let y = b.parse::<u128>().unwrap_or(u128::MAX);
+            x.cmp(&y)
+        }
+        // Numeric identifiers always rank below alphanumeric ones.
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        // Two alphanumeric identifiers compare in ASCII order.
+        (false, false) => a.cmp(b),
+    }
 }
 
 #[cfg(test)]
@@ -478,10 +600,56 @@ mod tests {
     }
 
     #[test]
-    fn version_key_orders_semantically() {
-        assert!(version_key("v2.0.10") > version_key("v2.0.2"));
-        assert!(version_key("v10") > version_key("v9"));
-        assert!(version_key("2.0.2") > version_key("2.0.1"));
+    fn compare_versions_orders_semantically() {
+        // Numeric tuple by value, not string.
+        assert!(compare_versions("v2.0.10", "v2.0.2") == Ordering::Greater);
+        assert!(compare_versions("v1.0.10", "v1.0.9") == Ordering::Greater);
+        assert!(compare_versions("v10", "v9") == Ordering::Greater);
+        assert!(compare_versions("2.0.2", "2.0.1") == Ordering::Greater);
+        assert!(compare_versions("v1.2.3", "v1.2.3") == Ordering::Equal);
+    }
+
+    #[test]
+    fn a_release_outranks_its_prerelease() {
+        assert!(compare_versions("v1.2.3", "v1.2.3-rc.1") == Ordering::Greater);
+        assert!(compare_versions("1.2.3-rc.1", "1.2.3") == Ordering::Less);
+    }
+
+    #[test]
+    fn prerelease_identifiers_follow_semver() {
+        // alpha.1 < alpha.2 < alpha.beta < beta < rc.1 < release.
+        let chain = ["1.0.0-alpha.1", "1.0.0-alpha.2", "1.0.0-alpha.beta", "1.0.0-beta", "1.0.0-rc.1", "1.0.0"];
+        for w in chain.windows(2) {
+            assert_eq!(compare_versions(w[0], w[1]), Ordering::Less, "{} < {}", w[0], w[1]);
+            assert_eq!(compare_versions(w[1], w[0]), Ordering::Greater, "{} > {}", w[1], w[0]);
+        }
+    }
+
+    #[test]
+    fn build_metadata_is_ignored_for_precedence() {
+        // Same core is equal regardless of build metadata; the raw-string
+        // fallback only makes it deterministic.
+        assert_eq!(compare_versions_inner("1.2.3+build.5", "1.2.3+build.6"), Ordering::Equal);
+        assert_eq!(compare_versions_inner("v1.2.3", "1.2.3"), Ordering::Equal);
+        // Sorting is still total and antisymmetric via the raw fallback.
+        assert_eq!(compare_versions("1.2.3+a", "1.2.3+b"), Ordering::Less);
+        assert_eq!(compare_versions("1.2.3+b", "1.2.3+a"), Ordering::Greater);
+    }
+
+    #[test]
+    fn non_version_directories_sort_last_but_are_not_dropped() {
+        // A numeric version outranks pure text.
+        assert_eq!(compare_versions("archive", "v1.0.0"), Ordering::Less);
+        assert_eq!(compare_versions("v1.0.0", "latest"), Ordering::Greater);
+        // Two pure-text names fall back to raw order.
+        assert_eq!(compare_versions("archive", "latest"), Ordering::Less);
+        // And a non-version directory still survives keep_latest_releases.
+        let files = vec![
+            ScannedFile { abs: PathBuf::from("/r/releases/v1.0.0/b.md"), rel: "releases/v1.0.0/b.md".into() },
+            ScannedFile { abs: PathBuf::from("/r/releases/archive/b.md"), rel: "releases/archive/b.md".into() },
+        ];
+        let kept: Vec<String> = keep_latest_releases(files).into_iter().map(|f| f.rel).collect();
+        assert_eq!(kept, ["releases/v1.0.0/b.md"]);
     }
 
     #[test]
@@ -499,8 +667,13 @@ mod tests {
             ],
         );
         let files = scan(&root, &ScanOptions::default());
-        assert_eq!(rels(&files), [".hidden/n.md", ".top.md", "a/z.md", "b.md", "c/.d.md"]);
-        assert_eq!(files[2].abs, root.join("a/z.md"));
+        // `.MD` is Markdown too (case-insensitive), and byte order puts `Upper`
+        // before `z`.
+        assert_eq!(
+            rels(&files),
+            [".hidden/n.md", ".top.md", "a/Upper.MD", "a/z.md", "b.md", "c/.d.md"]
+        );
+        assert_eq!(files[2].abs, root.join("a/Upper.MD"));
     }
 
     #[test]
@@ -789,6 +962,38 @@ mod tests {
         let loose = scan_report(&root, &opts);
         assert_eq!(rels(&loose.files), vec!["keep.md", "scratch/hidden.md"]);
         assert!(loose.ignored.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A nested `.keenignore` (one directory down) must still fill
+    /// `report.ignored`; the old root-only probe left it empty for libraries.
+    #[test]
+    fn a_nested_ignore_file_fills_the_ignored_report() {
+        let root = tree(
+            "nested-ignored",
+            &[
+                ("lib/.keenignore", "secret.md\n"),
+                ("lib/secret.md", "# hidden\n"),
+                ("lib/keep.md", "# kept\n"),
+                ("top.md", "# top\n"),
+            ],
+        );
+        let report = scan_report(&root, &ScanOptions::default());
+        assert_eq!(rels(&report.files), ["lib/keep.md", "top.md"]);
+        assert_eq!(report.ignored, ["lib/secret.md"], "nested rules must be visible");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `CAPS.MD` is Markdown for both the whole scan and a single --path.
+    #[test]
+    fn uppercase_md_is_markdown_for_scan_and_validate() {
+        let root = tree("caps", &[("CAPS.MD", "# c\n"), ("lower.md", "# l\n")]);
+        let opts = ScanOptions::default();
+        assert_eq!(rels(&scan(&root, &opts)), ["CAPS.MD", "lower.md"]);
+        validate_target_file(&root, &root.join("CAPS.MD"), "CAPS.MD", &opts, "wiki").unwrap();
+        assert!(is_markdown_path(Path::new("a/b/CAPS.MD")));
+        assert!(is_markdown_path(Path::new("a/b/plain.md")));
+        assert!(!is_markdown_path(Path::new("a/b/notes.markdown")));
         let _ = std::fs::remove_dir_all(&root);
     }
 

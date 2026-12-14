@@ -466,10 +466,10 @@ both Cargo (minor/patch grouped) and GitHub Actions; each PR triggers CI tests
 Two ureq migration details are worth keeping:
 
 - **Proxies come from the environment.** ureq 3.x's default config already
-  reads `ALL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY`
-  (`Proxy::try_from_env()`); keen sets the same value explicitly on the agent it
-  builds, which is redundant but keeps the behaviour visible at the call site.
-  System root certificates come from the `platform-verifier` feature.
+  reads `ALL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY`, so
+  `provider.rs` does not call `Proxy::try_from_env()` again. TLS root
+  certificates come from ureq's default `rustls` + `webpki-roots` trust store,
+  not from the `platform-verifier` feature.
 - **The 3.x API is not the 2.x API.** `.header()` replaces `.set()`, and
   `body_mut().with_config().limit(N).read_to_vec()` replaces the old body reader.
   `ureq::Error::StatusCode(u16)` no longer carries a response body, so the status

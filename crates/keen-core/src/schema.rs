@@ -1,7 +1,7 @@
 //! SQLite schema, connection setup, and profile guards.
 //!
 //! One database file per collection. `meta.profile_hash` pins the tuple
-//! `(provider, model, dims, quant, chunk_profile)`; opening a collection with a
+//! `(provider, model, dims, quant)`; opening a collection with a
 //! different profile is refused rather than silently mixing vector spaces — a
 //! failure mode that produces plausible-looking but meaningless similarity.
 
@@ -56,6 +56,33 @@ pub fn open_rw(path: &Path, dims: usize, quant: &str) -> Result<Connection> {
     }
     register_sqlite_vec();
     let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
+    // Fix an explicit 5 s busy timeout before the first probe. It does not rely
+    // on any rusqlite default: a concurrent writer can hold the file at
+    // `Connection::open` time, and the `page_count` and `application_id` probes
+    // below should wait the other handle out rather than fail immediately with
+    // `SQLITE_BUSY`. A busy timeout is a pure in-memory connection setting: it
+    // writes nothing to the database.
+    conn.busy_timeout(Duration::from_secs(5))?;
+
+    // Guard against opening a foreign SQLite file read-write. This must happen
+    // before any `PRAGMA journal_mode=WAL` or `init_schema`: switching the
+    // journal mode rewrites the file header and creating tables would mutate a
+    // database that is not ours. A 0-byte or brand-new file reports
+    // `page_count = 0` and is ours to initialise; anything else must already
+    // carry our `APPLICATION_ID`.
+    let page_count: i64 = conn
+        .query_row("PRAGMA page_count", [], |r| r.get(0))
+        .with_context(|| format!("inspect {}", path.display()))?;
+    if page_count > 0 {
+        let app: i64 = conn.query_row("PRAGMA application_id", [], |r| r.get(0))?;
+        if app != APPLICATION_ID {
+            return Err(anyhow!(
+                "{} is not a keen index (application_id={:#x})",
+                path.display(),
+                app
+            ));
+        }
+    }
 
     let already_wal = conn
         .query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
@@ -63,16 +90,25 @@ pub fn open_rw(path: &Path, dims: usize, quant: &str) -> Result<Connection> {
         .unwrap_or(false);
     if !already_wal {
         // SQLite does not invoke the busy handler while switching to WAL, so a
-        // concurrent reader can make this fail transiently. Retry explicitly.
-        let mut last_err = None;
+        // concurrent reader can make this fail transiently. Retry explicitly,
+        // and insist on the requested mode: a read-only or contended handle can
+        // return `Ok("delete")` without error, which the old `Ok(_)` treated as
+        // success and then wrote to a non-WAL file.
+        let mut last_err: Option<anyhow::Error> = None;
         for _ in 0..20 {
             match conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0)) {
-                Ok(_) => {
+                Ok(m) if m.eq_ignore_ascii_case("wal") => {
                     last_err = None;
                     break;
                 }
+                Ok(m) => {
+                    last_err = Some(anyhow!(
+                        "journal_mode=WAL returned `{m}`, expected `wal`"
+                    ));
+                    std::thread::sleep(Duration::from_millis(50));
+                }
                 Err(e) => {
-                    last_err = Some(e);
+                    last_err = Some(e.into());
                     std::thread::sleep(Duration::from_millis(50));
                 }
             }
@@ -82,7 +118,6 @@ pub fn open_rw(path: &Path, dims: usize, quant: &str) -> Result<Connection> {
         }
     }
 
-    conn.busy_timeout(Duration::from_secs(5))?;
     conn.execute_batch(
         "PRAGMA synchronous=NORMAL;
          PRAGMA cache_size=-8000;
@@ -190,6 +225,10 @@ fn init_schema(conn: &Connection, dims: usize, column: &str) -> Result<()> {
         dims = dims,
         column = column
     ))?;
+    // The link tables are part of the schema, created here and only here. The
+    // read-only `open_ro` path never runs DDL, so an index that predates the
+    // link tables is simply read without them (see `backlink::indegrees`).
+    conn.execute_batch(crate::backlink::LINKS_SCHEMA)?;
     upsert_meta(conn, "schema_version", SCHEMA_VERSION)?;
     Ok(())
 }
@@ -221,7 +260,7 @@ pub fn check_profile(conn: &Connection, want: &str) -> Result<()> {
     }
 }
 
-/// `sha256(provider|model|dims|quant|chunk_profile)` truncated to 16 hex chars.
+/// `sha256(provider|model|dims|quant)` truncated to 16 hex chars.
 pub fn profile_hash(provider: &str, model: &str, dims: usize, quant: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
@@ -291,6 +330,123 @@ mod tests {
         assert!(
             m == 268_435_456 || m == 0,
             "open_ro must request the 256 MiB read-only mmap (0 means this SQLite build compiled mmap out): {m}"
+        );
+        let _ = std::fs::remove_file(&p);
+    }
+
+    fn table_exists(conn: &Connection, name: &str) -> bool {
+        conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type IN ('table','index','view') AND name = ?1",
+            [name],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false)
+    }
+
+    fn wal_path(p: &std::path::Path) -> std::path::PathBuf {
+        let mut s = p.as_os_str().to_os_string();
+        s.push("-wal");
+        std::path::PathBuf::from(s)
+    }
+
+    #[test]
+    fn open_rw_creates_a_fresh_database() {
+        let p = tmp("fresh.sqlite");
+        let _ = std::fs::remove_file(&p);
+        let c = open_rw(&p, 8, "int8").unwrap();
+        let app: i64 = c.query_row("PRAGMA application_id", [], |r| r.get(0)).unwrap();
+        assert_eq!(app, APPLICATION_ID);
+        let mode: String = c.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "wal", "a fresh index is WAL");
+        assert_eq!(get_meta(&c, "schema_version").as_deref(), Some(SCHEMA_VERSION));
+        for t in ["docs", "chunks", "meta", "links", "link_targets"] {
+            assert!(table_exists(&c, t), "fresh index must contain `{t}`");
+        }
+        drop(c);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn open_rw_accepts_a_zero_byte_file() {
+        let p = tmp("zero-byte.sqlite");
+        let _ = std::fs::remove_file(&p);
+        std::fs::write(&p, b"").unwrap();
+        let c = open_rw(&p, 8, "int8").unwrap();
+        let app: i64 = c.query_row("PRAGMA application_id", [], |r| r.get(0)).unwrap();
+        assert_eq!(app, APPLICATION_ID);
+        let mode: String = c.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+        for t in ["docs", "chunks", "meta", "links"] {
+            assert!(table_exists(&c, t), "initialised zero-byte file must contain `{t}`");
+        }
+        drop(c);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn open_rw_reopens_an_existing_keen_index() {
+        let p = tmp("reopen.sqlite");
+        let _ = std::fs::remove_file(&p);
+        {
+            let c = open_rw(&p, 8, "int8").unwrap();
+            upsert_meta(&c, "profile_hash", "deadbeefdeadbeef").unwrap();
+        }
+        // Re-opening a real Keen index must pass the guard and keep its data.
+        let c = open_rw(&p, 8, "int8").unwrap();
+        assert_eq!(get_meta(&c, "profile_hash").as_deref(), Some("deadbeefdeadbeef"));
+        let app: i64 = c.query_row("PRAGMA application_id", [], |r| r.get(0)).unwrap();
+        assert_eq!(app, APPLICATION_ID);
+        drop(c);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn open_rw_refuses_a_foreign_database_without_touching_it() {
+        let p = tmp("foreign-rw.sqlite");
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(wal_path(&p));
+        // A plausible unrelated SQLite database: its own application_id, a
+        // table with data, and the default `DELETE` journal mode.
+        {
+            let c = Connection::open(&p).unwrap();
+            c.execute_batch(
+                "PRAGMA application_id = 99887;
+                 PRAGMA journal_mode = DELETE;
+                 CREATE TABLE unrelated(thing TEXT);
+                 INSERT INTO unrelated(thing) VALUES('keep me');",
+            )
+            .unwrap();
+            let mode: String = c.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+            assert_eq!(mode.to_ascii_lowercase(), "delete");
+        }
+
+        // The write-path open must fail loudly ...
+        let err = open_rw(&p, 8, "int8").unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("is not a keen index") && msg.contains("application_id=0x1862f"),
+            "unexpected error: {msg}"
+        );
+
+        // ... and leave the file byte-for-byte a foreign database: same id,
+        // same journal mode, no WAL sidecar, table intact, no Keen tables.
+        let c = Connection::open(&p).unwrap();
+        let app: i64 = c.query_row("PRAGMA application_id", [], |r| r.get(0)).unwrap();
+        assert_eq!(app, 99887, "application_id must not be rewritten");
+        let mode: String = c.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "delete", "journal_mode must stay DELETE");
+        let n: i64 = c
+            .query_row("SELECT COUNT(*) FROM unrelated", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1, "the unrelated table and its row must survive");
+        for t in ["docs", "chunks", "meta", "links", "link_targets", "vec", "fts", "vectors"] {
+            assert!(!table_exists(&c, t), "refused open must not create `{t}`");
+        }
+        drop(c);
+        assert!(
+            !wal_path(&p).exists(),
+            "a refused open must not leave a -wal sidecar behind"
         );
         let _ = std::fs::remove_file(&p);
     }

@@ -62,7 +62,7 @@ pub fn compile(input: &str, alias: &str) -> Result<Option<CompiledFilter>> {
         return Ok(None);
     }
     if trimmed.len() > 2048 {
-        bail!("filter too long (max 2048 chars)");
+        bail!("filter too long (max 2048 bytes)");
     }
     // Retain caller byte offsets while keeping surrounding Unicode whitespace
     // outside the filter grammar.
@@ -469,6 +469,22 @@ mod tests {
     #[test]
     fn empty_filter_is_none() {
         assert!(compile("   ", "c").unwrap().is_none());
+    }
+
+    /// The cap is on bytes, not characters: a CJK filter is three bytes per
+    /// character, so "under 2048 characters" can still be over the real limit,
+    /// and the message must say which unit it means.
+    #[test]
+    fn an_over_long_filter_is_refused_in_bytes_not_characters() {
+        let expression = format!("作者 == '{}'", "中".repeat(700));
+        assert!(
+            expression.chars().count() < 2048,
+            "the fixture must stay under 2048 characters"
+        );
+        assert!(expression.len() > 2048, "but over 2048 UTF-8 bytes");
+        let err = format!("{:#}", compile(&expression, "c").unwrap_err());
+        assert!(err.contains("max 2048 bytes"), "{err}");
+        assert!(!err.contains("chars"), "{err}");
     }
 
     #[test]

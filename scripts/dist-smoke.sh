@@ -44,6 +44,24 @@ args=(--config keen.toml --index-dir index)
 notes_dir='notes 資料'
 mkdir "$notes_dir"
 printf '# Cashflow\n\nCashflow records funds entering and leaving a business.\n' > "$notes_dir/cashflow.md"
+printf '%s\n' \
+  '---' \
+  'title: 经营现金流' \
+  '---' \
+  '# 经营现金流' \
+  '' \
+  '经营现金流记录企业主营业务收付现情况。' \
+  '利润与经营现金流需要一起核对。' \
+  > "$notes_dir/经营 现金流.md"
 "$keen" --version | jq -e --arg version "$version" '.name == "keen" and .version == $version'
 "$keen" init --path "$notes_dir" "${args[@]}" | jq -e '.ok and .mode == "offline"'
 "$keen" search --query cashflow "${args[@]}" | jq -e '.ok and any(.hits[]; .path == "cashflow.md")'
+"$keen" search --query '现金流' "${args[@]}" | jq -e '
+  .ok and any(.hits[];
+    (.collection | type == "string" and length > 0)
+    and .path == "经营 现金流.md"
+    and .line_start == 4
+    and .line_end == 8
+    and (.snippet | contains("现金流"))
+  )
+'

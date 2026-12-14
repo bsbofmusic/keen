@@ -2,8 +2,7 @@
 members = ["cargo:."]
 
 [dist]
-# 0.34.0 generates an invalid `$/.github` path for reusable workflow calls.
-cargo-dist-version = "0.33.0"
+cargo-dist-version = "0.34.0"
 ci = ["github"]
 packages = ["keen-cli"]
 hosting = ["github"]

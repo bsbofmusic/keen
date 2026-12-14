@@ -209,6 +209,41 @@ fn hit_paths(search: &Value) -> Vec<String> {
         .collect()
 }
 
+/// Build a one-collection `wiki` sandbox whose config carries collection and
+/// directory descriptions, using an arbitrary provider block (offline unless a
+/// test supplies one).
+fn described_sandbox(tag: &str, provider: &str, notes: &[(&str, &str)]) -> Sandbox {
+    let root = std::env::temp_dir().join(format!(
+        "keen-bin-{tag}-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let vault = root.join("vault");
+    std::fs::create_dir_all(&vault).unwrap();
+    std::fs::create_dir_all(root.join("home")).unwrap();
+    for (rel, body) in notes {
+        let p = vault.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+    }
+    let config = root.join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "{provider}\n[[collections]]\nname = \"wiki\"\npath = {}\ninclude_by_default = true\n\
+             description = \"Vault-wide scope note\"\n\
+             [collections.dir_descriptions]\n\
+             policy = \"Governance and decision records\"\n\
+             api = \"Public interface contracts\"\n",
+            serde_json::json!(vault)
+        ),
+    )
+    .unwrap();
+    let index_dir = root.join("index");
+    Sandbox { root, config, index_dir }
+}
+
 // ------------------------------------------------------------ version and help
 
 #[test]
@@ -535,6 +570,222 @@ fn get_refuses_anything_that_is_not_an_indexed_note() {
     let out = sb.verb("get", &["--path", "../../etc/passwd", "--from-line", "1"]);
     out.assert_code(1);
     assert!(out.error().starts_with("not_found"), "{}", out.stderr);
+}
+
+// ---------------------------------------------------- files view / fast path / byte cap
+
+#[test]
+fn search_files_view_and_dir_contexts() {
+    // A collection whose multi-chunk policy/ note proves per-file dedup, an
+    // api-old/ file that must NOT pick up the `api` directory description
+    // (whole-segment matching) and instead falls back to the collection-wide
+    // note, plus unrelated filler so IDF behaves like a real vault.
+    let pad = "Background governance procedures and quarterly archival notes.\n".repeat(35);
+    let policy = format!(
+        "# Retention policy index\n\nThe retention policy governs how long records survive.\n\n\
+         {pad}\n## Review cadence\n\nRetention policy review happens each quarter for the policy set.\n"
+    );
+    let api_old = "# Retention policy for legacy API\n\nThe retired api surface follows the retention policy for history and retention policy audits.\n";
+    let filler = "# Unrelated kitchen log\n\nBrewing notes for espresso and pour-over extraction.\n";
+    let weak_tail = format!(
+        "# Archive appendix\n\n{}\nOne passing mention of retention at the end.\n",
+        "General administrative remarks without matching terms.\n".repeat(20)
+    );
+    let sb = described_sandbox(
+        "files-view",
+        "[provider]\nkind = \"none\"\n\n[search]\nfull_blood = false\nautocut_enabled = false\n",
+        &[
+            ("policy/doc.md", &policy),
+            ("api-old/note.md", api_old),
+            ("misc/coffee.md", filler),
+            ("misc/appendix.md", &weak_tail),
+        ],
+    );
+    sb.index(&[]);
+
+    // Sanity check: default hits view yields multiple chunks for policy/doc.md.
+    let hits_out = sb.verb("search", &["--query", "retention policy", "--limit", "10"]).json();
+    let policy_hits = hits_out["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|h| h["path"] == "policy/doc.md")
+        .count();
+    assert!(policy_hits >= 2, "expected >=2 chunks for policy/doc.md before dedup: {hits_out}");
+
+    let out = sb.verb("search", &["--query", "retention policy", "--files", "--limit", "10"]);
+    out.assert_code(0);
+    let v = out.json();
+    assert_eq!(v["ok"], true, "{v}");
+    // File projection: a `view` marker and a `files` array, never `hits`.
+    assert_eq!(v["view"], "files", "{v}");
+    assert!(v.get("hits").is_none(), "the files view must not emit hits: {v}");
+    let files = v["files"].as_array().unwrap_or_else(|| panic!("no files array: {v}"));
+    assert!(!files.is_empty(), "the files view must list the matching files: {v}");
+    // Deduplicated by collection and path: exactly one entry per file.
+    let mut seen = std::collections::BTreeSet::new();
+    for f in files {
+        let key = (
+            f["collection"].as_str().unwrap().to_string(),
+            f["path"].as_str().unwrap().to_string(),
+        );
+        assert!(seen.insert(key.clone()), "a file appears twice: {key:?} in {v}");
+        // Lightweight: no snippet hydration.
+        assert!(f.get("snippet").is_none(), "a file entry carries no snippet: {f}");
+        assert!(f["chunk_id"].is_string(), "{f}");
+        assert!(f["line_start"].is_u64() && f["line_end"].is_u64(), "{f}");
+    }
+    assert!(seen.iter().any(|(_, p)| p == "policy/doc.md"), "policy/doc.md must be listed: {seen:?}");
+    assert!(seen.iter().any(|(_, p)| p == "api-old/note.md"), "api-old/note.md must be listed: {seen:?}");
+
+    // Contexts: one display note per matched scope. The policy/ file is
+    // described by its directory; api-old/note.md falls back to the collection
+    // description (the `api` prefix must not match `api-old`).
+    let contexts = v["contexts"].as_array().unwrap_or_else(|| panic!("no contexts: {v}"));
+    let described = |d: &str| contexts.iter().any(|c| c["description"] == d);
+    // The policy/ directory description is shown, exactly once.
+    assert_eq!(
+        contexts.iter().filter(|c| c["description"] == "Governance and decision records").count(),
+        1,
+        "the policy directory note must appear exactly once: {contexts:?}"
+    );
+    assert!(described("Governance and decision records"), "{contexts:?}");
+    // `api` must not match `api-old/`: its description never appears, and the
+    // api-old file falls back to the collection-wide description instead.
+    assert!(!described("Public interface contracts"), "api must not match api-old: {contexts:?}");
+    assert!(described("Vault-wide scope note"), "{contexts:?}");
+}
+
+#[test]
+fn search_strict_exact_fast_path_skips_dead_provider_while_explicit_hybrid_tries_it() {
+    // A provider that cannot be reached: with the default (omitted) mode a
+    // strict-exact query answers from BM25F alone, so the dead provider is never
+    // contacted and no `vector_unavailable` note appears. An explicit
+    // `--mode hybrid` must actually try it and report the outage.
+    let dead = "http://127.0.0.1:1/v1";
+    let provider = format!(
+        "[provider]\nkind = \"openai-compatible\"\nbase_url = \"{dead}\"\nmodel = \"stub-embed\"\n\
+         native_dims = 8\nbatch_size = 2\ntimeout_secs = 1\nquery_timeout_secs = 1\n"
+    );
+    let body = "# Compiler errors\n\nWhen you see E0425 it means an unresolved name in Rust.\n";
+    let sb = described_sandbox("fastpath", &provider, &[("errors.md", body)]);
+    // Offline index so we never touch the dead provider while building.
+    sb.verb("index", &["--no-embed"]).assert_code(0);
+
+    // Default mode: strict-exact fast path, answered instantly, no degradation.
+    let quick = sb.verb("search", &["--query", "E0425"]);
+    quick.assert_code(0);
+    let qv = quick.json();
+    let notes = notes_of(&qv);
+    assert!(
+        notes.iter().any(|n| n == "fast_path:strict_exact"),
+        "the strict-exact fast path must be named: {notes:?}"
+    );
+    assert!(
+        !notes.iter().any(|n| n.starts_with("vector_unavailable")),
+        "the fast path must not contact (and so not degrade on) the dead provider: {notes:?}"
+    );
+
+    // Explicit hybrid: the provider is tried and its outage is reported.
+    let hybrid = sb.verb("search", &["--query", "E0425", "--mode", "hybrid"]);
+    hybrid.assert_code(0);
+    let hv = hybrid.json();
+    let hnotes = notes_of(&hv);
+    assert!(
+        !hnotes.iter().any(|n| n == "fast_path:strict_exact"),
+        "an explicit hybrid request must not take the fast path: {hnotes:?}"
+    );
+    assert!(
+        hnotes.iter().any(|n| n.starts_with("vector_unavailable")),
+        "an explicit hybrid request must try (and report) the dead provider: {hnotes:?}"
+    );
+}
+
+#[test]
+fn get_max_bytes_caps_utf8_json_and_resumes_cleanly() {
+    // Two notes of multi-chunk Chinese prose. A CJK character is three UTF-8
+    // bytes, so a byte cap is exercised the way a real caller sees it.
+    let long: String = (1..=40)
+        .map(|i| format!("第{i}行：知识库中的中文笔记用于测试严格字节预算与断点续读。\n"))
+        .collect();
+    let body_a = format!("# 甲笔记\n\n{long}");
+    let body_b = format!("# 乙笔记\n\n{long}");
+    let sb = Sandbox::offline("max-bytes", &[("a.md", body_a.as_str()), ("b.md", body_b.as_str())]);
+    sb.index(&[]);
+
+    // One chunk id per file from search hits (path-mode chunks carry no id), so
+    // the requested pair is guaranteed distinct.
+    let search = sb.verb("search", &["--query", "知识库", "--limit", "10"]).assert_code(0).json();
+    let id_for = |path: &str| -> String {
+        search["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["path"] == path)
+            .unwrap_or_else(|| panic!("no hit for {path}: {search}"))["chunk_id"]
+            .as_str()
+            .expect("a chunk id")
+            .to_string()
+    };
+    let id1 = id_for("a.md");
+    let id2 = id_for("b.md");
+    let joined = format!("{id1},{id2}");
+
+    // Measure the uncapped payloads: one chunk alone, and both together.
+    let one_len = serde_json::to_vec(&sb.verb("get", &["--ids", &id1]).assert_code(0).json()).unwrap().len();
+    let both_len = serde_json::to_vec(&sb.verb("get", &["--ids", &joined]).assert_code(0).json()).unwrap().len();
+    assert!(both_len > one_len, "two chunks must be bigger than one: {both_len} vs {one_len}");
+    // A cap that fits exactly one chunk but never both.
+    let cap = both_len - 40;
+    assert!(cap > one_len, "the cap must still fit a single chunk: {cap} vs {one_len}");
+    assert!(cap < both_len, "the cap must be below the two-chunk payload: {cap} vs {both_len}");
+
+    let out = sb.verb("get", &["--ids", &joined, "--max-bytes", &cap.to_string()]);
+    out.assert_code(0);
+    let first = out.json();
+    // The hard invariant: the compact UTF-8 JSON is within the budget. A CJK
+    // character costs three bytes here, not one.
+    let compact = serde_json::to_vec(&first).unwrap();
+    assert!(
+        compact.len() <= cap,
+        "response is {} bytes, over the {cap}-byte cap: {}",
+        compact.len(),
+        out.stdout
+    );
+    // End to end: a budgeted response is printed compactly, so what the caller
+    // actually reads (stdout, trailing newline included) also honours the cap.
+    assert!(
+        out.stdout.len() <= cap,
+        "printed {} bytes, over the {cap}-byte cap: {}",
+        out.stdout.len(),
+        out.stdout
+    );
+    assert_eq!(first["truncated"], true, "a capped response must say so: {first}");
+    let next_id = first["next_id"].as_str().expect("a resume cursor").to_string();
+    assert_eq!(next_id, id2, "the cursor must point at the chunk that did not fit: {first}");
+    // Exactly one chunk fit, and it is whole (never a half-line).
+    let first_chunks = first["chunks"].as_array().unwrap();
+    assert_eq!(first_chunks.len(), 1, "{first}");
+    assert!(first_chunks[0]["text"].as_str().map(|t| !t.is_empty()).unwrap_or(false), "{first}");
+
+    // Resume from the cursor: the one remaining chunk now fits whole and the
+    // response is complete (no further cursor).
+    let more = sb.verb("get", &["--ids", &next_id, "--max-bytes", &cap.to_string()]).assert_code(0).json();
+    let resumed = more["chunks"].as_array().unwrap();
+    assert_eq!(resumed.len(), 1, "{more}");
+    assert_eq!(resumed[0]["chunk_id"], next_id.as_str(), "{more}");
+    assert_eq!(resumed[0]["path"], "b.md", "{more}");
+    assert!(
+        resumed[0]["text"].as_str().map(|t| !t.is_empty()).unwrap_or(false),
+        "the resumed chunk carries its text: {more}"
+    );
+    assert!(more.get("truncated").is_none(), "the final page is not truncated: {more}");
+
+    // A zero budget is refused loudly (validate_get), never silently ignored.
+    let zero = sb.verb("get", &["--ids", &joined, "--max-bytes", "0"]);
+    zero.assert_code(1);
+    assert_eq!(zero.stdout, "", "a refused request prints nothing on stdout");
+    assert!(zero.error().contains("max_bytes"), "{}", zero.stderr);
 }
 
 #[test]

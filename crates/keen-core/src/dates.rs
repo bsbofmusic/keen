@@ -120,8 +120,7 @@ pub fn parse_date_prefix(s: &str) -> Option<(i64, String)> {
 /// keeps `2026-W45` and `0001-adr.md` from yielding a date; and the year must
 /// lie in 1900..=2100.
 pub fn date_from_path(path: &str) -> Option<(i64, String)> {
-    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    for seg in segs.iter().rev() {
+    for seg in path.rsplit('/').filter(|s| !s.is_empty()) {
         // Strip a trailing extension so `2022-12.md` reads as `2022-12`.
         let stem = seg.rsplit_once('.').map(|(a, _)| a).unwrap_or(seg);
         // `text` is the matched date, which starts with four ASCII digits.
@@ -132,7 +131,7 @@ pub fn date_from_path(path: &str) -> Option<(i64, String)> {
                 .is_some_and(|y| (1900..=2100).contains(&y));
             year_ok && (text.len() > 4 || text == stem)
         };
-        for candidate in [stem, *seg] {
+        for candidate in [stem, seg] {
             // Scan each dash-delimited window: `2026-11-02-3dda3b7c` starts
             // with a date, while `2026-W45` does not.
             let mut rest = candidate;

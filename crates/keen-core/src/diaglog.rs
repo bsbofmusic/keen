@@ -103,6 +103,14 @@ pub struct DiagSummary {
     pub lagging_collections: Vec<LaggingCollection>,
     pub large_wals: Vec<LargeWal>,
     pub recent_events: Vec<LogEvent>,
+    /// Total bytes actually read from the tail of `keen.log` + `keen.log.1`
+    /// (`active_read + backup_read`), never more than [`TAIL_READ_BYTES`].
+    #[serde(default)]
+    pub tail_bytes_scanned: u64,
+    /// True when `log_bytes > tail_bytes_scanned`, i.e. the combined log is
+    /// larger than the 64 KiB tail window, so `counts_24h` is only a lower bound.
+    #[serde(default)]
+    pub counts_24h_truncated: bool,
 }
 
 /// Append one structured event to `<index_dir>/keen.log`, rotating to
@@ -310,6 +318,8 @@ pub fn summarize(index_dir: &Path, collections: &[String]) -> DiagSummary {
 
     let active_read = active_len.min(TAIL_READ_BYTES);
     let backup_budget = TAIL_READ_BYTES.saturating_sub(active_read);
+    let backup_read = backup_len.min(backup_budget);
+    let tail_bytes_scanned = active_read.saturating_add(backup_read);
 
     let mut events = Vec::new();
     if backup_budget > 0 && backup_len > 0 {
@@ -431,6 +441,8 @@ pub fn summarize(index_dir: &Path, collections: &[String]) -> DiagSummary {
         lagging_collections,
         large_wals,
         recent_events,
+        tail_bytes_scanned,
+        counts_24h_truncated: log_bytes > tail_bytes_scanned,
     }
 }
 
@@ -622,6 +634,61 @@ mod tests {
         assert_eq!(summary.lagging_collections[0].event, "index_refresh_error");
         assert!(summary.counts_24h.slow_search > 0);
         assert!(summary.recent_events.len() <= RECENT_EVENT_LIMIT);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn small_log_reports_full_tail_coverage_and_no_truncation() {
+        let dir = tmpdir("tail-small");
+        record(&dir, LogEvent::new("warn", "slow_search").with_detail("small"));
+        record(
+            &dir,
+            LogEvent::new("error", "index_refresh_error").with_collection("wiki"),
+        );
+
+        let summary = summarize(&dir, &["wiki".into()]);
+        assert!(summary.log_bytes < TAIL_READ_BYTES, "{summary:?}");
+        assert_eq!(summary.tail_bytes_scanned, summary.log_bytes, "{summary:?}");
+        assert!(!summary.counts_24h_truncated, "{summary:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_log_reports_tail_cap_and_truncation_lower_bound() {
+        let dir = tmpdir("tail-large");
+        // A rotation backup with > 64 KiB of valid events.
+        let mut backup = String::new();
+        let filler = serde_json::to_string(
+            &LogEvent::new("error", "index_refresh_error").with_detail("b".repeat(300)),
+        )
+        .unwrap();
+        while backup.len() < (TAIL_READ_BYTES as usize) + 4096 {
+            backup.push_str(&filler);
+            backup.push('\n');
+        }
+        fs::write(dir.join(BACKUP_FILE), &backup).unwrap();
+
+        // An active log with one complete tail event.
+        let mut active = serde_json::to_string(
+            &LogEvent::new("warn", "slow_search")
+                .with_collection("wiki")
+                .with_detail("tail-event"),
+        )
+        .unwrap();
+        active.push('\n');
+        fs::write(dir.join(LOG_FILE), &active).unwrap();
+
+        let active_len = fs::metadata(dir.join(LOG_FILE)).unwrap().len();
+        let backup_len = fs::metadata(dir.join(BACKUP_FILE)).unwrap().len();
+
+        let summary = summarize(&dir, &["wiki".into()]);
+        assert_eq!(summary.log_bytes, active_len + backup_len, "{summary:?}");
+        assert_eq!(summary.tail_bytes_scanned, TAIL_READ_BYTES, "{summary:?}");
+        assert!(summary.counts_24h_truncated, "{summary:?}");
+        // The complete tail event must be counted even though the head of the
+        // active slice was a partial line.
+        assert_eq!(summary.counts_24h.slow_search, 1, "{summary:?}");
+        assert!(summary.counts_24h.index_refresh_error > 0, "{summary:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 

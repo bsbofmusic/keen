@@ -28,12 +28,6 @@ const MAX_EMBED_BODY: u64 = 32 * 1024 * 1024;
 /// Cap on a rerank response body: one score per candidate, so 8 MiB is ample.
 const MAX_RERANK_BODY: u64 = 8 * 1024 * 1024;
 
-/// Build a ureq 3 agent with the configured timeout and environment proxy.
-///
-/// `ureq` 3 reads `ALL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY` only when asked,
-/// so we ask explicitly when one is set: an operator behind a corporate proxy
-/// gets working requests without keen inventing its own proxy configuration,
-/// and a host with no proxy variables behaves exactly as before.
 /// Upper bound on establishing a connection.
 ///
 /// `timeout_global` alone let a black-holed endpoint (dropped SYNs) hold every
@@ -44,28 +38,72 @@ const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 static SHARED_AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
 
+/// Build the shared ureq 3 agent.
+///
+/// No proxy is wired here on purpose. ureq 3.6's `Config::default()` already
+/// reads `ALL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY` (and `NO_PROXY`) from the
+/// environment, so `config_builder()` inherits working corporate-proxy support
+/// without keen re-implementing it; adding `Proxy::try_from_env()` on top would
+/// only duplicate that lookup for zero effect. The default feature set also
+/// builds the TLS connector from `rustls` with `webpki-roots`, i.e. a bundled
+/// Mozilla root store, so an operator needs no system CA configuration.
 fn shared_agent() -> &'static ureq::Agent {
     SHARED_AGENT.get_or_init(|| {
-        let mut config =
-            ureq::Agent::config_builder().user_agent(concat!("keen/", env!("CARGO_PKG_VERSION")));
-        if let Some(proxy) = ureq::Proxy::try_from_env() {
-            config = config.proxy(Some(proxy));
-        }
-        config.build().into()
+        ureq::Agent::config_builder()
+            .user_agent(concat!("keen/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .into()
     })
 }
 
 /// Turn a ureq error into the same message shape the rest of the engine uses.
 ///
-/// A non-2xx status is not an `Err(ureq::Error)` the way it was in ureq 2: by
-/// default 3.x returns the response and only `StatusCode` for the explicit
-/// non-success configuration. Reading the body of a `StatusCode` error is
-/// therefore impossible here, so the status alone is reported; callers already
-/// treat a failed call as a degradation note rather than a fatal error.
+/// ureq 3.6's default `http_status_as_error = true` turns every non-2xx status
+/// into `Err(ureq::Error::StatusCode(code))`, so a 4xx/5xx never reaches us as a
+/// response body to read — only the status code survives. That is fine here:
+/// callers treat a failed call as a degradation note rather than a fatal error,
+/// and the retry decision in [`is_retryable_status`] only needs the code.
 fn http_error(err: &ureq::Error, stage: &str) -> anyhow::Error {
     match err {
         ureq::Error::StatusCode(code) => anyhow!("{stage} HTTP {code}"),
         other => anyhow!("{stage} transport: {other}"),
+    }
+}
+
+/// Whether an HTTP status is worth retrying.
+///
+/// Only the transient class: request timeout (408), rate limiting (429) and the
+/// server-side 5xx range. Every other code — 400, 401, 403, 404, 413, 422, … —
+/// is a deterministic client/request problem that an identical retry cannot
+/// fix, so it must fail on the first response instead of burning the retry
+/// budget and delaying the answer.
+fn is_retryable_status(code: u16) -> bool {
+    code == 408 || code == 429 || (500..=599).contains(&code)
+}
+
+/// Failure of a single JSON POST attempt, split so the retry loop can tell a
+/// deterministic status apart from a transient one.
+enum PostError {
+    /// Non-2xx status. Retried only when [`is_retryable_status`] says so.
+    Status(u16),
+    /// Transport failure (connect/timeout/IO) or a failed body read: always
+    /// worth a bounded retry.
+    Transport(String),
+}
+
+impl PostError {
+    fn retryable(&self) -> bool {
+        match self {
+            PostError::Status(code) => is_retryable_status(*code),
+            PostError::Transport(_) => true,
+        }
+    }
+
+    fn into_error(self, stage: &str) -> anyhow::Error {
+        match self {
+            PostError::Status(code) => anyhow!("{stage} HTTP {code}"),
+            PostError::Transport(msg) => anyhow!("{stage} {msg}"),
+        }
     }
 }
 
@@ -231,7 +269,15 @@ impl Embedder {
                         .collect();
                 }
                 Err(e) => {
-                    last_err = Some(e);
+                    // A deterministic status (400/401/403/404/413/422, …) is not
+                    // going to change on an identical retry: fail immediately,
+                    // no sleep, no extra request.
+                    if !e.retryable() {
+                        return Err(e.into_error("embeddings"));
+                    }
+                    // Transient status (408/429/5xx) or a transport error: keep
+                    // the bounded exponential backoff and try again.
+                    last_err = Some(e.into_error("embeddings"));
                     if attempt + 1 < attempts {
                         std::thread::sleep(std::time::Duration::from_millis(250 * (1 << attempt)));
                     }
@@ -246,7 +292,7 @@ impl Embedder {
         url: &str,
         body: &serde_json::Value,
         timeout: std::time::Duration,
-    ) -> Result<Vec<u8>> {
+    ) -> std::result::Result<Vec<u8>, PostError> {
         let mut req = shared_agent()
             .post(url)
             .config()
@@ -258,13 +304,14 @@ impl Embedder {
             req = req.header("Authorization", &format!("Bearer {k}"));
         }
         match req.send_json(body) {
-            Ok(mut r) => Ok(r
+            Ok(mut r) => r
                 .body_mut()
                 .with_config()
                 .limit(MAX_EMBED_BODY)
                 .read_to_vec()
-                .context("read embeddings body")?),
-            Err(e) => Err(http_error(&e, "embeddings")),
+                .map_err(|e| PostError::Transport(format!("read embeddings body: {e}"))),
+            Err(ureq::Error::StatusCode(code)) => Err(PostError::Status(code)),
+            Err(e) => Err(PostError::Transport(format!("transport: {e}"))),
         }
     }
 }
@@ -588,6 +635,169 @@ template = "Instruct: X\nQuery: {q}"
         // Construction only; no network call in this test.
         let e = Embedder::from_config(&cfg).unwrap().unwrap();
         assert_eq!(e.model_id(), "m");
+    }
+
+    // --- Deterministic-status retry behaviour (Item 31) ---------------------
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// Loopback server that serves `plan[index]` for the n-th request (repeating
+    /// the last entry once the plan is exhausted) and counts how many requests
+    /// actually arrived. `plan` entries are `(status, body)`.
+    fn start_status_stub(plan: Vec<(u16, String)>) -> (String, Arc<AtomicUsize>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let (mut len, mut chunked) = (0usize, false);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    let l = line.trim().to_ascii_lowercase();
+                    if let Some(v) = l.strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                    if l.starts_with("transfer-encoding:") && l.contains("chunked") {
+                        chunked = true;
+                    }
+                }
+                if chunked {
+                    loop {
+                        let mut size = String::new();
+                        if reader.read_line(&mut size).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let n = usize::from_str_radix(size.trim(), 16).unwrap_or(0);
+                        let mut part = vec![0u8; n + 2];
+                        if reader.read_exact(&mut part).is_err() {
+                            break;
+                        }
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                } else if len > 0 {
+                    let mut body = vec![0u8; len];
+                    let _ = reader.read_exact(&mut body);
+                }
+                let idx = seen.fetch_add(1, Ordering::Relaxed);
+                let (status, body) = plan
+                    .get(idx)
+                    .cloned()
+                    .unwrap_or_else(|| plan.last().cloned().expect("non-empty plan"));
+                let reason = match status {
+                    200 => "OK",
+                    400 => "Bad Request",
+                    401 => "Unauthorized",
+                    429 => "Too Many Requests",
+                    500 => "Internal Server Error",
+                    503 => "Service Unavailable",
+                    _ => "Status",
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+            }
+        });
+        (url, count)
+    }
+
+    fn embedder_for(url: &str) -> Embedder {
+        let cfg: Config = toml::from_str(&format!(
+            "[provider]\nkind = 'openai-compatible'\nbase_url = '{url}'\nmodel = 'test'\nnative_dims = 1\n"
+        ))
+        .unwrap();
+        Embedder::from_config(&cfg).unwrap().unwrap()
+    }
+
+    fn one_dim_ok() -> String {
+        r#"{"data":[{"index":0,"embedding":[1.0]}]}"#.into()
+    }
+
+    #[test]
+    fn http_400_fails_on_first_request_without_retry() {
+        let (url, calls) = start_status_stub(vec![(400, "{}".into())]);
+        let err = embedder_for(&url).embed_documents(&["doc".into()]).unwrap_err();
+        assert!(err.to_string().contains("400"), "{err:#}");
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "a deterministic 400 must not be retried");
+    }
+
+    #[test]
+    fn http_401_fails_on_first_request_without_retry() {
+        let (url, calls) = start_status_stub(vec![(401, "{}".into())]);
+        let err = embedder_for(&url).embed_documents(&["doc".into()]).unwrap_err();
+        assert!(err.to_string().contains("401"), "{err:#}");
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "a deterministic 401 must not be retried");
+    }
+
+    #[test]
+    fn http_429_is_retried_until_it_succeeds() {
+        let (url, calls) = start_status_stub(vec![
+            (429, "{}".into()),
+            (429, "{}".into()),
+            (200, one_dim_ok()),
+        ]);
+        let out = embedder_for(&url).embed_documents(&["doc".into()]).unwrap();
+        assert_eq!(out, vec![vec![1.0f32]]);
+        assert_eq!(calls.load(Ordering::Relaxed), 3, "429 is retryable: two failures then success");
+    }
+
+    #[test]
+    fn http_503_retries_once_then_succeeds() {
+        let (url, calls) = start_status_stub(vec![(503, "{}".into()), (200, one_dim_ok())]);
+        let out = embedder_for(&url).embed_documents(&["doc".into()]).unwrap();
+        assert_eq!(out, vec![vec![1.0f32]]);
+        assert_eq!(calls.load(Ordering::Relaxed), 2, "503 is retryable: one failure then success");
+    }
+
+    #[test]
+    fn connection_refused_retries_then_gives_up_without_looping() {
+        // Grab an ephemeral port, then drop the listener so nothing is listening.
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let url = format!("http://127.0.0.1:{port}/v1");
+        let err = embedder_for(&url).embed_documents(&["doc".into()]).unwrap_err();
+        assert!(!format!("{err:#}").is_empty(), "a refused connection must surface an error");
+    }
+
+    #[test]
+    fn invalid_json_fails_on_first_request_without_retry() {
+        let (url, calls) = start_status_stub(vec![(200, "not json".into())]);
+        let err = embedder_for(&url).embed_documents(&["doc".into()]).unwrap_err();
+        assert!(format!("{err:#}").contains("parse embeddings response"), "{err:#}");
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "a malformed body must not be retried");
+    }
+
+    #[test]
+    fn duplicate_index_fails_on_first_request_without_retry() {
+        let (url, calls) = start_status_stub(vec![(
+            200,
+            r#"{"data":[{"index":0,"embedding":[1.0]},{"index":0,"embedding":[2.0]}]}"#.into(),
+        )]);
+        let err = embedder_for(&url).embed_documents(&["a".into(), "b".into()]).unwrap_err();
+        assert!(err.to_string().contains("duplicate embedding index 0"), "{err:#}");
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "a duplicate index must not be retried");
+    }
+
+    #[test]
+    fn embed_query_sends_a_single_request_and_does_not_retry_503() {
+        let (url, calls) = start_status_stub(vec![(503, "{}".into())]);
+        let err = embedder_for(&url).embed_query("query").unwrap_err();
+        assert!(err.to_string().contains("503"), "{err:#}");
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "embed_query is single-attempt");
     }
 }
 

@@ -140,7 +140,7 @@ impl Keen {
 
     #[tool(
         name = "keen_search",
-        description = "Read-only hybrid retrieval over the Markdown memory vault (BM25F + optional vector + optional rerank). Returns ranked passages with path, heading, line range, score breakdown and a snippet, answered immediately from the current index. It never writes the vault and never indexes synchronously; it may start one detached `keen index --background` refresh, reported in `notes` as `index_refresh:<collection>:...` plus one `index_refresh_reminder`.",
+        description = "Read-only hybrid retrieval over the Markdown memory vault (BM25F + optional vector + optional rerank). Returns ranked passages with path, heading, line range, score breakdown and a snippet, answered immediately from the current index. Pass view=\"files\" for a lightweight per-file list deduplicated by collection and path (no snippets, no neighbour hydration). It never writes the vault and never indexes synchronously; it may start one detached `keen index --background` refresh, reported in `notes` as `index_refresh:<collection>:...` plus one `index_refresh_reminder`.",
         input_schema = input_schema::<SearchArgs>(),
         annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true)
     )]
@@ -150,7 +150,7 @@ impl Keen {
 
     #[tool(
         name = "keen_get",
-        description = "Read-only. Fetch indexed chunks by chunk id(s), or a document by its exact indexed vault-relative path (any other path is not_found). Without a window a path returns its indexed chunks, which overlap. With from_line and/or max_lines (path lookups only) it returns exactly one entry holding the exact lines from_line..from_line+max_lines-1 read from the current source file, clipped to the file (from_line defaults to 1, max_lines to 400, at most 2000), plus `window` {line_start, line_end, total_lines} and `stale: true` when the file changed since it was indexed.",
+        description = "Read-only. Fetch indexed chunks by chunk id(s), or a document by its exact indexed vault-relative path (any other path is not_found). Without a window a path returns its indexed chunks, which overlap. With from_line and/or max_lines (path lookups only) it returns exactly one entry holding the exact lines from_line..from_line+max_lines-1 read from the current source file, clipped to the file (from_line defaults to 1, max_lines to 400, at most 2000), plus `window` {line_start, line_end, total_lines} and `stale: true` when the file changed since it was indexed. Pass max_bytes to cap the serialized UTF-8 size of the JSON: it keeps whole chunks/lines and adds `truncated: true` plus a resume cursor (`next_id` or `next_line`) when the full response would exceed the budget.",
         input_schema = input_schema::<GetArgs>(),
         annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true)
     )]
@@ -246,6 +246,8 @@ struct SearchArgs {
     mode: Option<String>,
     /// Per-call override of `[search].full_blood`. `true` turns on every wired mechanism; `false` lets individual sub-switches govern.
     full_blood: Option<bool>,
+    /// Result view: `hits` (default, with snippets and neighbours) or `files` (lightweight per-file list deduplicated by collection and path, skipping snippet and neighbour hydration).
+    view: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -269,6 +271,10 @@ struct GetArgs {
     #[serde(default, deserialize_with = "uint")]
     #[schemars(range(min = 1, max = MAX_WINDOW_LINES))]
     max_lines: Option<usize>,
+    /// Maximum serialized UTF-8 bytes for the logical JSON response. Truncates whole chunks or lines with a resume cursor when exceeded.
+    #[serde(default, deserialize_with = "uint")]
+    #[schemars(range(min = 1))]
+    max_bytes: Option<usize>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -375,6 +381,10 @@ fn search(cfg: &Config, index_dir: &Path, config_path: &Path, a: SearchArgs) -> 
         Some(raw) => keen_core::switches::Mode::parse(raw).map_err(|e| bad(format!("{e:#}")))?,
         None => keen_core::switches::Mode::Hybrid,
     };
+    let view = match a.view.as_deref() {
+        Some(raw) => keen_core::model::SearchView::parse(raw).map_err(|e| bad(format!("{e:#}")))?,
+        None => keen_core::model::SearchView::Hits,
+    };
     if mode == keen_core::switches::Mode::Lexical && a.rerank == Some(true) {
         return Err(bad("mode `lexical` cannot be combined with rerank = true"));
     }
@@ -392,6 +402,8 @@ fn search(cfg: &Config, index_dir: &Path, config_path: &Path, a: SearchArgs) -> 
         explain: a.explain.unwrap_or(false),
         lex_hints,
         mode,
+        mode_explicit: a.mode.is_some(),
+        view,
         full_blood: a.full_blood,
     })?;
     Ok(serde_json::to_value(&response)?)
@@ -399,10 +411,10 @@ fn search(cfg: &Config, index_dir: &Path, config_path: &Path, a: SearchArgs) -> 
 
 fn get(cfg: &Config, index_dir: &Path, a: GetArgs) -> Result<Value> {
     let path = a.path.as_deref().filter(|p| !p.trim().is_empty());
-    let ids = helpers::validate_get(a.ids.unwrap_or_default(), path, a.from_line, a.max_lines)
+    let ids = helpers::validate_get(a.ids.unwrap_or_default(), path, a.from_line, a.max_lines, a.max_bytes)
         .map_err(|e| bad(format!("{e:#}")))?;
     let collections = collection_names([a.collections, a.collection]);
-    helpers::get_windowed(cfg, index_dir, ids, path, a.from_line, a.max_lines, &collections)
+    helpers::get_windowed(cfg, index_dir, ids, path, a.from_line, a.max_lines, a.max_bytes, &collections)
 }
 
 /// Same payload as `keen status`: the CLI and the MCP tool are one report, so a
@@ -444,6 +456,59 @@ mod tests {
         for bad in [json!(5.5), json!(-1), json!(-1.0), json!("5"), json!(true), json!([5])] {
             let e = limit(bad.clone()).unwrap_err().to_string();
             assert!(e.starts_with("invalid params: limit: "), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn view_accepts_files_and_hits_and_refuses_anything_else() {
+        // Absent means the default `hits` projection.
+        assert_eq!(parse::<SearchArgs>(args(json!({ "query": "q" }))).unwrap().view, None);
+        // Both spellings parse through to the resolved view enum.
+        for (raw, want) in [
+            ("files", keen_core::model::SearchView::Files),
+            ("hits", keen_core::model::SearchView::Hits),
+            ("  Files  ", keen_core::model::SearchView::Files),
+        ] {
+            let a = parse::<SearchArgs>(args(json!({ "query": "q", "view": raw }))).unwrap();
+            let view = match a.view.as_deref() {
+                Some(v) => keen_core::model::SearchView::parse(v).unwrap(),
+                None => keen_core::model::SearchView::Hits,
+            };
+            assert_eq!(view, want, "{raw}");
+        }
+        // An unknown view is an `invalid params` error naming the bad value.
+        let cfg = Config::default();
+        let dir = PathBuf::new();
+        let config_path = PathBuf::from("config.toml");
+        let e = search(&cfg, &dir, &config_path, parse(args(json!({ "query": "q", "view": "invalid" }))).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(e.starts_with("invalid params: "), "{e}");
+        assert!(e.contains("view") && e.contains("invalid"), "{e}");
+    }
+
+    #[test]
+    fn max_bytes_accepts_positive_ints_and_refuses_zero_and_non_ints() {
+        let bytes = |v: Value| -> Result<Option<usize>> {
+            Ok(parse::<GetArgs>(args(json!({ "ids": ["a"], "max_bytes": v })))?.max_bytes)
+        };
+        assert_eq!(bytes(json!(1024)).unwrap(), Some(1024));
+        assert_eq!(bytes(json!(1024.0)).unwrap(), Some(1024));
+        assert_eq!(bytes(json!(null)).unwrap(), None);
+        assert_eq!(parse::<GetArgs>(args(json!({ "ids": ["a"] }))).unwrap().max_bytes, None);
+        // `0` parses (a non-negative integer) and is refused later by
+        // `helpers::validate_get`, surfacing as `invalid params`.
+        let cfg = Config::default();
+        let dir = PathBuf::new();
+        let e = get(&cfg, &dir, parse(args(json!({ "ids": ["a"], "max_bytes": 0 }))).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(e.starts_with("invalid params: "), "{e}");
+        assert!(e.contains("max_bytes"), "{e}");
+        // Non-integers are rejected at deserialization time.
+        for bad in [json!(-1), json!(5.5), json!("10"), json!(true), json!([10])] {
+            let e = bytes(bad.clone()).unwrap_err().to_string();
+            assert!(e.starts_with("invalid params: max_bytes: "), "{bad}: {e}");
         }
     }
 

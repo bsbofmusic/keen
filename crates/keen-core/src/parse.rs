@@ -32,6 +32,17 @@ pub fn doc_hash_of(raw: &str) -> String {
     sha256_hex(strip_bom(raw).as_bytes())
 }
 
+/// Parse a markdown document into just its body.
+///
+/// Strips a UTF-8 BOM and runs the frontmatter split, then returns the body
+/// slice. The YAML is never parsed: callers that only need the text after the
+/// closing fence (or the whole document when there is none) pay for nothing
+/// more.
+pub(crate) fn body_of_raw(raw: &str) -> &str {
+    let (_, body, _) = split_frontmatter(strip_bom(raw));
+    body
+}
+
 /// Parse a markdown document.
 ///
 /// `path` must be the vault-relative path using forward slashes.
@@ -86,30 +97,15 @@ fn split_frontmatter(raw: &str) -> (&str, &str, usize) {
         // rule inside the document, not an opening fence.
         _ => return ("", raw, 1),
     };
-    let sep = if raw.as_bytes().get(3) == Some(&b'\r') { "\r\n" } else { "\n" };
     let rest = &raw[after_open..];
 
-    let Some(fence) = find_fence(rest, sep) else {
+    let Some((fence, after_fence)) = find_fence(rest) else {
         return ("", raw, 1);
     };
     let front = &rest[..fence];
-
-    // Body starts after the *whole* closing fence (`---`, not just its first
-    // character) and after the separator that follows it. Skipping a single byte
-    // leaves `--\n` at the head of every body: it is invisible in a rendered
-    // note but it is real text, so it becomes the first token of the first chunk
-    // and shifts every line number by one.
-    let mut body_start = after_open + fence + 3;
-    let bytes = raw.as_bytes();
-    while matches!(bytes.get(body_start), Some(b' ' | b'\t')) {
-        body_start += 1;
-    }
-    if bytes.get(body_start) == Some(&b'\r') && bytes.get(body_start + 1) == Some(&b'\n') {
-        body_start += 2;
-    } else if bytes.get(body_start) == Some(&b'\n') {
-        body_start += 1;
-    }
-    let body_start = body_start.min(raw.len());
+    // `after_fence` is the byte offset in `rest` immediately past the closing
+    // fence line and its line ending (`\r\n` or `\n`, or EOF).
+    let body_start = after_open + after_fence;
     (front, &raw[body_start..], count_lines(raw, body_start))
 }
 
@@ -122,25 +118,32 @@ fn count_lines(raw: &str, byte: usize) -> usize {
         + 1
 }
 
-fn find_fence(rest: &str, sep: &str) -> Option<usize> {
-    let needle = format!("{sep}---");
-    let mut idx = 0usize;
-    for line_start in std::iter::once(0).chain(rest.match_indices(sep).map(|(i, s)| i + s.len())) {
-        if line_start < idx {
-            continue;
-        }
-        idx = line_start;
-        if rest[idx..].starts_with("---") {
-            let after = &rest[idx + 3..];
-            if after.is_empty()
-                || after.starts_with('\n')
-                || after.starts_with("\r\n")
-                || after.starts_with(' ')
-            {
-                return Some(idx);
+/// Find the closing fence: the first line of `rest` that is exactly `---` after
+/// its terminator (`\r\n` or `\n`) and any trailing horizontal whitespace
+/// (`' '`/`'\t'`) are stripped.
+///
+/// Returns `(line_start, next_line_start)` as byte offsets in `rest`
+/// (`next_line_start == rest.len()` when the fence is at EOF without a newline).
+/// Line separators are handled per line, so `\n` and `\r\n` may be mixed freely.
+/// A line such as `--- stuff`, `----` or `--- # note` is never a closing fence.
+fn find_fence(rest: &str) -> Option<(usize, usize)> {
+    let bytes = rest.as_bytes();
+    let mut start = 0usize;
+    while start < bytes.len() {
+        let (end, next) = match bytes[start..].iter().position(|&b| b == b'\n') {
+            Some(rel) => {
+                let nl = start + rel;
+                let end = if nl > start && bytes[nl - 1] == b'\r' { nl - 1 } else { nl };
+                (end, nl + 1)
             }
+            None => (bytes.len(), bytes.len()),
+        };
+        let line = &rest[start..end];
+        let trimmed = line.trim_end_matches([' ', '\t']);
+        if trimmed == "---" {
+            return Some((start, next));
         }
-        let _ = &needle;
+        start = next;
     }
     None
 }
@@ -722,6 +725,69 @@ mod tests {
         assert_eq!(extra(&d), [("type", "note")]);
         assert!(d.body.starts_with("intro"));
         assert!(d.body.contains("---\nnot: frontmatter\n---\nend"));
+    }
+
+    #[test]
+    fn an_empty_frontmatter_block_still_splits() {
+        // `---\n---\nbody`: the closing fence sits on the very next line.
+        let raw = "---\n---\nbody\n";
+        let d = parse_document("x.md", raw, 0, 0);
+        assert_eq!(d.body, "body\n");
+        assert_eq!(d.body_first_line, 3);
+        assert_eq!(d.frontmatter_warning, None);
+        assert!(d.frontmatter.tags.is_empty() && d.frontmatter.extra.is_empty());
+    }
+
+    #[test]
+    fn a_tab_after_the_closing_fence_still_closes() {
+        // Trailing horizontal whitespace on the closing line is allowed.
+        let raw = "---\ntype: note\n---\t\n# Title\nbody\n";
+        let d = parse_document("x.md", raw, 0, 0);
+        assert_eq!(extra(&d), [("type", "note")]);
+        assert_eq!(d.body, "# Title\nbody\n");
+        assert_eq!(d.body_first_line, 4);
+    }
+
+    #[test]
+    fn mixed_crlf_and_lf_between_the_fences() {
+        // A `\r\n` opening fence with an `\n` closing fence.
+        let raw = "---\r\ntype: note\n---\n# Title\nbody\n";
+        let d = parse_document("x.md", raw, 0, 0);
+        assert_eq!(extra(&d), [("type", "note")]);
+        assert_eq!(d.body, "# Title\nbody\n");
+        assert_eq!(d.body_first_line, 4);
+        // An `\n` opening fence with a `\r\n` closing fence.
+        let raw = "---\ntype: note\r\n---\r\n# Title\r\nbody\r\n";
+        let d = parse_document("x.md", raw, 0, 0);
+        assert_eq!(extra(&d), [("type", "note")]);
+        assert_eq!(d.body, "# Title\r\nbody\r\n");
+        assert_eq!(d.body_first_line, 4);
+    }
+
+    #[test]
+    fn a_fence_with_trailing_text_does_not_close_the_block() {
+        // `--- stuff` is not a closing fence; only a bare `---` ends the block.
+        let raw = "---\n--- stuff\n---\nbody\n";
+        let d = parse_document("x.md", raw, 0, 0);
+        assert_eq!(d.body, "body\n", "`--- stuff` must not close the frontmatter");
+        assert_eq!(d.body_first_line, 4);
+        // `----` and `--- # note` are equally rejected as closing lines.
+        let raw = "---\n----\n--- # note\n---\nbody\n";
+        let d = parse_document("x.md", raw, 0, 0);
+        assert_eq!(d.body, "body\n");
+        assert_eq!(d.body_first_line, 5);
+    }
+
+    #[test]
+    fn body_of_raw_strips_bom_and_frontmatter_without_touching_yaml() {
+        // BOM + frontmatter.
+        assert_eq!(body_of_raw("\u{feff}---\ntype: note\n---\n# T\nbody\n"), "# T\nbody\n");
+        // No frontmatter at all: the whole document, unchanged.
+        assert_eq!(body_of_raw("# T\nbody\n"), "# T\nbody\n");
+        // An unterminated header is all body, BOM still stripped.
+        assert_eq!(body_of_raw("\u{feff}---\nnot closed\n"), "---\nnot closed\n");
+        // `--- stuff` does not close the block.
+        assert_eq!(body_of_raw("---\nkey: v\n--- stuff\n---\nbody\n"), "body\n");
     }
 
     #[test]

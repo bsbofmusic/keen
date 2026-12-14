@@ -20,10 +20,11 @@
 use crate::config::Collection;
 use crate::model::Chunk;
 use crate::parse::sha256_hex;
-use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use text_splitter::{ChunkConfig, MarkdownSplitter};
 
 /// Characters per chunk. CJK is ~1 token per char; ASCII is ~4 chars/token.
@@ -62,12 +63,21 @@ pub enum Strategy {
     Markdown,
 }
 
+impl Strategy {
+    /// The name the strategy is stored and compared under (config, `meta`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Strategy::Window => "window",
+            Strategy::Markdown => "markdown",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ChunkOptions {
     pub target_chars: usize,
     pub overlap_chars: usize,
     pub min_chars: usize,
-    pub breadcrumbs: bool,
     pub strategy: Strategy,
 }
 
@@ -77,7 +87,6 @@ impl Default for ChunkOptions {
             target_chars: TARGET_CHARS,
             overlap_chars: OVERLAP_CHARS,
             min_chars: MIN_CHARS,
-            breadcrumbs: true,
             strategy: Strategy::Window,
         }
     }
@@ -137,10 +146,7 @@ fn collect_breaks(body: &str) -> Vec<Break> {
         offset += line.len();
         let t = line.trim_start();
         let is_fence = t.starts_with("```") || t.starts_with("~~~");
-        let mut score = if in_fence { 1.0 } else { line_break_score(line) };
-        if in_fence && !is_fence {
-            score = 1.0;
-        }
+        let score = if in_fence { 1.0 } else { line_break_score(line) };
         if is_fence {
             in_fence = !in_fence;
         }
@@ -176,15 +182,22 @@ struct BodyIndex<'a> {
 }
 
 impl<'a> BodyIndex<'a> {
+    #[cfg(test)]
     fn new(body: &'a str) -> Self {
+        Self::with_links(body).0
+    }
+
+    /// The index and, from the same parse, the document's `[[wikilink]]`
+    /// targets (normalized, in body order, deduplicated).
+    fn with_links(body: &'a str) -> (Self, Vec<String>) {
         let newlines: Vec<usize> = body
             .bytes()
             .enumerate()
             .filter(|(_, b)| *b == b'\n')
             .map(|(i, _)| i)
             .collect();
-        let headings = collect_headings(body, &newlines);
-        Self { len: body.len(), newlines, headings }
+        let (headings, links) = collect_headings_and_links(body, &newlines);
+        (Self { len: body.len(), newlines, headings }, links)
     }
 
     /// The heading path ("A > B > C") in effect at byte `pos`.
@@ -221,8 +234,8 @@ impl<'a> BodyIndex<'a> {
 /// A heading is whatever CommonMark says it is, so `# comment` lines inside a
 /// fenced or indented code block, `#tag` lines, HTML blocks and indented `#`
 /// are not headings, while setext headings (`Title` over `=====`) and headings
-/// nested in block quotes and lists are. Extensions stay off: none of them moves
-/// a heading.
+/// nested in block quotes and lists are. The one extension enabled is
+/// `ENABLE_WIKILINKS`, which moves no heading (see below).
 ///
 /// The label is the heading's inline source text, trimmed, so inline markup is
 /// kept as written (`## **Plan**` is `**Plan**`); an ATX closing sequence
@@ -230,7 +243,19 @@ impl<'a> BodyIndex<'a> {
 /// single spaces. A heading with no text does not touch the stack, and `line_start`
 /// is the start of the line the heading begins on, so a chunk starting anywhere
 /// on that line inherits it.
-fn collect_headings<'a>(body: &'a str, newlines: &[usize]) -> Vec<HeadingNode<'a>> {
+///
+/// The same pass collects the document's `[[wikilink]]` targets, so the body is
+/// parsed once instead of once per consumer. Only `ENABLE_WIKILINKS` is on: it
+/// changes no heading, it makes pulldown-cmark emit `[[foo]]` as a link whose
+/// destination is the target. Destinations run through
+/// [`crate::backlink::normalize_target`], which drops external URLs and blank
+/// targets, and the result keeps body order with duplicates removed. A
+/// wikilink-shaped string in a code fence, an indented code block or inline
+/// code is code, so it is never collected.
+fn collect_headings_and_links<'a>(
+    body: &'a str,
+    newlines: &[usize],
+) -> (Vec<HeadingNode<'a>>, Vec<String>) {
     struct Open {
         start: usize,
         level: usize,
@@ -239,9 +264,12 @@ fn collect_headings<'a>(body: &'a str, newlines: &[usize]) -> Vec<HeadingNode<'a
     }
 
     let mut headings: Vec<HeadingNode<'a>> = Vec::new();
+    let mut links: Vec<String> = Vec::new();
     let mut top: Option<usize> = None;
     let mut open: Option<Open> = None;
-    for (event, range) in Parser::new(body).into_offset_iter() {
+    for (event, range) in
+        Parser::new_ext(body, Options::ENABLE_WIKILINKS).into_offset_iter()
+    {
         match event {
             Event::Start(Tag::Heading { level, .. }) => {
                 open = Some(Open { start: range.start, level: level as usize, text: None });
@@ -268,6 +296,20 @@ fn collect_headings<'a>(body: &'a str, newlines: &[usize]) -> Vec<HeadingNode<'a
                 headings.push(HeadingNode { line_start, level, text: label, parent: top });
                 top = Some(headings.len() - 1);
             }
+            Event::Start(Tag::Link { link_type: LinkType::WikiLink { .. }, ref dest_url, .. })
+            | Event::Start(Tag::Image { link_type: LinkType::WikiLink { .. }, ref dest_url, .. }) => {
+                if let Some(t) = crate::backlink::normalize_target(dest_url) {
+                    if !links.contains(&t) {
+                        links.push(t);
+                    }
+                }
+                // A `[[wikilink]]` inside a heading is part of the heading's
+                // inline source, exactly like any other inline markup.
+                if let Some(h) = open.as_mut() {
+                    let (from, to) = h.text.unwrap_or((range.start, range.end));
+                    h.text = Some((from.min(range.start), to.max(range.end)));
+                }
+            }
             _ => {
                 if let Some(h) = open.as_mut() {
                     let (from, to) = h.text.unwrap_or((range.start, range.end));
@@ -276,7 +318,7 @@ fn collect_headings<'a>(body: &'a str, newlines: &[usize]) -> Vec<HeadingNode<'a
             }
         }
     }
-    headings
+    (headings, links)
 }
 
 /// The text of the first heading of `body`, the document's title when its
@@ -286,7 +328,9 @@ fn collect_headings<'a>(body: &'a str, newlines: &[usize]) -> Vec<HeadingNode<'a
 pub fn first_heading(body: &str) -> Option<String> {
     let mut open: Option<(usize, usize)> = None;
     let mut in_heading = false;
-    for (event, range) in Parser::new(body).into_offset_iter() {
+    // The same options as the heading collect, so a `[[wikilink]]` in a title
+    // is the same inline span in both places.
+    for (event, range) in Parser::new_ext(body, Options::ENABLE_WIKILINKS).into_offset_iter() {
         match event {
             Event::Start(Tag::Heading { .. }) => {
                 in_heading = true;
@@ -335,13 +379,30 @@ pub fn chunk_body(body: &str, opts: ChunkOptions) -> Vec<Chunk> {
 
 /// Same as [`chunk_body`] but scopes chunk ids to a document path.
 pub fn chunk_body_for(path: &str, body: &str, opts: ChunkOptions) -> Vec<Chunk> {
+    chunk_body_with_links(path, body, opts).0
+}
+
+/// Chunks plus the document's `[[wikilink]]` targets, from a single parse.
+///
+/// Heading collection and link extraction both need the CommonMark parse, so
+/// they share it: [`BodyIndex`] is built once from `ENABLE_WIKILINKS` events and
+/// hands back both. Inline base64 image payloads are folded before the parse
+/// (they are the bulk of a pasted screenshot's note, and the payload is not
+/// text), but only the payload is replaced: no `[[wikilink]]` is touched, and
+/// every line keeps its number.
+pub(crate) fn chunk_body_with_links(
+    path: &str,
+    body: &str,
+    opts: ChunkOptions,
+) -> (Vec<Chunk>, Vec<String>) {
     let folded = fold_inline_base64_images(body);
     let body = folded.as_ref();
-    let index = BodyIndex::new(body);
-    match opts.strategy {
+    let (index, links) = BodyIndex::with_links(body);
+    let chunks = match opts.strategy {
         Strategy::Window => window_chunks(path, body, &index, opts),
         Strategy::Markdown => markdown_chunks(path, body, &index, opts),
-    }
+    };
+    (chunks, links)
 }
 
 /// Replace single-line image payloads before building the chunk index. Every
@@ -447,70 +508,115 @@ fn merge_short(
     merged
 }
 
+/// Fill the rolling offset window up to `need` entries, or to the end of the
+/// body, appending `body_len` as a sentinel so "reached EOF" is one comparison.
+fn fill_offsets(
+    offsets: &mut VecDeque<usize>,
+    chars: &mut std::str::CharIndices<'_>,
+    eof_pushed: &mut bool,
+    body_len: usize,
+    need: usize,
+) {
+    while offsets.len() < need {
+        match chars.next() {
+            Some((byte, _)) => offsets.push_back(byte),
+            None => {
+                if *eof_pushed {
+                    break;
+                }
+                *eof_pushed = true;
+                offsets.push_back(body_len);
+            }
+        }
+    }
+}
+
 /// [`Strategy::Window`]: the historical chunker.
+///
+/// The character-to-byte table is a rolling window, not a table of the whole
+/// body: it used to hold one `usize` per character, so a 64 MiB ASCII file
+/// allocated 512 MiB before the first chunk was emitted. The window only has to
+/// reach as far as the current cut and its `min_chars` lookahead, so it holds at
+/// most `target + min_chars + 1` offsets — about 3 KiB at the defaults — however
+/// long the document is. Cuts are unchanged: same scoring, same tie-breaking,
+/// same tail fold.
 fn window_chunks(path: &str, body: &str, index: &BodyIndex<'_>, opts: ChunkOptions) -> Vec<Chunk> {
     let target = opts.target_chars.max(64);
     let overlap = opts.overlap_chars.min(target / 2);
     let min_chars = opts.min_chars.min(target);
 
-    // char_index -> byte offset, plus one past-the-end entry.
-    let mut offsets: Vec<usize> = body.char_indices().map(|(b, _)| b).collect();
-    offsets.push(body.len());
-    let nchars = offsets.len() - 1;
+    let mut chars = body.char_indices();
+    let mut eof_pushed = false;
+    let mut offsets: VecDeque<usize> = VecDeque::with_capacity(target + min_chars + 1);
 
     let breaks = collect_breaks(body);
 
     let mut chunks = Vec::new();
-    let mut start_char = 0usize;
     let mut seq = 0usize;
 
-    while start_char < nchars {
-        let start_byte = offsets[start_char];
-        let window_char = (start_char + target).min(nchars);
-        let window_byte = offsets[window_char];
-
-        if window_char >= nchars {
-            emit(body, index, path, start_byte, body.len(), seq, &mut chunks);
+    loop {
+        fill_offsets(&mut offsets, &mut chars, &mut eof_pushed, body.len(), target + 1);
+        if offsets.len() <= 1 {
+            // The body is empty: there is nothing left to cut.
             break;
         }
-
-        // Best break at least min_chars ahead, decayed by squared
-        // distance from the window edge, measured in characters. `breaks` is
-        // strictly ascending by byte (every line is non-empty), so the window
-        // is a contiguous slice; filtering the whole list per chunk was
-        // quadratic. Iteration order is unchanged, so ties resolve the same.
-        let first_break = offsets[start_char + min_chars.max(1)];
+        // The whole remainder fits in one window. `eof_pushed` is what makes
+        // this exact: filling `target + 1` entries without reaching the end
+        // only proves that at least that many characters remain.
+        if eof_pushed && offsets.len() - 1 <= target {
+            emit(body, index, path, offsets[0], body.len(), seq, &mut chunks);
+            break;
+        }
+        let window_byte = offsets[target];
+        // Best break at least min_chars ahead, decayed by squared distance from
+        // the window edge, measured in characters. `breaks` is strictly
+        // ascending by byte (every line is non-empty), so the window is a
+        // contiguous slice; iteration order is unchanged, so ties resolve the
+        // same.
+        let first_break = offsets[min_chars.max(1)];
         let lo = breaks.partition_point(|b| b.byte < first_break);
         let hi = breaks.partition_point(|b| b.byte <= window_byte);
         let mut best: Option<(usize, f32)> = None;
         for b in &breaks[lo..hi] {
-            let break_char = match offsets.binary_search(&b.byte) {
+            let break_rel = match offsets.binary_search(&b.byte) {
                 Ok(i) => i,
                 Err(_) => continue, // not on a char boundary: cannot happen for a line end
             };
-            let dist = (window_char - break_char) as f32;
+            let dist = (target - break_rel) as f32;
             let norm = dist / target as f32;
             let adjusted = b.score * (1.0 - norm * norm * 0.7);
             if best.map(|(_, s)| adjusted > s).unwrap_or(true) {
-                best = Some((break_char, adjusted));
+                best = Some((break_rel, adjusted));
             }
         }
-        let cut_char = best.map_or(window_char, |(pos, _)| pos);
+        let cut_rel = best.map_or(target, |(pos, _)| pos);
 
-        // Fold a short *tail* into the previous chunk. The guard must look at
-        // the remainder, not at the cut itself: a cut that lands early because
-        // the next break point is close is normal, and treating it as a runt
-        // would swallow the entire rest of the document into one chunk.
-        let remaining = nchars - cut_char;
+        // Fold a short *tail* into this chunk. The guard must look at the
+        // remainder, not at the cut itself: a cut that lands early because the
+        // next break point is close is normal, and treating it as a runt would
+        // swallow the entire rest of the document into one chunk.
+        fill_offsets(
+            &mut offsets,
+            &mut chars,
+            &mut eof_pushed,
+            body.len(),
+            cut_rel + min_chars + 1,
+        );
+        // Below the end of the body the window holds every remaining character
+        // plus the sentinel, so this is the true remainder. Otherwise the fill
+        // went at least `min_chars` past the cut and the answer is "no".
+        let remaining = (offsets.len() - 1).saturating_sub(cut_rel);
         if remaining > 0 && remaining < min_chars {
-            emit(body, index, path, start_byte, body.len(), seq, &mut chunks);
+            emit(body, index, path, offsets[0], body.len(), seq, &mut chunks);
             break;
         }
-        emit(body, index, path, start_byte, offsets[cut_char], seq, &mut chunks);
+        emit(body, index, path, offsets[0], offsets[cut_rel], seq, &mut chunks);
         seq += 1;
 
-        let next_char = cut_char.saturating_sub(overlap).max(start_char + 1);
-        start_char = next_char;
+        // Advance, keeping the overlap; drop the offsets the next window can no
+        // longer reach so the window stays window-sized.
+        let step = cut_rel.saturating_sub(overlap).max(1);
+        offsets.drain(..step).for_each(drop);
     }
 
     chunks
@@ -556,10 +662,16 @@ fn emit(
     });
 }
 
-/// The breadcrumb header prepended to a chunk before indexing and embedding.
+/// The breadcrumb header prepended to a chunk **for the FTS index only**.
 ///
-/// Kept separate from `Chunk.text` so that content hashing stays purely about
-/// the text: editing a note's title must not invalidate every embedding.
+/// The writer prepends it to the `body` column it indexes, so BM25F can match a
+/// chunk through its path, heading, date or source metadata. It is deliberately
+/// **not** part of the chunk's embedding input, and never part of `Chunk.text`:
+/// embedding input stays the plain text, so moving a note or retitling it
+/// re-indexes the FTS row without invalidating a single vector, and a snippet
+/// built from `Chunk.text` always shows the reader real prose rather than
+/// synthetic headers. Keeping it out of `Chunk.text` also keeps `text_hash`
+/// purely content-addressed.
 pub fn breadcrumb(path: &str, heading: Option<&str>, date: Option<&str>, meta: &str) -> String {
     let mut s = String::with_capacity(128);
     s.push_str("[path] ");
@@ -598,7 +710,7 @@ mod tests {
                     more text here that is also long enough to be its own chunk\n";
         let chunks = chunk_body(
             body,
-            ChunkOptions { target_chars: 80, overlap_chars: 0, min_chars: 5, breadcrumbs: true, ..ChunkOptions::default() },
+            ChunkOptions { target_chars: 80, overlap_chars: 0, min_chars: 5, ..ChunkOptions::default() },
         );
         assert!(chunks.len() >= 2, "got {} chunks", chunks.len());
         assert!(chunks.iter().any(|c| c.heading.as_deref() == Some("Alpha > Beta")));
@@ -608,7 +720,7 @@ mod tests {
     #[test]
     fn does_not_split_inside_code_fence() {
         let body = "# A\nbefore\n```rust\nfn main() { println!(\"hi\"); }\n```\nafter\n";
-        let chunks = chunk_body(body, ChunkOptions { target_chars: 40, overlap_chars: 0, min_chars: 5, breadcrumbs: true, ..ChunkOptions::default() });
+        let chunks = chunk_body(body, ChunkOptions { target_chars: 40, overlap_chars: 0, min_chars: 5, ..ChunkOptions::default() });
         for c in &chunks {
             if c.text.contains("fn main()") {
                 assert!(c.text.contains("```rust"), "code block must stay intact: {:?}", c.text);
@@ -619,7 +731,7 @@ mod tests {
     #[test]
     fn overlap_repeats_context() {
         let body = "line one carries enough context\nline two carries enough context\nline three carries enough context\n";
-        let chunks = chunk_body(body, ChunkOptions { target_chars: 60, overlap_chars: 20, min_chars: 5, breadcrumbs: true, ..ChunkOptions::default() });
+        let chunks = chunk_body(body, ChunkOptions { target_chars: 60, overlap_chars: 20, min_chars: 5, ..ChunkOptions::default() });
         assert!(chunks.len() >= 2);
         assert!(chunks[0].line_end >= chunks[1].line_start);
     }
@@ -653,7 +765,7 @@ mod cjk_boundary_tests {
         for target in [67usize, 100, 133, 200, 333] {
             let chunks = chunk_body(
                 &body,
-                ChunkOptions { target_chars: target, overlap_chars: 17, min_chars: 10, breadcrumbs: true, ..ChunkOptions::default() },
+                ChunkOptions { target_chars: target, overlap_chars: 17, min_chars: 10, ..ChunkOptions::default() },
             );
             assert!(!chunks.is_empty(), "target={target}");
             for c in &chunks {
@@ -673,7 +785,7 @@ mod cjk_boundary_tests {
         let body = "😀🌏🎯".repeat(100);
         let chunks = chunk_body(
             &body,
-            ChunkOptions { target_chars: 50, overlap_chars: 5, min_chars: 5, breadcrumbs: true, ..ChunkOptions::default() },
+            ChunkOptions { target_chars: 50, overlap_chars: 5, min_chars: 5, ..ChunkOptions::default() },
         );
         for c in &chunks {
             assert!(c.text.chars().all(|ch| ch != '\u{fffd}'));
@@ -962,7 +1074,7 @@ mod linear_index_oracle {
     }
 
     /// The reference windows with the historical "starts with `#`" headings.
-    fn chunk_body_for_old(path: &str, body: &str, opts: ChunkOptions) -> Vec<Chunk> {
+    pub(super) fn chunk_body_for_old(path: &str, body: &str, opts: ChunkOptions) -> Vec<Chunk> {
         chunk_body_for_ref(path, body, opts, &|pos| heading_at_ref(body, pos))
     }
 
@@ -1486,7 +1598,6 @@ mod linear_index_oracle {
                 target_chars: 10,
                 overlap_chars: 3,
                 min_chars: 0,
-                breadcrumbs: false,
                 ..ChunkOptions::default()
             },
             // overlap is clamped to target / 2: advances can be a single char.
@@ -2339,9 +2450,11 @@ mod markdown_strategy {
         let o = ChunkOptions::for_collection(&c);
         assert_eq!(o.strategy, Strategy::Markdown);
         assert_eq!(
-            (o.target_chars, o.overlap_chars, o.min_chars, o.breadcrumbs),
-            (TARGET_CHARS, OVERLAP_CHARS, MIN_CHARS, true)
+            (o.target_chars, o.overlap_chars, o.min_chars),
+            (TARGET_CHARS, OVERLAP_CHARS, MIN_CHARS)
         );
+        assert_eq!(o.strategy.as_str(), "markdown");
+        assert_eq!(Strategy::Window.as_str(), "window");
     }
 
     #[test]
@@ -2375,5 +2488,52 @@ mod markdown_strategy {
         // `words` feeds both generators; a guard against it silently emptying.
         let mut rng = Rng(1);
         assert!(!words(&mut rng, 20).is_empty());
+    }
+
+    #[test]
+    fn rolling_window_matches_full_offset_reference_on_multibyte_and_edges() {
+        let long_cjk = format!(
+            "# 现金流\n\n{}\n\n## 二节\n\n{}\n",
+            "经营性现金流与自由现金流口径不同，需要逐月核对。".repeat(25),
+            "🚀emoji混合ASCII_word与汉字边界测试。".repeat(25)
+        );
+        let single_line = "汉字🚀ab".repeat(300);
+        let short_tail = format!("{}\n\n短尾", "a".repeat(330));
+        let docs = [
+            ("cjk-emoji.md", long_cjk.as_str()),
+            ("single.md", single_line.as_str()),
+            ("tail.md", short_tail.as_str()),
+            ("empty.md", ""),
+        ];
+        let opts_list = [
+            ChunkOptions { target_chars: 120, overlap_chars: 0, min_chars: 30, strategy: Strategy::Window },
+            ChunkOptions { target_chars: 120, overlap_chars: 60, min_chars: 30, strategy: Strategy::Window },
+            ChunkOptions::default(),
+        ];
+        for (path, body) in docs {
+            for opts in opts_list {
+                let got = chunk_body_for(path, body, opts);
+                let ref_chunks = super::linear_index_oracle::chunk_body_for_old(path, body, opts);
+                assert_eq!(got.len(), ref_chunks.len(), "{path} {opts:?}");
+                for (a, b) in got.iter().zip(&ref_chunks) {
+                    assert_eq!(
+                        (&a.chunk_id, a.seq, a.line_start, a.line_end, &a.heading, &a.text),
+                        (&b.chunk_id, b.seq, b.line_start, b.line_end, &b.heading, &b.text),
+                        "{path} {opts:?} seq={}",
+                        a.seq
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chunk_body_with_links_keeps_heading_and_ignores_code_wikilinks() {
+        let body = "# 关于 [[foo]] 的说明\n\n正文见 [[bar|别名]] 与 `[[inline_fake]]`。\n\n```md\n[[fenced_fake]]\n```\n";
+        let (chunks, links) = chunk_body_with_links("note.md", body, ChunkOptions::default());
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].heading.as_deref(), Some("关于 [[foo]] 的说明"));
+        assert_eq!(first_heading(body).as_deref(), Some("关于 [[foo]] 的说明"));
+        assert_eq!(links, vec!["foo".to_string(), "bar".to_string()]);
     }
 }

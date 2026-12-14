@@ -19,7 +19,7 @@
 
 use crate::config::Config;
 use crate::filter;
-use crate::fuse::{self, RrfInput};
+use crate::fuse;
 use crate::lexical;
 use crate::model::{Hit, Routing, SearchResponse};
 use crate::prune::{prune, PruneOptions};
@@ -127,10 +127,22 @@ pub struct SearchRequest<'a> {
     /// reranker: a caller asking for BM25F wants the work not done, not merely
     /// a different blend.
     pub mode: crate::switches::Mode,
+    /// `true` when the caller explicitly requested `mode` (e.g. `--mode hybrid`).
+    /// Explicit `Mode::Hybrid` opts out of the automatic strict-exact lexical
+    /// fast path; omitted default mode (`false`) lets unambiguous exact queries
+    /// short-circuit before provider construction.
+    pub mode_explicit: bool,
+    /// Result projection: `Hits` (default) or `Files` (deduplicated per-file
+    /// list skipping snippet and neighbour hydration).
+    pub view: crate::model::SearchView,
     /// Per-call override of `[search].full_blood`. `None` uses the config.
     pub full_blood: Option<bool>,
 }
 
+/// Largest `limit` a search may ask for.
+pub const MAX_LIMIT: usize = 50;
+/// Largest `context_chunks` a search may ask for.
+pub const MAX_CONTEXT_CHUNKS: usize = 3;
 /// Upper bound on `lex_hints`; each one is a full BM25F pass per collection.
 pub const MAX_LEX_HINTS: usize = 8;
 
@@ -150,6 +162,71 @@ const OPERATOR_KNN_K: usize = 400;
 /// Candidates each arm contributes per collection.
 const ARM_K: usize = 80;
 
+/// Soft wall-clock budget for a whole search. Once it is spent, an *optional*
+/// rerank is abandoned rather than eating into the caller's answer: hydration
+/// plus the final response must still happen.
+const SOFT_RERANK_WALL: Duration = Duration::from_secs(16);
+
+/// Smallest rerank timeout worth issuing. Below this a round trip cannot
+/// finish, so a budget that only has this much left is treated as exhausted.
+const MIN_RERANK_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// The timeout to hand the reranker, given how much of the soft wall is spent.
+///
+/// Returns `None` only when the remaining budget is below [`MIN_RERANK_TIMEOUT`]
+/// *and* the rerank is optional (`optional` is `!live_probe && req.rerank !=
+/// Some(true)`): a caller who did not ask for reranking gets the fusion order
+/// back immediately instead of a doomed call. An explicit `rerank = true` or a
+/// `live_probe` doctor probe is never silently dropped — it always gets
+/// `client_cap.max(MIN_RERANK_TIMEOUT)`, independent of how much wall is left, so
+/// the value never jumps non-monotonically at the 100 ms boundary as elapsed
+/// grows.
+///
+/// With budget left it returns `client_cap.min(remaining)`, floored at
+/// [`MIN_RERANK_TIMEOUT`]: the real remainder, never padded up to two seconds.
+fn rerank_timeout_budget(
+    elapsed: Duration,
+    soft_wall: Duration,
+    client_cap: Duration,
+    optional: bool,
+) -> Option<Duration> {
+    if !optional {
+        return Some(client_cap.max(MIN_RERANK_TIMEOUT));
+    }
+    let remaining = soft_wall.saturating_sub(elapsed);
+    if remaining < MIN_RERANK_TIMEOUT {
+        None
+    } else {
+        Some(client_cap.min(remaining).max(MIN_RERANK_TIMEOUT))
+    }
+}
+
+/// Deduplicate rerank input texts within a single request while preserving
+/// first-seen order. Returns `(unique_docs, doc_to_unique_index)`.
+///
+/// Identical chunk bodies are common — the same note copied into two
+/// collections, or two adjacent chunks with the same text — and a reranker bills
+/// per document. Collapsing them keeps the wire payload and the cost
+/// proportional to distinct texts while every source still receives its score
+/// through `doc_to_unique_index`. There is no cross-request cache: the map lives
+/// and dies with the call.
+fn dedup_rerank_docs(docs: Vec<String>) -> (Vec<String>, Vec<usize>) {
+    let mut unique: Vec<String> = Vec::with_capacity(docs.len());
+    let mut seen: HashMap<String, usize> = HashMap::with_capacity(docs.len());
+    let mut index_map: Vec<usize> = Vec::with_capacity(docs.len());
+    for doc in docs {
+        if let Some(&uidx) = seen.get(&doc) {
+            index_map.push(uidx);
+            continue;
+        }
+        let uidx = unique.len();
+        seen.insert(doc.clone(), uidx);
+        unique.push(doc);
+        index_map.push(uidx);
+    }
+    (unique, index_map)
+}
+
 /// Index files left behind by a collection or capability that is no longer
 /// configured.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -164,6 +241,10 @@ pub struct OrphanIndex {
 enum SearchKind<'a> {
     Normal,
     Replay(Option<&'a crate::query::Operators>),
+    /// Miss-analysis pool run: same scoring as `Replay`, but keeps *every* fused
+    /// candidate instead of pruning to `req.limit`, so one search answers the
+    /// whole question and no second run with a bigger limit is needed.
+    Pool(Option<&'a crate::query::Operators>),
     Smoke,
 }
 
@@ -235,15 +316,29 @@ impl<'a> Engine<'a> {
         self.search_inner(req, SearchKind::Replay(ops_override))
     }
 
+    /// Miss-analysis pool entry point: one scoring pass that keeps *all* fused
+    /// candidates (`req.limit` is not a prune cap here). `hydrate_and_prune`
+    /// skips the limit so the returned hit set is the full fused order, letting
+    /// [`crate::miss`] answer in a single search instead of re-running when the
+    /// fused count exceeded some pool size.
+    pub(crate) fn search_pool_no_sync(
+        &self,
+        req: &SearchRequest<'_>,
+        ops_override: Option<&crate::query::Operators>,
+    ) -> Result<SearchResponse> {
+        self.search_inner(req, SearchKind::Pool(ops_override))
+    }
+
     fn search_inner(
         &self,
         req: &SearchRequest<'_>,
         kind: SearchKind<'_>,
     ) -> Result<SearchResponse> {
-        let (allow_auto_sync, live_probe, ops_override) = match kind {
-            SearchKind::Normal => (true, false, None),
-            SearchKind::Replay(ops) => (false, false, ops),
-            SearchKind::Smoke => (false, true, None),
+        let (allow_auto_sync, live_probe, ops_override, keep_all) = match kind {
+            SearchKind::Normal => (true, false, None, false),
+            SearchKind::Replay(ops) => (false, false, ops, false),
+            SearchKind::Pool(ops) => (false, false, ops, true),
+            SearchKind::Smoke => (false, true, None, false),
         };
         let mut trace = SearchTrace::new();
 
@@ -260,7 +355,7 @@ impl<'a> Engine<'a> {
         };
 
         self.maybe_rerank(req, &prep, &recalled, &mut scored, live_probe, &mut trace);
-        let hits = self.hydrate_and_prune(req, &prep, &recalled, scored, &mut trace);
+        let hits = self.hydrate_and_prune(req, &prep, &recalled, scored, keep_all, &mut trace);
 
         // Release the read-only collection handles before the gate spawns a
         // writer: the child opens the same databases read-write immediately, and
@@ -310,10 +405,69 @@ impl<'a> Engine<'a> {
 
         // Resolve every switch once, here. Nothing below reads `cfg.search.*`
         // directly: a switch with two readers is a switch with two meanings.
-        let sw = crate::switches::Switches::resolve_for(self.cfg, req.full_blood, req.mode, live_probe);
-        if sw.mode == crate::switches::Mode::Lexical && req.rerank == Some(true) {
+        //
+        // The base switches follow the caller's `req.mode`, so the explicit
+        // `--mode lexical` + `rerank = true` conflict is caught against what the
+        // caller asked for, not against a fast-path downgrade.
+        let base_sw = crate::switches::Switches::resolve_for(
+            self.cfg,
+            req.full_blood,
+            req.mode,
+            live_probe,
+        );
+        if base_sw.mode == crate::switches::Mode::Lexical && req.rerank == Some(true) {
             anyhow::bail!("mode `lexical` cannot be combined with rerank = true");
         }
+
+        // `"exact phrase"` / `-exclusion`. With the switch off the whole query
+        // is literal text, including any quote characters, which is what a
+        // caller who turned the feature off asked for.
+        let ops = if let Some(ops) = ops_override {
+            ops.clone()
+        } else if base_sw.query_operators {
+            crate::query::Operators::parse(req.query)?
+        } else {
+            crate::query::Operators::literal(req.query)
+        };
+        ops.ensure_quote_anchor()?;
+        if ops.text.trim().is_empty() && ops.phrases.is_empty() {
+            // Preserve the historical routing record on this early return: the
+            // caller asked for a mode and a master switch, so report them even
+            // though nothing was searched.
+            trace.routing.full_blood = base_sw.full_blood;
+            trace.routing.mode = base_sw.mode.as_str().to_string();
+            trace.notes.push("nothing_to_search_for".into());
+            return Ok(PrepareOutcome::Empty(self.empty_routed(
+                req,
+                names,
+                std::mem::take(&mut trace.notes),
+                trace.started,
+                std::mem::take(&mut trace.routing),
+            )));
+        }
+
+        // Strict-exact lexical fast path: an unambiguous exact query under the
+        // default (omitted) mode, with no explicit rerank, answers from BM25F
+        // alone. Downgrading the *effective* switches to `Mode::Lexical` before
+        // they are read means `vectors`/`query_cache`/`rerank` are all false, so
+        // no Embedder, no `query_cache.db`, no KNN, and no RerankerClient is even
+        // constructed. `base_sw` is kept for the background-refresh gate so a
+        // fast-path answer never silently drops the refresh embedding.
+        let fast_path_exact = !live_probe
+            && !req.mode_explicit
+            && req.mode == crate::switches::Mode::Hybrid
+            && req.rerank != Some(true)
+            && fuse::is_strict_exact_query(&ops);
+        let sw = if fast_path_exact {
+            crate::switches::Switches::resolve_for(
+                self.cfg,
+                req.full_blood,
+                crate::switches::Mode::Lexical,
+                live_probe,
+            )
+        } else {
+            base_sw.clone()
+        };
         trace.routing.full_blood = sw.full_blood;
         trace.routing.mode = sw.mode.as_str().to_string();
         if req.explain {
@@ -326,28 +480,6 @@ impl<'a> Engine<'a> {
         let unavailable = sw.unavailable_names();
         if !unavailable.is_empty() {
             trace.notes.push(format!("unavailable:{}", unavailable.join(",")));
-        }
-
-        // `"exact phrase"` / `-exclusion`. With the switch off the whole query
-        // is literal text, including any quote characters, which is what a
-        // caller who turned the feature off asked for.
-        let ops = if let Some(ops) = ops_override {
-            ops.clone()
-        } else if sw.query_operators {
-            crate::query::Operators::parse(req.query)?
-        } else {
-            crate::query::Operators::literal(req.query)
-        };
-        ops.ensure_quote_anchor()?;
-        if ops.text.trim().is_empty() && ops.phrases.is_empty() {
-            trace.notes.push("nothing_to_search_for".into());
-            return Ok(PrepareOutcome::Empty(self.empty_routed(
-                req,
-                names,
-                std::mem::take(&mut trace.notes),
-                trace.started,
-                std::mem::take(&mut trace.routing),
-            )));
         }
         if !ops.is_plain() {
             trace.notes.push(format!(
@@ -413,6 +545,8 @@ impl<'a> Engine<'a> {
         Ok(PrepareOutcome::Ready(PreparedSearch {
             names,
             sw,
+            refresh_sw: base_sw,
+            fast_path_exact,
             ops,
             clean_query,
             intent,
@@ -433,10 +567,21 @@ impl<'a> Engine<'a> {
     ) -> RecalledCandidates {
         let mut cands = CandidatePool::default();
 
+        // A query embedding is only worth paying for when some selected
+        // collection actually stores vectors. With every selected collection at
+        // `embed = false`, keeping the provider out of the picture means no
+        // Embedder, no embedding thread, no `query_cache.db`, and zero
+        // embedding HTTP requests — the lexical arm alone answers the query.
+        let any_selected_embed = prep
+            .names
+            .iter()
+            .filter_map(|name| self.cfg.collection(name))
+            .any(|c| c.embed);
+
         // A provider that cannot be constructed (unreadable key, bad mode) is a
         // degradation, not a failure, but it must be named: swallowing it left
         // only `profile_mismatch` notes that advised deleting the index.
-        let embedder = if prep.sw.vectors {
+        let embedder = if prep.sw.vectors && any_selected_embed {
             match crate::provider::Embedder::from_config(self.cfg) {
                 Ok(e) => e,
                 Err(err) => {
@@ -445,7 +590,12 @@ impl<'a> Engine<'a> {
                 }
             }
         } else {
-            if prep.sw.mode == crate::switches::Mode::Lexical {
+            // Name *why* the provider stayed out of the picture. An automatic
+            // fast-path downgrade and an explicit `--mode lexical` both land in
+            // this branch, and the two are not the same promise to the caller.
+            if prep.fast_path_exact {
+                trace.notes.push("fast_path:strict_exact".into());
+            } else if prep.sw.mode == crate::switches::Mode::Lexical {
                 trace.notes.push("mode:lexical".into());
             }
             None
@@ -454,7 +604,7 @@ impl<'a> Engine<'a> {
         let mut cache_hit = false;
         // The cache is optional: a cache that cannot be opened costs one provider
         // round trip per query, and is named instead of silently ignored.
-        let cache = if prep.sw.query_cache {
+        let cache = if prep.sw.query_cache && any_selected_embed {
             match crate::qcache::QueryCache::open(
                 &self.index_dir.join("query_cache.db"),
                 self.cfg.search.query_cache_max_entries,
@@ -645,6 +795,7 @@ impl<'a> Engine<'a> {
         // searched collection actually answered from its vector arm.
         let alpha: f32;
         let mut any_vector_evidence = false;
+        let mut any_has_vectors = false;
         let mut vectorless: Vec<String> = Vec::new();
         let mut alpha_note: Option<String> = None;
         let mut open_conns: Vec<Option<rusqlite::Connection>> = Vec::with_capacity(prep.names.len());
@@ -658,8 +809,11 @@ impl<'a> Engine<'a> {
             if slot.vectorless {
                 vectorless.push(name.clone());
             }
+            if slot.has_vectors {
+                any_has_vectors = true;
+            }
             for (cid, b) in slot.proximity {
-                cands.proximity.insert(cid, b);
+                cands.proximity.insert((name.clone(), cid), b);
             }
             if let Some(hits) = slot.lex_hits {
                 cands.record_lexical_hits_from_slot(
@@ -667,7 +821,6 @@ impl<'a> Engine<'a> {
                     slot.has_vectors,
                     hits,
                     None,
-                    &slot.dates,
                 );
             }
             for hits in slot.hint_hits {
@@ -676,31 +829,31 @@ impl<'a> Engine<'a> {
                     slot.has_vectors,
                     hits,
                     Some(lexical::FALLBACK_DAMPING),
-                    &slot.dates,
                 );
+            }
+            // Business dates are cached per document path *inside this
+            // collection*; the merge keys them by `(collection, path)` so two
+            // collections holding the same relative path never share a date.
+            for (p, d) in slot.dates {
+                cands.doc_date.insert((name.clone(), p), d);
             }
             if slot.any_vector_evidence {
                 any_vector_evidence = true;
             }
             for (rank, row) in slot.vec_rows.into_iter().enumerate() {
                 let VectorRow { chunk_id: cid, path, line_start, line_end, distance } = row;
-                cands.chunk_vec_capable.insert(cid.clone(), slot.has_vectors);
-                if let Some(d) = slot.dates.get(&cid) {
-                    cands
-                        .chunk_date
-                        .entry(cid.clone())
-                        .or_insert_with(|| d.clone());
-                }
-                cands.chunk_identity.entry(cid.clone()).or_insert_with(|| ChunkIdentity {
+                let key = (name.clone(), cid);
+                cands.chunk_vec_capable.insert(key.clone(), slot.has_vectors);
+                cands.chunk_identity.entry(key.clone()).or_insert_with(|| ChunkIdentity {
                     key: (name.clone(), path),
                     line_start,
                     line_end,
                 });
-                cands.combined.vector.push((cid.clone(), rank + 1));
-                cands.vec_sim.insert(cid.clone(), vector::distance_to_sim(distance));
+                cands.combined.vector.push((key.clone(), rank + 1));
+                cands.vec_sim.insert(key.clone(), vector::distance_to_sim(distance));
                 cands
                     .chunk_half_life
-                    .entry(cid)
+                    .entry(key)
                     .or_insert(collection.recency_half_life_days);
             }
             for (p, b) in slot.backlinks {
@@ -717,17 +870,22 @@ impl<'a> Engine<'a> {
         // vector arm, and `alpha * 0.0` is indistinguishable from "semantic
         // ranking found nothing". Collapse to pure BM25 and say so, instead of
         // advertising an alpha the run never used.
-        match (prep.intent.alpha(), query_vec.is_some()) {
-            (Some(a), true) if any_vector_evidence => alpha = a,
-            (Some(_), true) => {
+        let intent_alpha = prep.intent.weight();
+        if query_vec.is_some() {
+            if any_vector_evidence {
+                alpha = intent_alpha;
+            } else {
                 alpha = 0.0;
-                alpha_note = Some(format!("alpha_zero:no_vectors_in:{}", prep.names.join(",")));
+                alpha_note = Some(if any_has_vectors {
+                    format!("alpha_zero:no_vector_matches_in:{}", prep.names.join(","))
+                } else {
+                    format!("alpha_zero:no_vectors_in:{}", prep.names.join(","))
+                });
             }
-            _ => {
-                alpha = 0.0;
-                if query_vec.is_none() && prep.intent.alpha().unwrap_or(0.0) > 0.0 {
-                    alpha_note = Some("alpha_zero:no_provider".into());
-                }
+        } else {
+            alpha = 0.0;
+            if intent_alpha > 0.0 {
+                alpha_note = Some("alpha_zero:no_provider".into());
             }
         }
         // Mixed request: state it once, so a low score on a lexical-only
@@ -765,7 +923,7 @@ impl<'a> Engine<'a> {
             .combined
             .vector
             .iter()
-            .filter_map(|(cid, _)| cands.vec_sim.get(cid).copied())
+            .filter_map(|(key, _)| cands.vec_sim.get(key).copied())
             .fold(None::<f32>, |acc, v| match acc {
                 Some(prev) if prev >= v => Some(prev),
                 _ => Some(v),
@@ -805,7 +963,7 @@ impl<'a> Engine<'a> {
             // was built without embeddings, not that nothing is relevant.
             trace.notes.push(format!("vector_sparse:{} hits", cands.combined.vector.len()));
         }
-        let fused = fuse::rrf(&cands.combined);
+        let fused = fuse::rrf_keyed(&cands.combined);
         trace.routing.candidates = fused.len();
         if fused.is_empty() {
             trace.notes.push("no_candidates".into());
@@ -816,21 +974,24 @@ impl<'a> Engine<'a> {
         let now_secs = chrono::Utc::now().timestamp();
         let mut scored: Vec<Hit> = Vec::with_capacity(fused.len());
         for cand in &fused {
-            let bm = *cands.bm25_norm.get(&cand.chunk_id).unwrap_or(&0.0);
-            let vs = *cands.vec_sim.get(&cand.chunk_id).unwrap_or(&0.0);
-            let raw = *cands.bm25_raw.get(&cand.chunk_id).unwrap_or(&0.0);
-            let bdate = cands.chunk_date.get(&cand.chunk_id);
+            let bm = *cands.bm25_norm.get(&cand.key).unwrap_or(&0.0);
+            let vs = *cands.vec_sim.get(&cand.key).unwrap_or(&0.0);
+            let raw = *cands.bm25_raw.get(&cand.key).unwrap_or(&0.0);
+            let prox = *cands.proximity.get(&cand.key).unwrap_or(&0.0);
+            // Identity is recorded by the arm that produced the chunk; a fused
+            // id without it is a bug, so skip rather than emit an anonymous hit.
+            let Some(id) = cands.chunk_identity.get(&cand.key) else {
+                continue;
+            };
+            // The business date belongs to the document, not the chunk, and is
+            // looked up by the same `(collection, path)` key the backlink graph
+            // uses: a same-named file in another collection keeps its own date.
+            let bdate = cands.doc_date.get(&id.key);
             let recency = fuse::recency_bonus(
                 bdate.map(|d| d.secs).unwrap_or(0),
                 now_secs,
-                *cands.chunk_half_life.get(&cand.chunk_id).unwrap_or(&None),
+                *cands.chunk_half_life.get(&cand.key).unwrap_or(&None),
             );
-            let prox = *cands.proximity.get(&cand.chunk_id).unwrap_or(&0.0);
-            // Identity is recorded by the arm that produced the chunk; a fused
-            // id without it is a bug, so skip rather than emit an anonymous hit.
-            let Some(id) = cands.chunk_identity.get(&cand.chunk_id) else {
-                continue;
-            };
             // Total bonus ceiling (`MAX_BONUS = 0.25`) accommodates recency
             // (0.05) + proximity (0.06) + backlink (0.05) = 0.16, so folding
             // all three into `clamp_bonus` keeps `fuse::finalize` as the single
@@ -842,7 +1003,7 @@ impl<'a> Engine<'a> {
                 .unwrap_or(0.0);
             let bonus = fuse::clamp_bonus(recency + prox + backlink);
             let cand_alpha =
-                if alpha > 0.0 && *cands.chunk_vec_capable.get(&cand.chunk_id).unwrap_or(&false) {
+                if alpha > 0.0 && *cands.chunk_vec_capable.get(&cand.key).unwrap_or(&false) {
                     alpha
                 } else {
                     0.0
@@ -859,7 +1020,7 @@ impl<'a> Engine<'a> {
             bd.recency_date_source = bdate.map(|d| d.source.as_str().to_string());
             bd.recency_date = bdate.map(|d| d.text.clone());
             scored.push(Hit {
-                chunk_id: cand.chunk_id.clone(),
+                chunk_id: cand.key.1.clone(),
                 collection: id.key.0.clone(),
                 path: id.key.1.clone(),
                 title: None,
@@ -893,9 +1054,8 @@ impl<'a> Engine<'a> {
     ) {
         // Margin bypass before spending an API call.
         let mb = &self.cfg.reranker.margin_bypass;
-        let scores: Vec<f32> = scored.iter().map(|h| h.score).collect();
-        let bypass = if prep.sw.margin_bypass {
-            fuse::margin_bypass(&scores, true, mb.margin, mb.floor)
+        let bypass = if prep.sw.margin_bypass && scored.len() >= 2 {
+            fuse::margin_bypass(&[scored[0].score, scored[1].score], true, mb.margin, mb.floor)
         } else {
             None
         };
@@ -916,6 +1076,29 @@ impl<'a> Engine<'a> {
                         trace.routing.rerank_skip_reason = Some("single_candidate".into());
                     } else {
                         let pool = self.cfg.reranker.candidates.min(scored.len());
+                        // Decide the rerank budget *before* reading any body
+                        // text: hydrating candidates costs real work, and an
+                        // optional rerank with no wall-clock left must skip that
+                        // work too, not just the HTTP call. An explicit
+                        // `rerank = true` or a `live_probe` still gets its
+                        // attempt; only the optional path is abandoned.
+                        let query_cap = std::time::Duration::from_secs(
+                            self.cfg.provider.query_timeout_secs.max(1),
+                        );
+                        let optional = !live_probe && req.rerank != Some(true);
+                        let Some(rerank_timeout) = rerank_timeout_budget(
+                            trace.started.elapsed(),
+                            SOFT_RERANK_WALL,
+                            client.timeout().min(query_cap),
+                            optional,
+                        ) else {
+                            // Soft budget exhausted for an optional rerank: keep
+                            // the fusion order, skip body readback and the call.
+                            trace.routing.rerank_skipped = true;
+                            trace.routing.rerank_skip_reason =
+                                Some("soft_budget_exhausted".into());
+                            return;
+                        };
                         // Hydrate text for the reranker only.
                         let t_h = Instant::now();
                         let mut hydrated_text =
@@ -923,33 +1106,28 @@ impl<'a> Engine<'a> {
                         trace.hydrate_elapsed += t_h.elapsed();
                         let docs: Vec<String> = scored[..pool]
                             .iter()
-                            .map(|h| hydrated_text.remove(&h.chunk_id).unwrap_or_default())
+                            .map(|h| {
+                                hydrated_text
+                                    .remove(&(h.collection.clone(), h.chunk_id.clone()))
+                                    .unwrap_or_default()
+                            })
                             .collect();
-                        let query_cap = std::time::Duration::from_secs(
-                            self.cfg.provider.query_timeout_secs.max(1),
-                        );
-                        let mut rerank_timeout = client.timeout().min(query_cap);
-                        let elapsed = trace.started.elapsed();
-                        let soft_wall = std::time::Duration::from_secs(16);
-                        if elapsed < soft_wall {
-                            let headroom = soft_wall
-                                .saturating_sub(elapsed)
-                                .max(std::time::Duration::from_secs(2));
-                            rerank_timeout = rerank_timeout.min(headroom);
-                        } else {
-                            rerank_timeout = rerank_timeout.min(std::time::Duration::from_secs(2));
-                        }
+                        // Collapse identical bodies within this one request so
+                        // the reranker sees distinct texts only; each source's
+                        // score is fanned back by `index_map` below.
+                        let (unique_docs, index_map) = dedup_rerank_docs(docs);
                         let t_r = Instant::now();
                         let rerank_res =
-                            client.rerank_bounded(&prep.clean_query, &docs, rerank_timeout);
+                            client.rerank_bounded(&prep.clean_query, &unique_docs, rerank_timeout);
                         trace.routing.rerank_ms = t_r.elapsed().as_millis();
                         match rerank_res {
-                            Ok(scores) => {
-                                for (h, rs) in scored.iter_mut().zip(scores.iter()) {
+                            Ok(unique_scores) => {
+                                for (h, uidx) in scored[..pool].iter_mut().zip(index_map.iter()) {
+                                    let rs = unique_scores[*uidx];
                                     let blended = 0.4 * h.score + 0.6 * rs;
                                     h.score = blended.clamp(0.0, 1.0);
                                     if let Some(bd) = h.score_breakdown.as_mut() {
-                                        bd.rerank = *rs;
+                                        bd.rerank = rs;
                                         bd.rerank_applied = true;
                                         bd.final_score = h.score;
                                     }
@@ -984,18 +1162,50 @@ impl<'a> Engine<'a> {
         prep: &PreparedSearch,
         recalled: &RecalledCandidates,
         scored: Vec<Hit>,
+        keep_all: bool,
         trace: &mut SearchTrace,
     ) -> Vec<Hit> {
-        let opts = PruneOptions {
-            min_score: req.min_score,
-            // A disabled MMR is `lambda = 1.0`, not a separate branch: the
-            // ordering it produces is the same pure-relevance order, so there is
-            // one code path to reason about instead of two.
-            mmr_lambda: if prep.sw.mmr { self.cfg.search.mmr_lambda } else { 1.0 },
-            max_per_path: if prep.sw.per_document_quota { self.cfg.search.max_per_path } else { 0 },
-            dedup_adjacent: prep.sw.dedup_adjacent,
+        // The files view keeps one entry per `(collection, path)`, so the
+        // per-document quota would only cost slots: a second chunk of a
+        // high-scoring file would crowd a distinct file out of `limit` and the
+        // merged list would come back shorter than the caller asked for. So the
+        // files view *is* a quota of one, applied in `prune` itself.
+        //
+        // Once that quota holds, neither of the two remaining same-file
+        // mechanisms can change the answer: `dedup_adjacent` only drops a chunk
+        // whose range touches an already-kept chunk of the same file, and MMR's
+        // similarity term only penalises a candidate that shares a file with a
+        // survivor. With at most one chunk per file both conditions are always
+        // false, so both are turned off here rather than re-scanning the list to
+        // prove it. `lambda = 1.0` is then exactly the relevance order.
+        let files_view = req.view == crate::model::SearchView::Files && !keep_all;
+        let opts = if files_view {
+            PruneOptions {
+                min_score: req.min_score,
+                mmr_lambda: 1.0,
+                max_per_path: 1,
+                dedup_adjacent: false,
+            }
+        } else {
+            PruneOptions {
+                min_score: req.min_score,
+                // A disabled MMR is `lambda = 1.0`, not a separate branch: the
+                // ordering it produces is the same pure-relevance order, so
+                // there is one code path to reason about instead of two.
+                mmr_lambda: if prep.sw.mmr { self.cfg.search.mmr_lambda } else { 1.0 },
+                max_per_path: if prep.sw.per_document_quota {
+                    self.cfg.search.max_per_path
+                } else {
+                    0
+                },
+                dedup_adjacent: prep.sw.dedup_adjacent,
+            }
         };
-        let mut pruned = prune(scored, req.limit, &opts);
+        // A pool run (miss analysis) asks for the whole fused order, so the
+        // request limit must not cap it: every fused candidate survives to be
+        // returned in one pass.
+        let limit = if keep_all { scored.len() } else { req.limit };
+        let mut pruned = prune(scored, limit, &opts);
 
         // AutoCut: drop the tail when the score curve falls off a cliff.
         let autocut = crate::autocut::AutoCutOptions {
@@ -1008,6 +1218,17 @@ impl<'a> Engine<'a> {
             trace.notes.push(format!("autocut:{dropped}"));
         }
 
+        // Files view: `prune` already returned one chunk per
+        // `(collection, path)` (the quota of one above), so this is the whole
+        // projection. Body/title/neighbour hydration is skipped entirely — the
+        // view exists to answer "which files" without paying for snippets. The
+        // list may still be shorter than `req.limit`; never widen recall to pad
+        // it back up.
+        if files_view {
+            trace.routing.hydrate_ms = trace.hydrate_elapsed.as_millis();
+            return pruned;
+        }
+
         // Only the survivors need snippets and neighbour windows.
         let context = if prep.sw.neighbour_readback { req.context_chunks } else { 0 };
         let t_h = Instant::now();
@@ -1015,7 +1236,7 @@ impl<'a> Engine<'a> {
             Self::hydrate_by_ids(&prep.names, &recalled.open_conns, &pruned, &prep.snippet_query, context);
         trace.hydrate_elapsed += t_h.elapsed();
         for h in pruned.iter_mut() {
-            if let Some(full) = hydrated.remove(&h.chunk_id) {
+            if let Some(full) = hydrated.remove(&(h.collection.clone(), h.chunk_id.clone())) {
                 h.title = full.title;
                 h.heading = full.heading;
                 h.snippet = full.snippet;
@@ -1039,11 +1260,39 @@ impl<'a> Engine<'a> {
     ) -> SearchResponse {
         let took_ms = trace.started.elapsed().as_millis();
         trace.routing.total_ms = took_ms;
+
+        // Display-only scope notes: one per matched `(collection, prefix)`, in
+        // hit order. Computed from `hits` before they are consumed by either
+        // projection, and emitted for both views. Never injects body/FTS/embed.
+        let contexts =
+            self.collect_contexts(hits.iter().map(|h| (h.collection.as_str(), h.path.as_str())));
+
+        let (hits_out, view, files) = if req.view == crate::model::SearchView::Files {
+            let file_hits: Vec<crate::model::FileHit> = hits
+                .into_iter()
+                .map(|h| crate::model::FileHit {
+                    chunk_id: h.chunk_id,
+                    collection: h.collection,
+                    path: h.path,
+                    line_start: h.line_start,
+                    line_end: h.line_end,
+                    score: h.score,
+                    score_breakdown: h.score_breakdown,
+                })
+                .collect();
+            (Vec::new(), Some("files".to_string()), Some(file_hits))
+        } else {
+            (hits, None, None)
+        };
+
         let mut resp = SearchResponse {
             ok: true,
             query: req.query.to_string(),
             collections: prep.names,
-            hits,
+            hits: hits_out,
+            view,
+            files,
+            contexts,
             notes: trace.notes,
             took_ms,
             off_topic: trace.routing.off_topic.clone(),
@@ -1054,14 +1303,19 @@ impl<'a> Engine<'a> {
         // number a caller reads is the retrieval and never a spawn. Launched up
         // front it would detach a `keen index --background` that saturates a
         // small box for seconds and slow the very query that asked for it.
+        //
+        // It reads `prep.refresh_sw` (the caller's mode), not `prep.sw`: a
+        // single automatic strict-exact fast-path answer must not flip the
+        // background refresh to `--no-embed`, while an explicit `--mode lexical`
+        // still does.
         resp.notes
-            .extend(self.refresh_notes(allow_auto_sync, &resp.collections, &prep.sw));
+            .extend(self.refresh_notes(allow_auto_sync, &resp.collections, &prep.refresh_sw));
         if should_log_slow_search(allow_auto_sync, took_ms) {
             self.log_slow_search(
                 req.query.len(),
                 &trace.routing,
                 &resp.collections,
-                resp.hits.len(),
+                resp.files.as_ref().map_or(resp.hits.len(), Vec::len),
                 took_ms,
             );
         }
@@ -1147,16 +1401,59 @@ impl<'a> Engine<'a> {
     ) -> SearchResponse {
         let took_ms = started.elapsed().as_millis();
         routing.total_ms = took_ms;
+        let (view, files, hits) = if req.view == crate::model::SearchView::Files {
+            (Some("files".to_string()), Some(Vec::new()), Vec::new())
+        } else {
+            (None, None, Vec::new())
+        };
         SearchResponse {
             ok: true,
             query: req.query.to_string(),
             collections,
-            hits: Vec::new(),
+            hits,
+            view,
+            files,
+            contexts: Vec::new(),
             notes,
             took_ms,
             off_topic: routing.off_topic.clone(),
             routing: if req.explain { Some(routing) } else { None },
         }
+    }
+
+    /// Display-only one-line scope notes for the collections/directories that
+    /// actually matched, deduplicated to one note per `(collection, prefix)` in
+    /// first-seen order.
+    ///
+    /// Matching is delegated to [`crate::config::Collection::describe_path`], so
+    /// `api` never matches `api-old/`, the longest configured prefix wins, and a
+    /// collection-level `description` is the fallback. This runs on the hit
+    /// list alone: it reads no body text, FTS, embeddings, or the reranker.
+    fn collect_contexts<'b>(
+        &self,
+        items: impl Iterator<Item = (&'b str, &'b str)>,
+    ) -> Vec<crate::model::ContextNote> {
+        let mut out: Vec<crate::model::ContextNote> = Vec::new();
+        let mut seen: std::collections::HashSet<(String, Option<String>)> =
+            std::collections::HashSet::new();
+        for (coll, path) in items {
+            let Some(collection) = self.cfg.collection(coll) else {
+                continue;
+            };
+            let Some((prefix, desc)) = collection.describe_path(path) else {
+                continue;
+            };
+            let key = (coll.to_string(), prefix.clone());
+            if !seen.insert(key) {
+                continue;
+            }
+            out.push(crate::model::ContextNote {
+                collection: coll.to_string(),
+                prefix,
+                description: desc.to_string(),
+            });
+        }
+        out
     }
 
     /// Group each hit's chunk id by the collection it already carries.
@@ -1180,7 +1477,7 @@ impl<'a> Engine<'a> {
         names: &[String],
         open_conns: &[Option<rusqlite::Connection>],
         hits: &[Hit],
-    ) -> HashMap<String, String> {
+    ) -> HashMap<ChunkKey, String> {
         let mut out = HashMap::new();
         for (idx, coll_ids) in Self::group_ids_by_collection(names, hits).into_iter().enumerate() {
             if coll_ids.is_empty() {
@@ -1195,7 +1492,7 @@ impl<'a> Engine<'a> {
             };
             for id in coll_ids {
                 if let Ok(t) = stmt.query_row([id.as_str()], |r| r.get::<_, String>(0)) {
-                    out.insert(id, t);
+                    out.insert((names[idx].clone(), id), t);
                 }
             }
         }
@@ -1210,7 +1507,7 @@ impl<'a> Engine<'a> {
         hits: &[Hit],
         query: &str,
         context: usize,
-    ) -> HashMap<String, Hit> {
+    ) -> HashMap<ChunkKey, Hit> {
         let mut out = HashMap::new();
         for (idx, coll_ids) in Self::group_ids_by_collection(names, hits).iter().enumerate() {
             if coll_ids.is_empty() {
@@ -1222,7 +1519,7 @@ impl<'a> Engine<'a> {
             let Ok(m) = lexical::hydrate(conn, coll_ids, query, context) else {
                 continue;
             };
-            out.extend(m);
+            out.extend(m.into_iter().map(|(k, v)| ((names[idx].clone(), k), v)));
         }
         out
     }
@@ -1319,7 +1616,7 @@ impl<'a> Engine<'a> {
                 }
                 if need_date {
                     for h in &hits {
-                        load_chunk_date(&conn, &h.chunk_id, &mut slot.dates);
+                        load_doc_date(&conn, &h.path, &mut slot.dates);
                     }
                 }
                 slot.lex_hits = Some(hits);
@@ -1349,7 +1646,7 @@ impl<'a> Engine<'a> {
                 Ok((hits, _)) => {
                     if need_date {
                         for h in &hits {
-                            load_chunk_date(&conn, &h.chunk_id, &mut slot.dates);
+                            load_doc_date(&conn, &h.path, &mut slot.dates);
                         }
                     }
                     slot.hint_hits.push(hits);
@@ -1384,6 +1681,7 @@ impl<'a> Engine<'a> {
                 } else {
                     OPERATOR_KNN_K
                 };
+                let pushdown = vector::pushdown_bare_exclusions(&ctx.ops.excluded, ctx.tok_opts);
                 let vec_result = vector::knn_with_filter(
                     &conn,
                     qv,
@@ -1391,10 +1689,21 @@ impl<'a> Engine<'a> {
                     &collection.quantization,
                     k,
                     ctx.filter_sql,
+                    (!pushdown.is_empty()).then_some(&pushdown),
                 )
-                .and_then(|rows| resolve_vector_rows(&conn, rows, ctx.ops, ctx.tok_opts, ARM_K));
+                .and_then(|raw_rows| {
+                    let raw_count = raw_rows.len();
+                    resolve_vector_rows(&conn, raw_rows, ctx.ops, ctx.tok_opts, ARM_K)
+                        .map(|rows| (raw_count, rows))
+                });
                 match vec_result {
-                    Ok(rows) => {
+                    Ok((raw_count, rows)) => {
+                        if !ctx.ops.is_plain() && raw_count == k && rows.len() < ARM_K {
+                            slot.notes.push(format!(
+                                "vector_operator_window_exhausted:{name}:scanned={raw_count},kept={}",
+                                rows.len()
+                            ));
+                        }
                         if !rows.is_empty() {
                             slot.any_vector_evidence = true;
                         }
@@ -1402,7 +1711,7 @@ impl<'a> Engine<'a> {
                             ctx.explain || collection.recency_half_life_days.unwrap_or(0.0) > 0.0;
                         if need_date {
                             for row in &rows {
-                                load_chunk_date(&conn, &row.chunk_id, &mut slot.dates);
+                                load_doc_date(&conn, &row.path, &mut slot.dates);
                             }
                         }
                         slot.vec_rows = rows;
@@ -1563,6 +1872,13 @@ impl SearchTrace {
 struct PreparedSearch {
     names: Vec<String>,
     sw: crate::switches::Switches,
+    /// The switches `req.mode` alone resolves to, kept off the fast-path
+    /// downgrade so the background-refresh gate embeds exactly what the caller's
+    /// mode implies (a single automatic fast-path query must not stop the
+    /// refresh embeddings; an explicit `--mode lexical` still passes `--no-embed`).
+    refresh_sw: crate::switches::Switches,
+    /// `true` when the strict-exact lexical fast path fired.
+    fast_path_exact: bool,
     ops: crate::query::Operators,
     clean_query: String,
     intent: crate::model::Intent,
@@ -1610,6 +1926,10 @@ struct CollectionSlot {
     hint_hits: Vec<Vec<lexical::LexicalCandidate>>,
     vec_rows: Vec<VectorRow>,
     any_vector_evidence: bool,
+    /// Business date per *document path inside this collection*. Chunk ids are
+    /// content-derived and repeat across collections, and a relative path such
+    /// as `shared.md` exists in many vaults, so this map is never merged by
+    /// path alone — the merge keys it by `(collection, path)`.
     dates: HashMap<String, crate::dates::BusinessDate>,
     backlinks: Vec<(String, f32)>,
 }
@@ -1658,25 +1978,37 @@ struct ChunkIdentity {
     line_end: usize,
 }
 
+/// A chunk's identity across collections: `(collection, chunk_id)`. The same
+/// `chunk_id` exists in two collections whenever two vaults hold an identical
+/// file, so every accumulator is keyed by the pair, never by `chunk_id` alone.
+type ChunkKey = (String, String);
+
 /// Per-search candidate accumulators shared across the lexical, hint, and
 /// vector arms of [`Engine::search_inner`].
 #[derive(Default)]
 struct CandidatePool {
-    combined: RrfInput,
-    bm25_norm: HashMap<String, f32>,
-    bm25_raw: HashMap<String, f32>,
-    vec_sim: HashMap<String, f32>,
-    // Business date per chunk, resolved from frontmatter/path and only
+    combined: fuse::KeyedRrfInput<ChunkKey>,
+    bm25_norm: HashMap<ChunkKey, f32>,
+    bm25_raw: HashMap<ChunkKey, f32>,
+    vec_sim: HashMap<ChunkKey, f32>,
+    // Business date per document, resolved from frontmatter/path and only
     // finally from mtime. A bulk re-clean (`.wxclean`) rewrites old files
     // with a fresh mtime, so using mtime directly would make a 2022 chat
     // and a 2026 chat tie on recency.
-    chunk_date: HashMap<String, crate::dates::BusinessDate>,
-    proximity: HashMap<String, f32>,
-    chunk_half_life: HashMap<String, Option<f32>>,
+    //
+    // Keyed like `chunk_backlink`: by `(collection, path)`, never by chunk id
+    // and never by path alone. Chunk ids are content-derived, so an identical
+    // file yields the same id in two collections, and the same relative path
+    // exists in two vaults; either key would let one collection's date leak
+    // into the other's hits. Every chunk of one document shares the date, so
+    // this also removes the per-chunk lookup the old map implied.
+    doc_date: HashMap<(String, String), crate::dates::BusinessDate>,
+    proximity: HashMap<ChunkKey, f32>,
+    chunk_half_life: HashMap<ChunkKey, Option<f32>>,
     // Bounded graph bonus per (collection, path). Keyed by path because the
     // graph is per-file, and reported per hit through `backlink_boost`.
     chunk_backlink: HashMap<(String, String), f32>,
-    chunk_identity: HashMap<String, ChunkIdentity>,
+    chunk_identity: HashMap<ChunkKey, ChunkIdentity>,
     // Whether the candidate's own collection can answer from a vector arm.
     //
     // A single run-level alpha applies one weight to hits from collections
@@ -1686,7 +2018,7 @@ struct CandidatePool {
     // another collection in the same request happens to be embedded. The
     // weight a candidate is scored with must describe the arm that produced
     // it, so it is tracked per candidate and reported per hit.
-    chunk_vec_capable: HashMap<String, bool>,
+    chunk_vec_capable: HashMap<ChunkKey, bool>,
 }
 
 impl CandidatePool {
@@ -1702,59 +2034,58 @@ impl CandidatePool {
         has_vectors: bool,
         hits: Vec<lexical::LexicalCandidate>,
         damping: Option<f32>,
-        dates: &HashMap<String, crate::dates::BusinessDate>,
     ) {
         for h in hits {
-            self.chunk_vec_capable.insert(h.chunk_id.clone(), has_vectors);
+            let key = (collection.name.clone(), h.chunk_id.clone());
+            self.chunk_vec_capable.insert(key.clone(), has_vectors);
             self.chunk_identity
-                .entry(h.chunk_id.clone())
+                .entry(key.clone())
                 .or_insert_with(|| ChunkIdentity {
                     key: (collection.name.clone(), h.path),
                     line_start: h.line_start,
                     line_end: h.line_end,
                 });
-            self.combined.keyword.push((h.chunk_id.clone(), h.rank));
+            self.combined.keyword.push((key.clone(), h.rank));
             if let Some(factor) = damping {
                 let damped = h.bm25_norm * factor;
-                let e = self.bm25_norm.entry(h.chunk_id.clone()).or_insert(0.0);
+                let e = self.bm25_norm.entry(key.clone()).or_insert(0.0);
                 *e = e.max(damped);
-                self.bm25_raw.entry(h.chunk_id.clone()).or_insert(h.bm25_raw);
+                self.bm25_raw.entry(key.clone()).or_insert(h.bm25_raw);
             } else {
-                self.bm25_norm.insert(h.chunk_id.clone(), h.bm25_norm);
-                self.bm25_raw.insert(h.chunk_id.clone(), h.bm25_raw);
+                self.bm25_norm.insert(key.clone(), h.bm25_norm);
+                self.bm25_raw.insert(key.clone(), h.bm25_raw);
             }
-            if let Some(d) = dates.get(&h.chunk_id) {
-                self.chunk_date
-                    .entry(h.chunk_id.clone())
-                    .or_insert_with(|| d.clone());
-            }
-            self.chunk_half_life
-                .insert(h.chunk_id, collection.recency_half_life_days);
+            self.chunk_half_life.insert(key, collection.recency_half_life_days);
         }
     }
 }
 
-/// Resolve and cache a chunk's business date from SQLite if not already present.
-fn load_chunk_date(
+/// Resolve and cache one document's business date from SQLite.
+///
+/// Keyed by the document path *inside the collection being searched*: every
+/// chunk of that document resolves to the same date, so one query per document
+/// replaces one query per chunk. Two collections searching concurrently each
+/// own a separate map, so the same path never shares a resolved date.
+fn load_doc_date(
     conn: &rusqlite::Connection,
-    cid: &str,
-    chunk_date: &mut HashMap<String, crate::dates::BusinessDate>,
+    path: &str,
+    doc_dates: &mut HashMap<String, crate::dates::BusinessDate>,
 ) {
-    if chunk_date.contains_key(cid) {
+    if doc_dates.contains_key(path) {
         return;
     }
     let Ok(mut stmt) = conn.prepare_cached(
-        "SELECT d.mtime, c.meta_json, c.path FROM chunks c \
-         JOIN docs d ON d.path = c.path WHERE c.chunk_id = ?1",
+        "SELECT d.mtime, c.meta_json FROM docs d \
+         JOIN chunks c ON c.path = d.path WHERE d.path = ?1 LIMIT 1",
     ) else {
         return;
     };
-    let Ok((m, meta, p)) = stmt.query_row([cid], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+    let Ok((mtime, meta)) = stmt.query_row([path], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
     }) else {
         return;
     };
-    chunk_date.insert(cid.to_string(), crate::dates::resolve(&p, &meta, m));
+    doc_dates.insert(path.to_string(), crate::dates::resolve(path, &meta, mtime));
 }
 
 /// Drop the tail below the sharpest score cliff; returns how many were dropped.
@@ -1914,6 +2245,8 @@ include_by_default = true
             explain: true,
             lex_hints: Vec::new(),
             mode: Default::default(),
+            mode_explicit: false,
+            view: crate::model::SearchView::Hits,
             full_blood: None,
         }
     }
@@ -2147,6 +2480,8 @@ include_by_default = true
                 explain: true,
                 lex_hints: Vec::new(),
             mode: Default::default(),
+            mode_explicit: false,
+            view: crate::model::SearchView::Hits,
             full_blood: None,
                 })
             .unwrap()
@@ -2291,6 +2626,8 @@ recency_half_life_days = 365
                 explain: true,
                 lex_hints: Vec::new(),
             mode: Default::default(),
+            mode_explicit: false,
+            view: crate::model::SearchView::Hits,
             full_blood: None,
                 })
             .unwrap()
@@ -2405,6 +2742,8 @@ include_by_default = true
                 explain: true,
                 lex_hints: Vec::new(),
             mode: Default::default(),
+            mode_explicit: false,
+            view: crate::model::SearchView::Hits,
             full_blood: None,
                 })
             .unwrap();
@@ -2433,6 +2772,8 @@ include_by_default = true
                 explain: true,
                 lex_hints: Vec::new(),
             mode: Default::default(),
+            mode_explicit: false,
+            view: crate::model::SearchView::Hits,
             full_blood: None,
                 })
             .unwrap();
@@ -2502,7 +2843,7 @@ include_by_default = true
             quant: "int8",
             provider_id: e.provider_id(),
             model_id: e.model_id(),
-            embed: Some(EmbedPass { embedder: &e, dims: 8, quant: "int8", concurrency: 1, max_pending: 0 }),
+            embed: Some(EmbedPass { embedder: &e, concurrency: 1, max_pending: 0 }),
         }, IndexMode::Manual)
         .unwrap();
         assert_eq!(r.errors, 0, "{:?}", r.first_error);
@@ -2522,6 +2863,8 @@ include_by_default = true
             explain: true,
             lex_hints: Vec::new(),
             mode: Default::default(),
+            mode_explicit: false,
+            view: crate::model::SearchView::Hits,
             full_blood: None,
         }
     }
@@ -2598,8 +2941,6 @@ include_by_default = true
             model_id: emb.model_id(),
             embed: Some(EmbedPass {
                 embedder: &emb,
-                dims: 8,
-                quant: "int8",
                 concurrency: 1,
                 max_pending: 0,
             }),
@@ -2750,7 +3091,7 @@ mod hot_swap {
                 quant: "int8",
                 provider_id: e.provider_id(),
                 model_id: e.model_id(),
-                embed: Some(EmbedPass { embedder: &e, dims: 8, quant: "int8", concurrency: 1, max_pending: 0 }),
+                embed: Some(EmbedPass { embedder: &e, concurrency: 1, max_pending: 0 }),
             }, IndexMode::Manual)
             .unwrap();
             assert_eq!(r.errors, 0, "{:?}", r.first_error);
@@ -2797,6 +3138,8 @@ include_by_default = true
             explain: true,
             lex_hints: Vec::new(),
             mode: Default::default(),
+            mode_explicit: false,
+            view: crate::model::SearchView::Hits,
             full_blood: None,
         }
     }
@@ -3106,6 +3449,8 @@ groups = [["K8s", "Kubernetes"]]"#,
             explain: true,
             lex_hints: Vec::new(),
             mode: crate::switches::Mode::Hybrid,
+            mode_explicit: false,
+            view: crate::model::SearchView::Hits,
             full_blood: None,
         }
     }
@@ -3498,8 +3843,6 @@ include_by_default = true
                 model_id: emb.model_id(),
                 embed: Some(EmbedPass {
                     embedder: &emb,
-                    dims: 8,
-                    quant: "int8",
                     concurrency: 1,
                     max_pending: 0,
                 }),
@@ -3519,6 +3862,8 @@ include_by_default = true
             explain: true,
             lex_hints: vec!["检索底座".into()],
             mode: crate::switches::Mode::Hybrid,
+            mode_explicit: false,
+            view: crate::model::SearchView::Hits,
             full_blood: None,
         };
 
@@ -3631,6 +3976,8 @@ include_by_default = true
                 explain: true,
                 lex_hints: Vec::new(),
                 mode: crate::switches::Mode::Hybrid,
+                mode_explicit: false,
+                view: crate::model::SearchView::Hits,
                 full_blood: None,
             })
             .unwrap();
@@ -3651,6 +3998,8 @@ include_by_default = true
                 explain: true,
                 lex_hints: Vec::new(),
                 mode: crate::switches::Mode::Hybrid,
+                mode_explicit: false,
+                view: crate::model::SearchView::Hits,
                 full_blood: None,
             })
             .unwrap();
@@ -3700,8 +4049,6 @@ include_by_default = true
             model_id: emb.model_id(),
             embed: Some(EmbedPass {
                 embedder: &emb,
-                dims: 8,
-                quant: "int8",
                 concurrency: 1,
                 max_pending: 0,
             }),
@@ -3719,6 +4066,8 @@ include_by_default = true
                 explain: true,
                 lex_hints: Vec::new(),
                 mode: crate::switches::Mode::Hybrid,
+                mode_explicit: false,
+                view: crate::model::SearchView::Hits,
                 full_blood: None,
             })
             .unwrap();
@@ -3753,5 +4102,1411 @@ include_by_default = true
         );
         let payload = res.expect_err("worker panic must propagate out of run_work_stealing");
         std::panic::resume_unwind(payload);
+    }
+}
+
+#[cfg(test)]
+mod cross_collection_identity {
+    use super::*;
+    use crate::chunk::ChunkOptions;
+    use crate::scan::ScanOptions;
+    use crate::writer::{index_collection, IndexMode, IndexPlan};
+    use std::fs;
+
+    /// The body (frontmatter stripped) is byte-identical across both vaults, so
+    /// `same.md` produces exactly the same `chunk_id` in `alpha` and `beta`. Only
+    /// the YAML title and the surrounding corpus differ.
+    const BODY: &str = "zebra matters for retrieval quality\n";
+
+    fn build(name: &str) -> (std::path::PathBuf, Config) {
+        let root = std::env::temp_dir().join(format!("keen-cross-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        for coll in ["alpha", "beta"] {
+            fs::create_dir_all(vault.join(coll)).unwrap();
+        }
+        fs::write(
+            vault.join("alpha/same.md"),
+            format!("---\ntitle: Alpha Doc\n---\n{BODY}"),
+        )
+        .unwrap();
+        fs::write(
+            vault.join("beta/same.md"),
+            format!("---\ntitle: Beta Doc\n---\n{BODY}"),
+        )
+        .unwrap();
+        // `beta`'s extra fillers only hold other words, so they change the
+        // collection's IDF and average length without ever matching `zebra`.
+        for i in 0..30 {
+            fs::write(
+                vault.join("beta").join(format!("filler_{i}.md")),
+                format!("padding {i}\n"),
+            )
+            .unwrap();
+        }
+
+        let idx = root.join("state");
+        fs::create_dir_all(idx.join("collections")).unwrap();
+        for coll in ["alpha", "beta"] {
+            index_collection(
+                &IndexPlan {
+                    vault_root: &vault.join(coll),
+                    db_path: &idx.join(format!("collections/{coll}.sqlite")),
+                    collection: coll,
+                    scan: ScanOptions::default(),
+                    chunk: ChunkOptions::default(),
+                    dims: 8,
+                    quant: "int8",
+                    provider_id: "none",
+                    model_id: "",
+                    embed: None,
+                },
+                IndexMode::Manual,
+            )
+            .unwrap();
+        }
+
+        let mut cfg: Config = toml::from_str(&format!(
+            r#"
+[provider]
+kind = "none"
+
+[[collections]]
+name = "alpha"
+path = {a}
+include_by_default = true
+
+[[collections]]
+name = "beta"
+path = {b}
+include_by_default = true
+"#,
+            a = serde_json::json!(vault.join("alpha")),
+            b = serde_json::json!(vault.join("beta")),
+        ))
+        .unwrap();
+        // The test compares exact scores, so nothing may silently trim the tail.
+        cfg.search.full_blood = false;
+        cfg.search.autocut_enabled = false;
+        (idx, cfg)
+    }
+
+    fn query(e: &Engine, collections: &[&str], hints: &[&str]) -> crate::model::SearchResponse {
+        e.search(&SearchRequest {
+            query: "zebra",
+            collections: collections.iter().map(|s| s.to_string()).collect(),
+            limit: 10,
+            min_score: 0.0,
+            filter: None,
+            context_chunks: 0,
+            rerank: Some(false),
+            explain: true,
+            lex_hints: hints.iter().map(|s| s.to_string()).collect(),
+            mode: Default::default(),
+            mode_explicit: false,
+            view: crate::model::SearchView::Hits,
+            full_blood: None,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn cross_collection_identical_chunk_ids_keep_distinct_scores_and_titles() {
+        let (idx, cfg) = build("identical");
+        let e = Engine::new(&cfg, idx);
+
+        // Single-collection baselines. `beta` carries 30 extra documents, so its
+        // IDF differs and the identical chunk must score differently there.
+        let alpha = query(&e, &["alpha"], &[]);
+        let beta = query(&e, &["beta"], &[]);
+        assert_eq!(alpha.hits.len(), 1, "alpha notes={:?}", alpha.notes);
+        assert_eq!(beta.hits.len(), 1, "beta notes={:?}", beta.notes);
+        let score_a = alpha.hits[0].score;
+        let score_b = beta.hits[0].score;
+        assert_ne!(score_a, score_b, "different corpora must yield different BM25 scores");
+        assert_eq!(alpha.hits[0].title.as_deref(), Some("Alpha Doc"));
+        assert_eq!(beta.hits[0].title.as_deref(), Some("Beta Doc"));
+
+        // Merged in either order, with and without an extra lexical hint: two
+        // hits, each keeping its own title and its own single-collection score.
+        for order in [["alpha", "beta"], ["beta", "alpha"]] {
+            for hints in [Vec::<&str>::new(), vec!["zebra"]] {
+                let r = query(&e, &order, &hints);
+                assert_eq!(
+                    r.hits.len(),
+                    2,
+                    "order={order:?} hints={hints:?} notes={:?}",
+                    r.notes
+                );
+                let a = r
+                    .hits
+                    .iter()
+                    .find(|h| h.collection == "alpha")
+                    .expect("alpha hit");
+                let b = r
+                    .hits
+                    .iter()
+                    .find(|h| h.collection == "beta")
+                    .expect("beta hit");
+                assert_eq!(
+                    a.title.as_deref(),
+                    Some("Alpha Doc"),
+                    "order={order:?} hints={hints:?}"
+                );
+                assert_eq!(
+                    b.title.as_deref(),
+                    Some("Beta Doc"),
+                    "order={order:?} hints={hints:?}"
+                );
+                assert!(
+                    (a.score - score_a).abs() < 1e-5,
+                    "alpha score drifted: {} vs {} order={order:?} hints={hints:?}",
+                    a.score,
+                    score_a
+                );
+                assert!(
+                    (b.score - score_b).abs() < 1e-5,
+                    "beta score drifted: {} vs {} order={order:?} hints={hints:?}",
+                    b.score,
+                    score_b
+                );
+            }
+        }
+    }
+}
+
+/// Business dates are a document property, cached per document path *inside one
+/// collection* and merged across collections by `(collection, path)`.
+#[cfg(test)]
+mod doc_date_isolation {
+    use super::*;
+    use crate::chunk::ChunkOptions;
+    use crate::scan::ScanOptions;
+    use crate::writer::{index_collection, IndexMode, IndexPlan};
+    use std::fs;
+
+    /// Enough matching text to split into several chunks per document.
+    fn body(date: &str) -> String {
+        format!(
+            "---\ndate: {date}\n---\n# Zebra\n\nzebra alpha one\n\nzebra alpha two\n\n\
+             zebra alpha three\n\nzebra alpha four\n\nzebra alpha five\n\n\
+             zebra alpha six\n\nzebra alpha seven\n\nzebra alpha eight\n"
+        )
+    }
+
+    fn build(name: &str) -> (std::path::PathBuf, Config) {
+        let root = std::env::temp_dir().join(format!("keen-docdate-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        for coll in ["coll_a", "coll_b"] {
+            fs::create_dir_all(vault.join(coll)).unwrap();
+            let date = if coll == "coll_a" { "2020-01-01" } else { "2026-06-01" };
+            fs::write(vault.join(coll).join("shared.md"), body(date)).unwrap();
+        }
+        let idx = root.join("state");
+        fs::create_dir_all(idx.join("collections")).unwrap();
+        for coll in ["coll_a", "coll_b"] {
+            index_collection(
+                &IndexPlan {
+                    vault_root: &vault.join(coll),
+                    db_path: &idx.join(format!("collections/{coll}.sqlite")),
+                    collection: coll,
+                    scan: ScanOptions::default(),
+                    chunk: ChunkOptions {
+                        target_chars: 40,
+                        overlap_chars: 0,
+                        min_chars: 5,
+                        ..ChunkOptions::default()
+                    },
+                    dims: 8,
+                    quant: "int8",
+                    provider_id: "none",
+                    model_id: "",
+                    embed: None,
+                },
+                IndexMode::Manual,
+            )
+            .unwrap();
+        }
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[provider]
+kind = "none"
+
+[search]
+full_blood = false
+autocut_enabled = false
+max_per_path = 0
+per_document_quota = false
+dedup_adjacent = false
+mmr = false
+
+[[collections]]
+name = "coll_a"
+path = {a}
+include_by_default = true
+recency_half_life_days = 3650.0
+
+[[collections]]
+name = "coll_b"
+path = {b}
+include_by_default = true
+recency_half_life_days = 3650.0
+"#,
+            a = serde_json::json!(vault.join("coll_a")),
+            b = serde_json::json!(vault.join("coll_b")),
+        ))
+        .unwrap();
+        (idx, cfg)
+    }
+
+    fn search(e: &Engine) -> crate::model::SearchResponse {
+        e.search(&SearchRequest {
+            query: "zebra",
+            collections: vec!["coll_a".into(), "coll_b".into()],
+            limit: 50,
+            min_score: 0.0,
+            filter: None,
+            context_chunks: 0,
+            rerank: Some(false),
+            explain: true,
+            lex_hints: Vec::new(),
+            mode: Default::default(),
+            mode_explicit: false,
+            view: crate::model::SearchView::Hits,
+            full_blood: None,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn same_named_doc_keeps_its_own_collections_business_date() {
+        let (idx, cfg) = build("merged");
+        let e = Engine::new(&cfg, idx.clone());
+        let resp = search(&e);
+        // Several chunks per document must reach the pool, otherwise the
+        // per-document cache would not be exercised at all.
+        for coll in ["coll_a", "coll_b"] {
+            let n = resp.hits.iter().filter(|h| h.collection == coll).count();
+            assert!(n >= 2, "{coll} produced {n} hits, notes={:?}", resp.notes);
+        }
+        // Each collection's hits carry that collection's own frontmatter date.
+        // `shared.md` exists in both vaults, so anything shared here would show
+        // up as one collection reporting the other's date.
+        for hit in &resp.hits {
+            assert_eq!(hit.path, "shared.md");
+            let bd = hit
+                .score_breakdown
+                .as_ref()
+                .unwrap_or_else(|| panic!("explain=true must fill score_breakdown: {hit:?}"));
+            let want = if hit.collection == "coll_a" { "2020-01-01" } else { "2026-06-01" };
+            assert_eq!(
+                bd.recency_date.as_deref(),
+                Some(want),
+                "{} leaked a foreign business date (source {:?})",
+                hit.collection,
+                bd.recency_date_source
+            );
+            assert_eq!(bd.recency_date_source.as_deref(), Some("frontmatter.date"), "{}", hit.collection);
+        }
+        let _ = fs::remove_dir_all(&idx);
+    }
+
+    #[test]
+    fn load_doc_date_resolves_each_path_once_and_never_across_collections() {
+        let (idx, _cfg) = build("cache");
+        let mut doc_dates: HashMap<String, crate::dates::BusinessDate> = HashMap::new();
+
+        let conn_a = schema::open_ro(&idx.join("collections/coll_a.sqlite")).unwrap();
+        load_doc_date(&conn_a, "shared.md", &mut doc_dates);
+        assert_eq!(doc_dates.len(), 1);
+        assert_eq!(doc_dates["shared.md"].text, "2020-01-01");
+        // A repeated path reuses the cached entry instead of querying again.
+        load_doc_date(&conn_a, "shared.md", &mut doc_dates);
+        assert_eq!(doc_dates.len(), 1, "a repeated path must not add a second entry");
+        assert_eq!(doc_dates["shared.md"].text, "2020-01-01");
+
+        // One map per collection is what keeps the same relative path isolated:
+        // each resolves to its own collection's frontmatter date.
+        let mut doc_dates_b: HashMap<String, crate::dates::BusinessDate> = HashMap::new();
+        let conn_b = schema::open_ro(&idx.join("collections/coll_b.sqlite")).unwrap();
+        load_doc_date(&conn_b, "shared.md", &mut doc_dates_b);
+        assert_eq!(doc_dates_b["shared.md"].text, "2026-06-01");
+        assert_eq!(
+            doc_dates["shared.md"].text, "2020-01-01",
+            "coll_b must not overwrite coll_a's cached date"
+        );
+        let _ = fs::remove_dir_all(&idx);
+    }
+}
+
+/// Item 29 (zero embedding when every selected collection has `embed=false`) and
+/// Item 34 (the rerank soft-budget helper), plus the Item 41 `keep_all` pool path.
+#[cfg(test)]
+mod dynamic_caps {
+    use super::*;
+    use crate::chunk::ChunkOptions;
+    use crate::scan::ScanOptions;
+    use crate::testutil::start_stub;
+    use crate::writer::{index_collection, EmbedPass, IndexMode, IndexPlan};
+    use std::fs;
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+
+    // ---- Item 34: rerank_timeout_budget -------------------------------------
+
+    #[test]
+    fn rerank_timeout_budget_covers_every_elapsed_and_mode() {
+        let soft = Duration::from_secs(16);
+        let cap = Duration::from_secs(30);
+        let min = MIN_RERANK_TIMEOUT;
+        let ms = Duration::from_millis;
+
+        // elapsed = 0s: real remainder, capped by the client cap.
+        assert_eq!(rerank_timeout_budget(Duration::ZERO, soft, cap, true), Some(soft));
+        // ...but a smaller client cap wins when it is below the remainder.
+        assert_eq!(
+            rerank_timeout_budget(Duration::ZERO, soft, Duration::from_secs(5), true),
+            Some(Duration::from_secs(5))
+        );
+        // elapsed = 15.5s: 0.5s left, handed over as-is (no 2s padding).
+        assert_eq!(rerank_timeout_budget(ms(15_500), soft, cap, true), Some(ms(500)));
+        // elapsed = 15.95s: 50ms left is below MIN -> optional skips.
+        assert_eq!(rerank_timeout_budget(ms(15_950), soft, cap, true), None);
+        // ...explicit and live_probe are never silently dropped.
+        assert_eq!(rerank_timeout_budget(ms(15_950), soft, cap, false), Some(cap));
+        // elapsed = 16.0s: exactly exhausted.
+        assert_eq!(rerank_timeout_budget(Duration::from_secs(16), soft, cap, true), None);
+        assert_eq!(rerank_timeout_budget(Duration::from_secs(16), soft, cap, false), Some(cap));
+        // elapsed = 17.0s: past the wall, still the same split.
+        assert_eq!(rerank_timeout_budget(Duration::from_secs(17), soft, cap, true), None);
+        assert_eq!(rerank_timeout_budget(Duration::from_secs(17), soft, cap, false), Some(cap));
+        // A client cap below MIN is floored at MIN, never zero.
+        assert_eq!(
+            rerank_timeout_budget(Duration::ZERO, soft, ms(5), true),
+            Some(min),
+            "an explicit call still gets the minimum window"
+        );
+    }
+
+    // ---- Shared index helper ------------------------------------------------
+
+    /// Index one collection. `embed` selects whether vectors are produced (and
+    /// therefore whether the collection is a vector candidate at query time).
+    fn index(coll: &str, vault: &std::path::Path, idx: &std::path::Path, embed: bool, embed_url: &str) {
+        let db = idx.join("collections").join(format!("{coll}.sqlite"));
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let plan = IndexPlan {
+            vault_root: vault,
+            db_path: &db,
+            collection: coll,
+            scan: ScanOptions::default(),
+            chunk: ChunkOptions::default(),
+            dims: 8,
+            quant: "int8",
+            // No vectors: this collection is a lexical-only candidate.
+            provider_id: "none",
+            model_id: "",
+            embed: None,
+        };
+        if embed {
+            let cfg: Config = toml::from_str(&format!(
+                "[provider]\nkind = \"openai-compatible\"\nbase_url = \"{embed_url}\"\nmodel = \"mock-embed\"\nnative_dims = 8\n"
+            ))
+            .unwrap();
+            let e = crate::provider::Embedder::from_config(&cfg).unwrap().unwrap();
+            index_collection(
+                &IndexPlan {
+                    embed: Some(EmbedPass { embedder: &e, concurrency: 1, max_pending: 0 }),
+                    ..plan
+                },
+                IndexMode::Manual,
+            )
+            .unwrap();
+        } else {
+            index_collection(&plan, IndexMode::Manual).unwrap();
+        }
+    }
+
+    fn req(q: &str, collections: &[&str], mode: crate::switches::Mode) -> SearchRequest<'static> {
+        SearchRequest {
+            query: Box::leak(q.to_string().into_boxed_str()),
+            collections: collections.iter().map(|s| s.to_string()).collect(),
+            limit: 10,
+            min_score: 0.0,
+            filter: None,
+            context_chunks: 0,
+            rerank: None,
+            explain: true,
+            lex_hints: Vec::new(),
+            mode,
+            mode_explicit: false,
+            view: crate::model::SearchView::Hits,
+            full_blood: None,
+        }
+    }
+
+    fn rerank_stub() -> (String, Arc<AtomicUsize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(v) = line.trim().to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; len];
+                let _ = std::io::Read::read_exact(&mut reader, &mut body);
+                seen.fetch_add(1, Ordering::SeqCst);
+                let req: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let n = req["documents"].as_array().map(|a| a.len()).unwrap_or(0);
+                let results: Vec<serde_json::Value> = (0..n)
+                    .map(|i| serde_json::json!({ "index": i, "relevance_score": 0.9 }))
+                    .collect();
+                let out = serde_json::json!({ "results": results }).to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    out.len(),
+                    out
+                );
+            }
+        });
+        (url, calls)
+    }
+
+    // ---- Item 29 -----------------------------------------------------------
+
+    #[test]
+    fn all_selected_embed_false_makes_zero_embedding_requests() {
+        let (search_url, log) = start_stub();
+        let root = std::env::temp_dir().join(format!("keen-zero-embed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        fs::write(vault.join("a.md"), "# 现金流\n\n现金流是资金流入与流出的时间序列。\n").unwrap();
+        let idx = root.join("state");
+        // No vectors: `embed = false` on the only collection.
+        index("wiki", &vault, &idx, false, &search_url);
+
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[provider]
+kind = "openai-compatible"
+base_url = "{search_url}"
+model = "mock-embed"
+native_dims = 8
+
+[search]
+query_cache_enabled = true
+
+[[collections]]
+name = "wiki"
+path = {}
+include_by_default = true
+embed = false
+"#,
+            serde_json::json!(vault)
+        ))
+        .unwrap();
+        let resp = Engine::new(&cfg, idx.clone())
+            .search(&req("现金流", &["wiki"], crate::switches::Mode::Hybrid))
+            .unwrap();
+        assert_eq!(log.lock().unwrap().len(), 0, "no embedding request may be sent");
+        assert!(!resp.hits.is_empty(), "the lexical arm must still answer: {:?}", resp.notes);
+        assert!(!idx.join("query_cache.db").exists(), "query_cache.db must not be created");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn all_selected_embed_false_still_reranks_when_configured() {
+        let (search_url, log) = start_stub();
+        let (rerank_url, calls) = rerank_stub();
+        let root = std::env::temp_dir().join(format!("keen-zero-embed-rr-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        // Two matching docs so there is more than one candidate to rerank.
+        fs::write(vault.join("a.md"), "# 现金流\n\n现金流是资金流入与流出的时间序列。\n").unwrap();
+        fs::write(vault.join("b.md"), "# 现金流\n\n现金流是资金流入与流出的时间序列。\n").unwrap();
+        let idx = root.join("state");
+        index("wiki", &vault, &idx, false, &search_url);
+
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[provider]
+kind = "openai-compatible"
+base_url = "{search_url}"
+model = "mock-embed"
+native_dims = 8
+
+[reranker]
+enabled = true
+base_url = "{rerank_url}"
+model = "mock-rerank"
+
+[reranker.margin_bypass]
+enabled = false
+
+[[collections]]
+name = "wiki"
+path = {}
+include_by_default = true
+embed = false
+"#,
+            serde_json::json!(vault)
+        ))
+        .unwrap();
+        let resp = Engine::new(&cfg, idx.clone())
+            .search(&req("现金流", &["wiki"], crate::switches::Mode::Hybrid))
+            .unwrap();
+        assert_eq!(log.lock().unwrap().len(), 0, "no embedding request may be sent");
+        assert!(calls.load(Ordering::SeqCst) >= 1, "the independent reranker must still run");
+        assert!(resp.hits.iter().any(|h| h.score_breakdown.as_ref().is_some_and(|b| b.rerank_applied)));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mixed_embed_false_and_true_sends_exactly_one_embedding_request() {
+        let (index_url, _ilog) = start_stub();
+        let (search_url, log) = start_stub();
+        let root = std::env::temp_dir().join(format!("keen-mixed-embed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let v_lex = root.join("lex");
+        let v_vec = root.join("vec");
+        fs::create_dir_all(&v_lex).unwrap();
+        fs::create_dir_all(&v_vec).unwrap();
+        fs::write(v_lex.join("a.md"), "# 现金流\n\n现金流是资金流入与流出的时间序列。\n").unwrap();
+        fs::write(v_vec.join("b.md"), "# 现金流\n\n现金流是资金流入与流出的时间序列。\n").unwrap();
+        let idx = root.join("state");
+        index("lex", &v_lex, &idx, false, &index_url);
+        index("vec", &v_vec, &idx, true, &index_url);
+
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[provider]
+kind = "openai-compatible"
+base_url = "{search_url}"
+model = "mock-embed"
+native_dims = 8
+
+[search]
+query_cache_enabled = false
+autocut_enabled = false
+
+[[collections]]
+name = "lex"
+path = {}
+include_by_default = true
+embed = false
+
+[[collections]]
+name = "vec"
+path = {}
+include_by_default = true
+embed = true
+"#,
+            serde_json::json!(v_lex),
+            serde_json::json!(v_vec)
+        ))
+        .unwrap();
+        let _ = Engine::new(&cfg, idx.clone())
+            .search(&req("现金流", &["lex", "vec"], crate::switches::Mode::Hybrid))
+            .unwrap();
+        assert_eq!(log.lock().unwrap().len(), 1, "one embed collection => exactly one query embedding");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lexical_mode_sends_zero_embedding_requests_even_with_embed_collections() {
+        let (index_url, _ilog) = start_stub();
+        let (search_url, log) = start_stub();
+        let root = std::env::temp_dir().join(format!("keen-lex-mode-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let v_vec = root.join("vec");
+        fs::create_dir_all(&v_vec).unwrap();
+        fs::write(v_vec.join("b.md"), "# 现金流\n\n现金流是资金流入与流出的时间序列。\n").unwrap();
+        let idx = root.join("state");
+        index("vec", &v_vec, &idx, true, &index_url);
+
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[provider]
+kind = "openai-compatible"
+base_url = "{search_url}"
+model = "mock-embed"
+native_dims = 8
+
+[[collections]]
+name = "vec"
+path = {}
+include_by_default = true
+embed = true
+"#,
+            serde_json::json!(v_vec)
+        ))
+        .unwrap();
+        let r = Engine::new(&cfg, idx.clone())
+            .search(&req("现金流", &["vec"], crate::switches::Mode::Lexical))
+            .unwrap();
+        assert_eq!(log.lock().unwrap().len(), 0, "lexical mode must not embed");
+        assert!(r.notes.iter().any(|n| n == "mode:lexical"), "mode note: {:?}", r.notes);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- Item 41: search_pool_no_sync keeps every fused candidate ----------
+
+    #[test]
+    fn search_pool_no_sync_returns_every_fused_candidate_past_the_limit() {
+        let (url, _log) = start_stub();
+        let root = std::env::temp_dir().join(format!("keen-pool-all-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        for i in 0..5 {
+            fs::write(
+                vault.join(format!("d{i}.md")),
+                format!("# 现金流 {i}\n\n现金流是资金流入与流出的时间序列，第{i}篇。\n"),
+            )
+            .unwrap();
+        }
+        let idx = root.join("state");
+        index("wiki", &vault, &idx, false, &url);
+
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[provider]
+kind = "none"
+
+[search]
+full_blood = false
+autocut_enabled = false
+per_document_quota = false
+dedup_adjacent = false
+mmr = false
+
+[[collections]]
+name = "wiki"
+path = {}
+include_by_default = true
+embed = false
+"#,
+            serde_json::json!(vault)
+        ))
+        .unwrap();
+        let engine = Engine::new(&cfg, idx.clone());
+
+        // A normal search honours the limit.
+        let normal = {
+            let mut r = req("现金流", &["wiki"], crate::switches::Mode::Hybrid);
+            r.limit = 10;
+            engine.search(&r).unwrap()
+        };
+        assert!(normal.hits.len() >= 5, "five matching docs: {}", normal.hits.len());
+
+        // A normal search with a small limit is capped, but the pool search
+        // returns every fused candidate in a single pass.
+        let mut pool_req = req("现金流", &["wiki"], crate::switches::Mode::Hybrid);
+        pool_req.limit = 3;
+        let capped = engine.search(&pool_req).unwrap();
+        assert_eq!(capped.hits.len(), 3, "normal search must respect req.limit");
+        let pool = engine.search_pool_no_sync(&pool_req, None).unwrap();
+        assert!(
+            pool.hits.len() > pool_req.limit,
+            "pool must return more than req.limit: {}",
+            pool.hits.len()
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+// ---- Wave 2: files view, strict-exact fast path, contexts, rerank dedup -----
+
+#[cfg(test)]
+mod wave2_tests {
+    use super::*;
+    use crate::chunk::ChunkOptions;
+    use crate::model::SearchView;
+    use crate::scan::ScanOptions;
+    use crate::writer::{index_collection, EmbedPass, IndexMode, IndexPlan};
+    use std::fs;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    fn fresh_root(tag: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "keen-wave2-{}-{}",
+            tag,
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn index_coll(coll: &str, vault: &Path, idx: &Path, embed_url: Option<&str>) {
+        let db = idx.join("collections").join(format!("{coll}.sqlite"));
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let plan = IndexPlan {
+            vault_root: vault,
+            db_path: &db,
+            collection: coll,
+            scan: ScanOptions::default(),
+            chunk: ChunkOptions::default(),
+            dims: 8,
+            quant: "int8",
+            provider_id: "none",
+            model_id: "",
+            embed: None,
+        };
+        match embed_url {
+            Some(url) => {
+                let ecfg: Config = toml::from_str(&format!(
+                    "[provider]\nkind = \"openai-compatible\"\nbase_url = \"{url}\"\nmodel = \"mock-embed\"\nnative_dims = 8\n"
+                ))
+                .unwrap();
+                let e = crate::provider::Embedder::from_config(&ecfg).unwrap().unwrap();
+                index_collection(
+                    &IndexPlan {
+                        embed: Some(EmbedPass { embedder: &e, concurrency: 1, max_pending: 0 }),
+                        ..plan
+                    },
+                    IndexMode::Manual,
+                )
+                .unwrap();
+            }
+            None => {
+                index_collection(&plan, IndexMode::Manual).unwrap();
+            }
+        }
+    }
+
+    fn request<'a>(q: &'a str, colls: &[&str], limit: usize) -> SearchRequest<'a> {
+        SearchRequest {
+            query: q,
+            collections: colls.iter().map(|s| s.to_string()).collect(),
+            limit,
+            min_score: 0.0,
+            filter: None,
+            context_chunks: 0,
+            rerank: Some(false),
+            explain: true,
+            lex_hints: Vec::new(),
+            mode: crate::switches::Mode::Hybrid,
+            mode_explicit: false,
+            view: SearchView::Hits,
+            full_blood: None,
+        }
+    }
+
+    fn has_note(r: &SearchResponse, want: &str) -> bool {
+        r.notes.iter().any(|n| n == want)
+    }
+
+    /// `(base_url, every request's documents array, request count)`.
+    type CapturingRerankStub = (String, Arc<Mutex<Vec<Vec<String>>>>, Arc<AtomicUsize>);
+
+    /// Rerank stub that records the `documents` array of every request.
+    fn capturing_rerank_stub() -> CapturingRerankStub {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let seen_docs = Arc::new(Mutex::new(Vec::new()));
+        let seen_docs2 = seen_docs.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls2 = calls.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(v) =
+                        line.trim().to_ascii_lowercase().strip_prefix("content-length:")
+                    {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; len];
+                let _ = reader.read_exact(&mut body);
+                calls2.fetch_add(1, Ordering::SeqCst);
+                let req: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let docs: Vec<String> = req["documents"]
+                    .as_array()
+                    .map(|a| a.iter().map(|v| v.as_str().unwrap_or("").to_string()).collect())
+                    .unwrap_or_default();
+                seen_docs2.lock().unwrap().push(docs);
+                let n = req["documents"].as_array().map(|a| a.len()).unwrap_or(0);
+                let results: Vec<serde_json::Value> = (0..n)
+                    .map(|i| serde_json::json!({ "index": i, "relevance_score": 0.9 }))
+                    .collect();
+                let out = serde_json::json!({ "results": results }).to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    out.len(),
+                    out
+                );
+            }
+        });
+        (url, seen_docs, calls)
+    }
+
+    // ---- Item 1: files view -------------------------------------------------
+
+    #[test]
+    fn files_view_deduplicates_per_collection_and_path_and_skips_hydration() {
+        let root = fresh_root("files-view");
+        let va = root.join("va");
+        let vb = root.join("vb");
+        fs::create_dir_all(&va).unwrap();
+        fs::create_dir_all(&vb).unwrap();
+        // `big.md` is long enough to produce several matching chunks; after the
+        // per-path quota the Hits view shows more than one, the Files view one.
+        let para = "现金流是资金流入与流出的时间序列，每一段都在复盘现金流。\n\n";
+        let big = format!("# 现金流\n\n{}", para.repeat(40));
+        assert!(big.chars().count() > 1000, "fixture must span several windows");
+        fs::write(va.join("big.md"), &big).unwrap();
+        fs::write(va.join("shared.md"), "# 共享\n\n这里的现金流记录同一路径不同集合。\n").unwrap();
+        fs::write(vb.join("shared.md"), "# 共享\n\n另一个集合里也有现金流。\n").unwrap();
+
+        let (rerank_url, _docs, rerank_calls) = capturing_rerank_stub();
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[provider]
+kind = "none"
+
+[reranker]
+enabled = true
+base_url = "{rerank_url}"
+model = "mock-rerank"
+timeout_secs = 5
+
+[reranker.margin_bypass]
+enabled = false
+
+[search]
+auto_sync = false
+full_blood = false
+autocut_enabled = false
+
+[[collections]]
+name = "a"
+path = {va}
+include_by_default = true
+
+[[collections]]
+name = "b"
+path = {vb}
+include_by_default = true
+"#,
+            va = serde_json::json!(va),
+            vb = serde_json::json!(vb),
+        ))
+        .unwrap();
+        let idx = root.join("state");
+        index_coll("a", &va, &idx, None);
+        index_coll("b", &vb, &idx, None);
+        let engine = Engine::new(&cfg, idx.clone());
+
+        // Hits view: `big.md` yields more than one surviving chunk before dedup.
+        let mut hreq = request("现金流", &["a", "b"], 10);
+        hreq.rerank = Some(false);
+        let hits_view = engine.search(&hreq).unwrap();
+        let big_hits = hits_view.hits.iter().filter(|h| h.path == "big.md").count();
+        assert!(
+            big_hits >= 2,
+            "fixture: Hits view must keep multiple big.md chunks, got {big_hits}: {:?}",
+            hits_view.hits.iter().map(|h| (&h.collection, &h.path)).collect::<Vec<_>>()
+        );
+
+        // Files view without rerank: one entry per (collection, path), zero hydration.
+        let mut freq = request("现金流", &["a", "b"], 10);
+        freq.view = SearchView::Files;
+        freq.rerank = Some(false);
+        let before_no_rr = rerank_calls.load(Ordering::SeqCst);
+        let files_view = engine.search(&freq).unwrap();
+        assert_eq!(rerank_calls.load(Ordering::SeqCst), before_no_rr, "rerank=false skips reranker");
+        let big_files = files_view.files.as_ref().unwrap().iter().filter(|f| f.path == "big.md").count();
+        assert_eq!(big_files, 1, "same collection+path must collapse to the top-scoring entry");
+        let shared = files_view.files.as_ref().unwrap().iter().filter(|f| f.path == "shared.md").count();
+        assert_eq!(shared, 2, "same path in two collections must both be kept");
+        assert_eq!(
+            files_view.routing.as_ref().unwrap().hydrate_ms,
+            0,
+            "files view must skip snippet/neighbour hydration"
+        );
+        assert!(files_view.hits.is_empty(), "files view must not populate chunk hits");
+
+        // JSON shape: view="files" + files, no "hits" key.
+        let json = serde_json::to_string(&files_view).unwrap();
+        assert!(json.contains(r#""view":"files""#), "{json}");
+        assert!(json.contains(r#""files":["#), "expected a files array: {json}");
+        assert!(!json.contains(r#""hits":"#), "files view must omit hits: {json}");
+
+        // Rerank still runs under the files view.
+        let mut freq_rr = request("现金流", &["a", "b"], 10);
+        freq_rr.view = SearchView::Files;
+        freq_rr.rerank = Some(true);
+        let before = rerank_calls.load(Ordering::SeqCst);
+        let files_rr = engine.search(&freq_rr).unwrap();
+        assert!(
+            rerank_calls.load(Ordering::SeqCst) > before,
+            "an explicit rerank=true must still call the reranker under the files view"
+        );
+        assert!(
+            files_rr.files.as_ref().unwrap().iter().all(|f| f
+                .score_breakdown
+                .as_ref()
+                .map(|b| b.rerank_applied)
+                .unwrap_or(false)),
+            "files view entries keep the reranked breakdown"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A same-file second chunk must never crowd a distinct file out of `limit`.
+    ///
+    /// Before the files view was a quota of one, `big.md` could take both slots
+    /// of `limit = 2` and the per-file dedup then collapsed them to a single
+    /// entry, handing the caller a one-line answer to a two-line request. Both
+    /// the default quota and an explicitly disabled quota must now honour the
+    /// requested length.
+    #[test]
+    fn files_view_limit_two_does_not_let_one_file_crowd_out_the_second() {
+        let root = fresh_root("files-limit2");
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        // Three non-adjacent windows of one file, each packed with the query
+        // term and separated by unrelated filler so the ranges never touch.
+        let filler = "占位填充段落与检索无关。\n".repeat(120);
+        let hot = "现金流现金流现金流是核心主题。\n".repeat(20);
+        let big = format!("# 现金流\n\n{hot}\n{filler}\n{hot}\n{filler}\n{hot}\n");
+        fs::write(vault.join("big.md"), &big).unwrap();
+        let other = format!("# 另一篇\n\n{filler}\n顺带提到一次现金流。\n");
+        fs::write(vault.join("other.md"), &other).unwrap();
+
+        for (tag, search_cfg, expect_crowded_hits) in [
+            ("default-quota", "mmr = false\n".to_string(), true),
+            (
+                "quota-off",
+                "max_per_path = 0\nper_document_quota = false\ndedup_adjacent = false\nmmr = false\n".to_string(),
+                true,
+            ),
+            ("default-all", String::new(), false),
+        ] {
+            let cfg: Config = toml::from_str(&format!(
+                r#"
+[provider]
+kind = "none"
+
+[search]
+auto_sync = false
+full_blood = false
+autocut_enabled = false
+{search_cfg}
+
+[[collections]]
+name = "wiki"
+path = {vault}
+include_by_default = true
+"#,
+                vault = serde_json::json!(vault),
+            ))
+            .unwrap();
+            let idx = root.join(format!("state-{tag}"));
+            index_coll("wiki", &vault, &idx, None);
+            let engine = Engine::new(&cfg, idx.clone());
+
+            // Sanity: at `limit = 2` the Hits view really does give big.md both
+            // slots, which is what makes the files view worth testing here.
+            let hits_view = engine.search(&request("现金流", &["wiki"], 2)).unwrap();
+            let big_hits = hits_view.hits.iter().filter(|h| h.path == "big.md").count();
+            if expect_crowded_hits {
+                assert!(
+                    big_hits >= 2,
+                    "[{tag}] fixture: Hits view must put two big.md chunks in `limit = 2`: {:?}",
+                    hits_view.hits.iter().map(|h| (&h.path, h.line_start)).collect::<Vec<_>>()
+                );
+            }
+
+            let mut freq = request("现金流", &["wiki"], 2);
+            freq.view = SearchView::Files;
+            let files_view = engine.search(&freq).unwrap();
+            let files = files_view.files.as_ref().unwrap();
+            let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+            assert_eq!(
+                files.len(),
+                2,
+                "[{tag}] a two-slot request must return two files, not one: {paths:?}"
+            );
+            assert_eq!(
+                paths.iter().filter(|p| **p == "big.md").count(),
+                1,
+                "[{tag}] one entry per (collection, path): {paths:?}"
+            );
+            assert!(
+                paths.contains(&"other.md"),
+                "[{tag}] the second file must survive the quota of one: {paths:?}"
+            );
+
+            let _ = fs::remove_dir_all(&idx);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- Item 2: strict-exact fast path -------------------------------------
+
+    #[test]
+    fn strict_exact_fast_path_short_circuits_and_preserves_mixed_and_explicit_modes() {
+        let root = fresh_root("fast-path");
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        fs::write(vault.join("err.md"), "# 编译器\n\nE0425 是未找到名称的编译错误。\n").unwrap();
+        fs::write(vault.join("code.md"), "# 写入\n\natomic_write_json 负责原子写入。\n").unwrap();
+        fs::write(vault.join("path.md"), "# 搜索\n\n实现位于 src/search.rs 之中。\n").unwrap();
+        fs::write(vault.join("http.md"), "# 协议\n\nHTTP/2 支持多路复用。\n").unwrap();
+        fs::write(vault.join("cpp.md"), "# 语言\n\nC++ 的手动内存管理。\n").unwrap();
+        fs::write(vault.join("c.md"), "# 语言\n\n纯 C 语言只有结构体与指针。\n").unwrap();
+        fs::write(vault.join("macro.md"), "# 宏\n\nRust E0425 为什么在宏里才报错，这是个语义问题。\n").unwrap();
+        fs::write(vault.join("cash.md"), "# 复盘\n\n2025 现金流 复盘记录了整年的流水。\n").unwrap();
+        // Two documents sharing one uncached strict-exact code, so the
+        // rerank opt-out below has a multi-candidate pool (a single candidate
+        // is legitimately skipped as `single_candidate`).
+        fs::write(vault.join("dup1.md"), "# 模块\n\nE0433 出现在第一个模块里。\n").unwrap();
+        fs::write(vault.join("dup2.md"), "# 模块\n\nE0433 出现在第二个模块里。\n").unwrap();
+
+        let (embed_url, embed_log) = crate::testutil::start_stub();
+        let (rerank_url, _docs, rerank_calls) = capturing_rerank_stub();
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[provider]
+kind = "openai-compatible"
+base_url = "{embed_url}"
+model = "mock-embed"
+native_dims = 8
+
+[reranker]
+enabled = true
+base_url = "{rerank_url}"
+model = "mock-rerank"
+timeout_secs = 5
+
+[reranker.margin_bypass]
+enabled = false
+
+[search]
+auto_sync = false
+query_cache_enabled = true
+
+[[collections]]
+name = "wiki"
+path = {vault}
+include_by_default = true
+embed = true
+"#,
+            vault = serde_json::json!(vault),
+        ))
+        .unwrap();
+        let idx = root.join("state");
+        index_coll("wiki", &vault, &idx, Some(&embed_url));
+        let engine = Engine::new(&cfg, idx.clone());
+
+        let embed_before = embed_log.lock().unwrap().len();
+        let rerank_before = rerank_calls.load(Ordering::SeqCst);
+
+        // Fast path: no embed, no rerank, no query_cache.db, fast-path note.
+        for (q, want_path) in [
+            ("E0425", "err.md"),
+            ("atomic_write_json", "code.md"),
+            ("src/search.rs", "path.md"),
+            ("HTTP/2", "http.md"),
+            (r#""C++""#, "cpp.md"),
+        ] {
+            let r = engine.search(&request(q, &["wiki"], 10)).unwrap();
+            assert!(
+                has_note(&r, "fast_path:strict_exact"),
+                "query {q:?} must take the fast path; notes={:?}",
+                r.notes
+            );
+            assert!(
+                r.hits.iter().any(|h| h.path == want_path),
+                "query {q:?} must find {want_path}: {:?}",
+                r.hits.iter().map(|h| &h.path).collect::<Vec<_>>()
+            );
+            if q == r#""C++""# {
+                assert!(
+                    !r.hits.iter().any(|h| h.path == "c.md"),
+                    "quoted C++ must not match a pure-C document"
+                );
+            }
+        }
+        assert_eq!(
+            embed_log.lock().unwrap().len(),
+            embed_before,
+            "the strict-exact fast path must send zero embedding requests"
+        );
+        assert_eq!(
+            rerank_calls.load(Ordering::SeqCst),
+            rerank_before,
+            "the strict-exact fast path must send zero rerank requests"
+        );
+        assert!(
+            !idx.join("query_cache.db").exists(),
+            "the strict-exact fast path must not create query_cache.db"
+        );
+
+        // Mixed / semantic queries keep the full engine (embedding runs).
+        for q in ["Rust E0425 为什么在宏里才报错", "2025 现金流 复盘"] {
+            let before = embed_log.lock().unwrap().len();
+            let r = engine.search(&request(q, &["wiki"], 10)).unwrap();
+            assert!(
+                !has_note(&r, "fast_path:strict_exact"),
+                "query {q:?} must not be treated as strict exact"
+            );
+            assert!(
+                embed_log.lock().unwrap().len() > before,
+                "query {q:?} must call the embedder; notes={:?}",
+                r.notes
+            );
+        }
+
+        // Explicit mode opt-out.
+        let mut mreq = request("E0425", &["wiki"], 10);
+        mreq.mode_explicit = true;
+        let before = embed_log.lock().unwrap().len();
+        let r = engine.search(&mreq).unwrap();
+        assert!(!has_note(&r, "fast_path:strict_exact"), "mode_explicit must opt out");
+        assert!(embed_log.lock().unwrap().len() > before, "explicit hybrid must embed");
+
+        // Explicit rerank opt-out: an uncached strict-exact code that lives in
+        // two documents, so the hybrid path both embeds and reranks.
+        let mut rreq = request("E0433", &["wiki"], 10);
+        rreq.rerank = Some(true);
+        let before = embed_log.lock().unwrap().len();
+        let rr_before = rerank_calls.load(Ordering::SeqCst);
+        let r = engine.search(&rreq).unwrap();
+        assert!(!has_note(&r, "fast_path:strict_exact"), "rerank=true must opt out");
+        assert!(embed_log.lock().unwrap().len() > before, "rerank path must embed");
+        assert!(rerank_calls.load(Ordering::SeqCst) > rr_before, "rerank path must call reranker");
+
+        // live_probe (smoke_search) opt-out.
+        let before = embed_log.lock().unwrap().len();
+        let r = engine.smoke_search(&request("E0425", &["wiki"], 10)).unwrap();
+        assert!(!has_note(&r, "fast_path:strict_exact"), "live_probe must opt out");
+        assert!(
+            embed_log.lock().unwrap().len() > before,
+            "live_probe must exercise the provider; notes={:?}",
+            r.notes
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- Item 3: contexts ---------------------------------------------------
+
+    #[test]
+    fn contexts_emits_longest_prefix_once_per_scope_and_never_enters_reranker() {
+        let root = fresh_root("contexts");
+        let vault = root.join("vault");
+        fs::create_dir_all(vault.join("api")).unwrap();
+        fs::create_dir_all(vault.join("api-old")).unwrap();
+        fs::create_dir_all(vault.join("policy/2026")).unwrap();
+        fs::create_dir_all(vault.join("policy/other")).unwrap();
+        fs::write(vault.join("api/x.md"), "# 接口\n\n现金流相关的接口说明。\n").unwrap();
+        fs::write(vault.join("api/y.md"), "# 接口\n\n现金流相关的另一个接口。\n").unwrap();
+        fs::write(vault.join("api-old/x.md"), "# 旧接口\n\n现金流旧的接口记录。\n").unwrap();
+        fs::write(vault.join("policy/2026/a.md"), "# 政策\n\n2026 现金流政策。\n").unwrap();
+        fs::write(vault.join("policy/other/b.md"), "# 政策\n\n其他现金流政策。\n").unwrap();
+
+        let (rerank_url, seen_docs, rerank_calls) = capturing_rerank_stub();
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[provider]
+kind = "none"
+
+[reranker]
+enabled = true
+base_url = "{rerank_url}"
+model = "mock-rerank"
+timeout_secs = 5
+
+[reranker.margin_bypass]
+enabled = false
+
+[search]
+auto_sync = false
+
+[[collections]]
+name = "wiki"
+path = {vault}
+include_by_default = true
+description = "DESC_COLLECTION 通用说明"
+dir_descriptions = {{ api = "DESC_API 接口层", policy = "DESC_POLICY 政策层", "policy/2026" = "DESC_POLICY_2026 二〇二六政策" }}
+"#,
+            vault = serde_json::json!(vault),
+        ))
+        .unwrap();
+        let idx = root.join("state");
+        index_coll("wiki", &vault, &idx, None);
+        let engine = Engine::new(&cfg, idx.clone());
+
+        let mut req = request("现金流", &["wiki"], 10);
+        req.rerank = Some(true);
+        let resp = engine.search(&req).unwrap();
+
+        let ctx = &resp.contexts;
+        let api_notes = ctx.iter().filter(|c| c.prefix.as_deref() == Some("api")).count();
+        assert_eq!(api_notes, 1, "same directory must emit one note: {ctx:?}");
+        let p2026 = ctx.iter().filter(|c| c.prefix.as_deref() == Some("policy/2026")).count();
+        assert_eq!(p2026, 1, "deepest policy prefix appears once: {ctx:?}");
+        let policy_only = ctx.iter().filter(|c| c.prefix.as_deref() == Some("policy")).count();
+        assert_eq!(policy_only, 1, "policy/other yields the policy note: {ctx:?}");
+        assert!(
+            !ctx.iter().any(|c| c.prefix.as_deref() == Some("api-old")),
+            "api-old is not a configured prefix: {ctx:?}"
+        );
+        let fallback = ctx
+            .iter()
+            .find(|c| c.prefix.is_none())
+            .expect("api-old falls back to the collection description");
+        assert_eq!(fallback.description, "DESC_COLLECTION 通用说明");
+        // The 2026 file takes only the deepest description; not stacked.
+        let d2026 = ctx
+            .iter()
+            .find(|c| c.prefix.as_deref() == Some("policy/2026"))
+            .unwrap();
+        assert_eq!(d2026.description, "DESC_POLICY_2026 二〇二六政策");
+
+        // Reranker never receives a description line.
+        assert!(rerank_calls.load(Ordering::SeqCst) >= 1, "rerank stub must be hit");
+        for batch in seen_docs.lock().unwrap().iter() {
+            for doc in batch {
+                assert!(
+                    !doc.contains("DESC_"),
+                    "display-only description leaked into rerank input: {doc:?}"
+                );
+            }
+        }
+
+        // Files view carries the same contexts (order-independent: the two runs
+        // may rank hits differently, but the note set is the same).
+        let mut freq = request("现金流", &["wiki"], 10);
+        freq.view = SearchView::Files;
+        let fresp = engine.search(&freq).unwrap();
+        let mut a = resp.contexts.clone();
+        let mut b = fresp.contexts.clone();
+        let key = |c: &crate::model::ContextNote| (c.collection.clone(), c.prefix.clone(), c.description.clone());
+        a.sort_by_key(key);
+        b.sort_by_key(key);
+        assert_eq!(b, a, "files view must emit the same display-only contexts");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- Item 4: rerank dedup ----------------------------------------------
+
+    #[test]
+    fn rerank_deduplicates_identical_texts_and_fans_scores_back_to_all_sources() {
+        let root = fresh_root("rerank-dedup");
+        let va = root.join("va");
+        let vb = root.join("vb");
+        fs::create_dir_all(&va).unwrap();
+        fs::create_dir_all(&vb).unwrap();
+        // Two distinct bodies, each duplicated across the two collections: four
+        // files -> four candidates -> two distinct rerank documents.
+        let body_x = "# 现金流\n\n现金流是资金流入与流出的时间序列。\n";
+        let body_y = "# 现金流\n\n现金流用于按月复盘记录。\n";
+        fs::write(va.join("one.md"), body_x).unwrap();
+        fs::write(va.join("two.md"), body_y).unwrap();
+        fs::write(vb.join("one.md"), body_x).unwrap();
+        fs::write(vb.join("two.md"), body_y).unwrap();
+
+        let (rerank_url, seen_docs, rerank_calls) = capturing_rerank_stub();
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[provider]
+kind = "none"
+
+[reranker]
+enabled = true
+base_url = "{rerank_url}"
+model = "mock-rerank"
+timeout_secs = 5
+
+[reranker.margin_bypass]
+enabled = false
+
+[search]
+auto_sync = false
+
+[[collections]]
+name = "a"
+path = {va}
+include_by_default = true
+
+[[collections]]
+name = "b"
+path = {vb}
+include_by_default = true
+"#,
+            va = serde_json::json!(va),
+            vb = serde_json::json!(vb),
+        ))
+        .unwrap();
+        let idx = root.join("state");
+        index_coll("a", &va, &idx, None);
+        index_coll("b", &vb, &idx, None);
+        let engine = Engine::new(&cfg, idx.clone());
+
+        let mut req = request("现金流", &["a", "b"], 10);
+        req.rerank = Some(true);
+        let resp = engine.search(&req).unwrap();
+        assert!(rerank_calls.load(Ordering::SeqCst) >= 1, "rerank must run");
+        let last = seen_docs.lock().unwrap().last().cloned().unwrap_or_default();
+        assert_eq!(
+            last.len(),
+            2,
+            "identical bodies must collapse to two rerank documents: {last:?}"
+        );
+
+        let hits = &resp.hits;
+        assert_eq!(hits.len(), 4, "every source survives: {:?}", hits.iter().map(|h| (&h.collection, &h.path)).collect::<Vec<_>>());
+        let mut seen_pairs: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+        for h in hits {
+            let bd = h.score_breakdown.as_ref().expect("explain=true");
+            assert!(bd.rerank_applied, "every source must receive its fanned-back score");
+            assert!((bd.rerank - 0.9).abs() < 1e-6, "rerank score fanned back: {}", bd.rerank);
+            seen_pairs.insert((h.collection.clone(), h.path.clone()));
+        }
+        let expected: std::collections::HashSet<(String, String)> = [
+            ("a".to_string(), "one.md".to_string()),
+            ("a".to_string(), "two.md".to_string()),
+            ("b".to_string(), "one.md".to_string()),
+            ("b".to_string(), "two.md".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(seen_pairs, expected, "collection/path pairs must be preserved");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

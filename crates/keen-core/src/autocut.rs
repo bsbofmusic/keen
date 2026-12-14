@@ -135,9 +135,11 @@ pub fn keep_count(scores: &[f32], opts: &AutoCutOptions) -> usize {
     for i in 1..n {
         let prev = scores[i - 1];
         let cur = scores[i];
-        // A cliff is relative to the previous score. Tiny absolute differences
-        // at the very top of the range are not cliffs even if the ratio is big
-        // (e.g. 1.000 -> 0.700 at the top is a real gap; 0.004 -> 0.002 is not).
+        // A cliff is a *relative* drop: how much of the previous score is lost.
+        // 0.004 -> 0.002 loses half of a negligible score, which is a big ratio
+        // but a meaningless absolute gap — and the same 50% rule correctly cuts
+        // 1.000 -> 0.500, where the loss is real. We deliberately compare the
+        // ratio only; an absolute floor would need a second, unrelated knob.
         if prev <= 0.0 {
             continue;
         }
@@ -236,6 +238,16 @@ mod tests {
     fn micro_drops_below_ratio_are_ignored() {
         let s = [0.900, 0.899, 0.898, 0.897];
         assert_eq!(keep_count(&s, &opts(true, 0.25, 1)), 4);
+    }
+
+    /// The rule is purely relative, so a big ratio on a negligible score is a
+    /// cut. [(0.004 - 0.002)/0.004 = 0.5] This is the documented behaviour, not
+    /// an accident: there is no absolute floor in the formula.
+    #[test]
+    fn tiny_absolute_scores_still_cut_on_a_large_relative_drop() {
+        assert_eq!(keep_count(&[0.004, 0.002], &opts(true, 0.25, 1)), 1);
+        // Strictly below the 25% ratio (12.5% drop) it keeps both, however small the numbers.
+        assert_eq!(keep_count(&[0.004, 0.0035], &opts(true, 0.25, 1)), 2);
     }
 }
 
