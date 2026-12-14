@@ -229,15 +229,27 @@ pub enum Intent {
 }
 
 impl Intent {
-    /// The single definition of `alpha`. Returns `None` when vectors are
-    /// unavailable, which callers must translate to `alpha = 0.0`.
-    pub fn alpha(self) -> Option<f32> {
+    /// The single definition of the intent's vector weight, in `[0, 1]`.
+    ///
+    /// `0.0` (exact lookups) means pure BM25. Callers apply it only when the
+    /// vector arm actually contributed; whether vectors *exist* is a property of
+    /// the request, not of the intent, so this never reports availability.
+    pub fn weight(self) -> f32 {
         match self {
-            Intent::Exact => Some(0.0),
-            Intent::Short => Some(0.35),
-            Intent::General => Some(0.55),
-            Intent::Descriptive => Some(0.70),
+            Intent::Exact => 0.0,
+            Intent::Short => 0.35,
+            Intent::General => 0.55,
+            Intent::Descriptive => 0.70,
         }
+    }
+
+    /// [`Intent::weight`] in the historical `Option` shape.
+    ///
+    /// Kept so the public API does not change; the `None` arm is unreachable —
+    /// the weight is a constant of the intent — and callers that translate it to
+    /// `alpha = 0.0` are doing twice the work.
+    pub fn alpha(self) -> Option<f32> {
+        Some(self.weight())
     }
 
     pub fn as_str(self) -> &'static str {
@@ -246,6 +258,26 @@ impl Intent {
             Intent::Short => "short",
             Intent::General => "general",
             Intent::Descriptive => "descriptive",
+        }
+    }
+}
+
+#[cfg(test)]
+mod intent_tests {
+    use super::*;
+
+    #[test]
+    fn weights_are_the_documented_curve() {
+        assert_eq!(Intent::Exact.weight(), 0.0);
+        assert_eq!(Intent::Short.weight(), 0.35);
+        assert_eq!(Intent::General.weight(), 0.55);
+        assert_eq!(Intent::Descriptive.weight(), 0.70);
+    }
+
+    #[test]
+    fn alpha_stays_compatible_with_weight() {
+        for i in [Intent::Exact, Intent::Short, Intent::General, Intent::Descriptive] {
+            assert_eq!(i.alpha(), Some(i.weight()), "{i:?}");
         }
     }
 }

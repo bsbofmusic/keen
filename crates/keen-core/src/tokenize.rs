@@ -21,20 +21,36 @@
 //! index, against 5.31 B/char for character bigrams. Phrase queries recover the
 //! adjacency that bigrams would have provided, for less disk.
 
-use regex::Regex;
-use std::sync::OnceLock;
-
-fn cjk_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]+")
-            .expect("cjk regex is a compile-time constant")
-    })
+/// True if `c` is a CJK ideograph, kana or Hangul syllable.
+///
+/// The single source of truth for "is this CJK": `tokenize`, `snippet`,
+/// `query` and `vector` all classify characters through this range set, so a
+/// character is either CJK for every arm or for none. The supplementary
+/// ideograph planes (Ext B–I, G/H and the compatibility supplement) are
+/// included because a vault may legitimately contain them and dropping them
+/// silently turns those documents into one giant ASCII-less token.
+pub(crate) fn is_cjk_char(c: char) -> bool {
+    matches!(c as u32,
+        0x3400..=0x4dbf      // Ext A
+        | 0x4e00..=0x9fff    // 基本区
+        | 0xf900..=0xfaff    // 兼容表意文字
+        | 0x3040..=0x30ff    // 平/片假名
+        | 0xac00..=0xd7af    // 韩文音节
+        | 0x20000..=0x2a6df  // Ext B (含 𠀀𠀁𠀂)
+        | 0x2a700..=0x2b73f  // Ext C
+        | 0x2b740..=0x2b81f  // Ext D
+        | 0x2b820..=0x2ceaf  // Ext E
+        | 0x2ceb0..=0x2ebef  // Ext F
+        | 0x2ebf0..=0x2ee5f  // Ext I
+        | 0x2f800..=0x2fa1f  // 兼容表意文字补充
+        | 0x30000..=0x3134f  // Ext G
+        | 0x31350..=0x323af  // Ext H
+    )
 }
 
 /// True if the string contains any CJK/Hangul/Kana character.
 pub fn has_cjk(s: &str) -> bool {
-    cjk_re().is_match(s)
+    s.chars().any(is_cjk_char)
 }
 
 /// Render text into the token stream FTS5 will index.
@@ -65,19 +81,22 @@ impl Default for TokenizeOptions {
 pub fn index_text_with(s: &str, opts: TokenizeOptions) -> String {
     let mut out = String::with_capacity(s.len() * 2);
     let mut last = 0usize;
-    for m in cjk_re().find_iter(s) {
-        push_ascii_words(&mut out, &s[last..m.start()], opts);
-        for ch in m.as_str().chars() {
-            if !out.is_empty() && !out.ends_with(' ') {
-                out.push(' ');
-            }
-            out.push(ch);
+    for (i, ch) in s.char_indices() {
+        if !is_cjk_char(ch) {
+            continue;
+        }
+        push_ascii_words(&mut out, &s[last..i], opts);
+        if !out.is_empty() && !out.ends_with(' ') {
             out.push(' ');
         }
-        last = m.end();
+        out.push(ch);
+        out.push(' ');
+        last = i + ch.len_utf8();
     }
     push_ascii_words(&mut out, &s[last..], opts);
-    out.trim_end().to_string()
+    let trimmed = out.trim_end().len();
+    out.truncate(trimmed);
+    out
 }
 
 fn push_ascii_words(out: &mut String, s: &str, opts: TokenizeOptions) {
@@ -119,27 +138,32 @@ fn push_token(out: &mut String, tok: &str) {
 pub fn split_identifier(word: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut cur = String::new();
-    let chars: Vec<char> = word.chars().collect();
-    for (i, &c) in chars.iter().enumerate() {
-        let is_sep = c == '_' || c == '-';
-        if is_sep {
+    let mut chars = word.chars().peekable();
+    let mut prev: Option<char> = None;
+    while let Some(c) = chars.next() {
+        if c == '_' || c == '-' {
             if !cur.is_empty() {
                 parts.push(std::mem::take(&mut cur));
             }
+            prev = Some(c);
             continue;
         }
-        let prev = if i > 0 { Some(chars[i - 1]) } else { None };
+        let next = chars.peek().copied();
         let boundary = match prev {
             // lowercase -> uppercase: camelCase boundary
             Some(p) if p.is_lowercase() && c.is_uppercase() => true,
             // letter <-> digit: sha256 / utf8
             Some(p) if (p.is_alphabetic() && c.is_numeric()) || (p.is_numeric() && c.is_alphabetic()) => true,
+            // end of an uppercase run before a lowercase letter: `HTTPServer`
+            // -> `HTTP` + `Server`, `IOError` -> `IO` + `Error`, `URL` stays.
+            Some(p) if p.is_uppercase() && c.is_uppercase() && next.is_some_and(char::is_lowercase) => true,
             _ => false,
         };
         if boundary && !cur.is_empty() {
             parts.push(std::mem::take(&mut cur));
         }
         cur.extend(c.to_lowercase());
+        prev = Some(c);
     }
     if !cur.is_empty() {
         parts.push(cur);
@@ -272,12 +296,6 @@ pub fn bigram_pairs(token_stream: &str) -> Option<Vec<String>> {
     Some(pairs)
 }
 
-fn is_cjk_char(c: char) -> bool {
-    matches!(c as u32,
-        0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff
-        | 0x3040..=0x30ff | 0xac00..=0xd7af)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,6 +341,45 @@ mod tests {
         assert_eq!(split_identifier("margin-bypass"), vec!["margin", "bypass"]);
         assert_eq!(split_identifier("utf8"), vec!["utf", "8"]);
         assert_eq!(split_identifier("plain"), vec!["plain"]);
+    }
+
+    #[test]
+    fn split_identifier_breaks_uppercase_abbreviation_runs() {
+        // The uppercase run ends one letter before the lowercase tail.
+        assert_eq!(split_identifier("HTTPServer"), vec!["http", "server"]);
+        assert_eq!(split_identifier("XMLHttpRequest"), vec!["xml", "http", "request"]);
+        assert_eq!(split_identifier("IOError"), vec!["io", "error"]);
+        // A run with no lowercase tail stays whole.
+        assert_eq!(split_identifier("URL"), vec!["url"]);
+        // Digits still split off after an abbreviation run.
+        assert_eq!(split_identifier("HTTP2Server"), vec!["http", "2", "server"]);
+        assert_eq!(split_identifier("retryBackoff"), vec!["retry", "backoff"]);
+    }
+
+    #[test]
+    fn abbreviation_words_expand_in_the_index_stream() {
+        let t = index_text("HTTPServer");
+        assert!(t.contains("httpserver"), "{t}");
+        assert!(t.contains("http") && t.contains("server"), "{t}");
+        let r = index_text("XMLHttpRequest");
+        assert!(r.contains("xml") && r.contains("http") && r.contains("request"), "{r}");
+    }
+
+    #[test]
+    fn extended_ideographs_are_cjk_and_exploded() {
+        // Ext B (`𠀀𠀁𠀂`) must be recognized as CJK and split per character.
+        assert!(has_cjk("𠀀"), "Ext B must be CJK");
+        assert!(is_cjk_char('𠀀') && is_cjk_char('𠀁') && is_cjk_char('𠀂'));
+        assert_eq!(index_text("𠀀𠀁𠀂"), "𠀀 𠀁 𠀂");
+    }
+
+    #[test]
+    fn bigram_pairs_include_extended_ideographs() {
+        // Six Ext-B characters is a long unspaced CJK run -> bigram sweep.
+        let pairs = bigram_pairs(&index_text("𠀀𠀁𠀂𠀃𠀄𠀅")).expect("long CJK run offers bigrams");
+        assert_eq!(pairs.len(), 5);
+        assert_eq!(pairs[0], "\"𠀀 𠀁\"");
+        assert_eq!(pairs[4], "\"𠀄 𠀅\"");
     }
 
     #[test]

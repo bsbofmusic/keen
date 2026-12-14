@@ -279,6 +279,349 @@ fn query_operators_reject_90_closer_filtered_vectors_by_original_fields() {
     }
 }
 
+struct IndexedDoc<'a> {
+    path: &'a str,
+    title: &'a str,
+    heading: Option<&'a str>,
+    status: &'a str,
+    text: &'a str,
+    vec: [f32; 8],
+}
+
+/// Fixture with real FTS rows (including breadcrumbs) AND vectors, so tests
+/// exercise the exact SQL pushdown + post-KNN verification path used in prod.
+struct PushdownFixture {
+    root: PathBuf,
+    cfg: Config,
+}
+
+impl PushdownFixture {
+    fn new(name: &str, quant: &str, docs: &[IndexedDoc<'_>], queries: &[&str]) -> Self {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "keen-pushdown-{name}-{quant}-{nonce}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[provider]
+kind = "openai-compatible"
+base_url = "http://127.0.0.1:1/v1"
+model = "fixture"
+native_dims = 8
+query_timeout_secs = 1
+
+[search]
+full_blood = false
+autocut_enabled = false
+mmr = false
+backlink_boost = false
+off_topic_signal = false
+proximity_boost = false
+auto_sync = false
+parallel = false
+
+[[collections]]
+name = "wiki"
+path = "."
+include_by_default = true
+quantization = "{quant}"
+"#
+        ))
+        .unwrap();
+        let fixture = Self { root, cfg };
+        let engine = Engine::new(&fixture.cfg, fixture.root.clone());
+        let mut conn = schema::open_rw(&engine.db_path("wiki"), 8, quant).unwrap();
+        let embedder = Embedder::from_config(&fixture.cfg).unwrap().unwrap();
+        schema::upsert_meta(
+            &conn,
+            "profile_hash",
+            &schema::profile_hash(embedder.provider_id(), embedder.model_id(), 8, quant),
+        )
+        .unwrap();
+        let tx = conn.transaction().unwrap();
+        for (i, d) in docs.iter().enumerate() {
+            let cid = format!("ck-{i}");
+            let meta = json!({
+                "status": d.status,
+                "tags": [],
+                "extra": [],
+            })
+            .to_string();
+            tx.execute(
+                "INSERT INTO docs(path, title, doc_hash, mtime, size, indexed_at)
+                 VALUES(?1, ?2, '', 0, 0, '')",
+                params![d.path, d.title],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO chunks(chunk_id, path, seq, line_start, line_end, heading, meta_json, text, text_hash)
+                 VALUES(?1, ?2, 0, 1, 1, ?3, ?4, ?5, '')",
+                params![cid, d.path, d.heading, meta, d.text],
+            )
+            .unwrap();
+            let chunk_rowid = tx.last_insert_rowid();
+            let meta_sum = if d.status.is_empty() {
+                String::new()
+            } else {
+                format!("status={}", d.status)
+            };
+            let fts_body = format!(
+                "{}{}",
+                keen_core::chunk::breadcrumb(d.path, d.heading, None, &meta_sum),
+                d.text
+            );
+            tx.execute(
+                "INSERT INTO fts(rowid, chunk_id, path, title, heading, body, tags)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, '')",
+                params![
+                    chunk_rowid,
+                    cid,
+                    keen_core::tokenize::index_text(d.path),
+                    keen_core::tokenize::index_text(d.title),
+                    keen_core::tokenize::index_text(d.heading.unwrap_or("")),
+                    keen_core::tokenize::index_text(&fts_body),
+                ],
+            )
+            .unwrap();
+            let vec_rowid = (docs.len() * 2 - i) as i64;
+            tx.execute(
+                "INSERT INTO vectors(rowid, chunk_id, vhash) VALUES(?1, ?2, '')",
+                params![vec_rowid, cid],
+            )
+            .unwrap();
+            vector::put(&tx, vec_rowid, &vector::f32_blob(&d.vec), 8, quant).unwrap();
+        }
+        tx.commit().unwrap();
+
+        let query_vec = [1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let cache = QueryCache::open(&fixture.root.join("query_cache.db"), 16).unwrap();
+        for q in queries {
+            let key = qcache::key(
+                embedder.provider_id(),
+                &embedder.endpoint(),
+                embedder.model_id(),
+                embedder.native_dims(),
+                embedder.instruction_template(),
+                &Operators::parse(q).unwrap().snippet_query(),
+            );
+            cache.put(&key, 8, &query_vec).unwrap();
+        }
+        fixture
+    }
+
+    fn search(&self, query: &str) -> SearchResponse {
+        Engine::new(&self.cfg, self.root.clone())
+            .search(&SearchRequest {
+                query,
+                collections: Vec::new(),
+                limit: 10,
+                min_score: 0.0,
+                filter: None,
+                context_chunks: 0,
+                rerank: Some(false),
+                explain: true,
+                lex_hints: Vec::new(),
+                mode: Default::default(),
+                full_blood: None,
+            })
+            .unwrap()
+    }
+}
+
+impl Drop for PushdownFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+#[test]
+fn bare_exclusion_pushdown_399_400_401_boundaries() {
+    let close = [1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let far = [0.5f32, 0.866, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    for quant in ["int8", "f32"] {
+        for distractors in [399usize, 400, 401] {
+            let paths: Vec<String> = (0..distractors).map(|i| format!("d/{i:03}.md")).collect();
+            let mut docs: Vec<IndexedDoc<'_>> = paths
+                .iter()
+                .map(|p| IndexedDoc {
+                    path: p,
+                    title: "Distractor",
+                    heading: Some("Notes"),
+                    status: "stable",
+                    // Includes Chinese fullwidth punctuation to verify it never
+                    // triggers the diacritic guard and disables ASCII pushdown.
+                    text: "这份记录已被 blocked，包含中文标点。",
+                    vec: close,
+                })
+                .collect();
+            docs.push(IndexedDoc {
+                path: "target/kept.md",
+                title: "Target",
+                heading: Some("Notes"),
+                status: "stable",
+                text: "valid survivor note",
+                vec: far,
+            });
+            let f = PushdownFixture::new(&format!("ascii-{distractors}"), quant, &docs, &["semantic -blocked"]);
+            let resp = f.search("semantic -blocked");
+            assert_eq!(resp.hits.len(), 1, "{quant} distractors={distractors} notes={:?}", resp.notes);
+            assert_eq!(resp.hits[0].path, "target/kept.md");
+            assert_eq!(resp.hits[0].score_breakdown.as_ref().unwrap().vector_rank, Some(1));
+            assert!(
+                resp.notes.iter().all(|n| !n.starts_with("alpha_zero:no_vectors_in:")),
+                "{:?}",
+                resp.notes
+            );
+        }
+
+        // Pure CJK bare exclusion beyond the 400-neighbor post-filter window.
+        let paths: Vec<String> = (0..401).map(|i| format!("zh/{i:03}.md")).collect();
+        let mut docs: Vec<IndexedDoc<'_>> = paths
+            .iter()
+            .map(|p| IndexedDoc {
+                path: p,
+                title: "干扰",
+                heading: Some("财务记录"),
+                status: "stable",
+                text: "这是一份草稿内容",
+                vec: close,
+            })
+            .collect();
+        docs.push(IndexedDoc {
+            path: "zh/kept.md",
+            title: "正式",
+            heading: Some("财务记录"),
+            status: "stable",
+            text: "正式归档正文",
+            vec: far,
+        });
+        let f = PushdownFixture::new("cjk-401", quant, &docs, &["semantic -草稿"]);
+        let resp = f.search("semantic -草稿");
+        assert_eq!(resp.hits.len(), 1, "{quant}: {:?}", resp.notes);
+        assert_eq!(resp.hits[0].path, "zh/kept.md");
+        assert_eq!(resp.hits[0].score_breakdown.as_ref().unwrap().vector_rank, Some(1));
+    }
+}
+
+#[test]
+fn bare_exclusion_pushdown_never_false_excludes_breadcrumb_diacritics_or_cjk_bridge() {
+    let close = [1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    for quant in ["int8", "f32"] {
+        let docs = [
+            // Breadcrumb carries `status=draft`, prose only has `drafting`.
+            IndexedDoc {
+                path: "a/breadcrumb.md",
+                title: "A",
+                heading: None,
+                status: "draft",
+                text: "alpha with drafting",
+                vec: close,
+            },
+            // Diacritic `blócked` folds to `blocked` in FTS5 unicode61, but
+            // original fields do not contain `blocked`.
+            IndexedDoc {
+                path: "b/diacritic.md",
+                title: "B",
+                heading: None,
+                status: "stable",
+                text: "beta with blócked and clean",
+                vec: close,
+            },
+            // Heading ends with `草` and body starts with `稿`: FTS body
+            // concatenates breadcrumb + text, creating a cross-boundary pair.
+            IndexedDoc {
+                path: "c/bridge.md",
+                title: "C",
+                heading: Some("前言草"),
+                status: "",
+                text: "稿件正文内容",
+                vec: close,
+            },
+        ];
+        let queries = ["semantic -draft", "semantic -blocked", "semantic -草稿"];
+        let f = PushdownFixture::new("guards", quant, &docs, &queries);
+
+        let r_draft = f.search("semantic -draft");
+        assert!(
+            r_draft.hits.iter().any(|h| h.path == "a/breadcrumb.md"),
+            "{quant}: breadcrumb status=draft falsely excluded: {:?}",
+            r_draft.hits
+        );
+
+        let r_diacritic = f.search("semantic -blocked");
+        assert!(
+            r_diacritic.hits.iter().any(|h| h.path == "b/diacritic.md"),
+            "{quant}: diacritic blócked falsely excluded: {:?}",
+            r_diacritic.hits
+        );
+
+        let r_bridge = f.search("semantic -草稿");
+        assert!(
+            r_bridge.hits.iter().any(|h| h.path == "c/bridge.md"),
+            "{quant}: CJK breadcrumb-to-body bridge falsely excluded: {:?}",
+            r_bridge.hits
+        );
+    }
+}
+
+#[test]
+fn non_pushable_exclusion_exhaustion_reports_honest_diagnostics() {
+    let close = [1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let far = [0.5f32, 0.866, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let q = r#"semantic -"amber veil""#;
+    for quant in ["int8", "f32"] {
+        let paths: Vec<String> = (0..400).map(|i| format!("x/{i:03}.md")).collect();
+        let mut docs: Vec<IndexedDoc<'_>> = paths
+            .iter()
+            .map(|p| IndexedDoc {
+                path: p,
+                title: "X",
+                heading: None,
+                status: "stable",
+                text: "contains amber veil phrase",
+                vec: close,
+            })
+            .collect();
+        docs.push(IndexedDoc {
+            path: "x/survivor.md",
+            title: "S",
+            heading: None,
+            status: "stable",
+            text: "clean survivor document",
+            vec: far,
+        });
+        let f = PushdownFixture::new("exhaust", quant, &docs, &[q]);
+        let resp = f.search(q);
+        assert!(resp.hits.is_empty(), "{quant}: {:?}", resp.hits);
+        assert!(
+            resp.notes
+                .iter()
+                .any(|n| n.starts_with("vector_operator_window_exhausted:wiki:scanned=400,kept=0")),
+            "{quant}: missing exhaustion note: {:?}",
+            resp.notes
+        );
+        assert!(
+            resp.notes
+                .iter()
+                .any(|n| n == "alpha_zero:no_vector_matches_in:wiki"),
+            "{quant}: missing honest no_vector_matches_in note: {:?}",
+            resp.notes
+        );
+        assert!(
+            resp.notes
+                .iter()
+                .all(|n| !n.starts_with("alpha_zero:no_vectors_in:")),
+            "{quant}: must not misreport no_vectors_in: {:?}",
+            resp.notes
+        );
+    }
+}
+
 // Run on base and candidate with the same release build settings and idle CPU:
 // cargo test --release -p keen-core --test vector_filter -- --ignored --nocapture
 #[test]

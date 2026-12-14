@@ -66,6 +66,99 @@ pub fn put(conn: &Connection, rowid: i64, blob: &[u8], dims: usize, quant: &str)
     Ok(())
 }
 
+/// Words that appear verbatim in the FTS breadcrumb header (`[path]`, `[src]`,
+/// `source_type=...`, etc.) and therefore cannot be excluded via FTS alone
+/// without risking false exclusion of chunks whose prose never mentions them.
+const BREADCRUMB_RESERVED: &[&str] = &[
+    "path",
+    "heading",
+    "date",
+    "src",
+    "type",
+    "status",
+    "confidence",
+    "source_type",
+    "source",
+];
+
+/// SQLite `GLOB` pattern matching any character that FTS5 `unicode61
+/// remove_diacritics 2` could fold into an ASCII letter or digit (Latin
+/// extended/diacritics, combining marks, presentation ligatures, and fullwidth
+/// ASCII alphanumerics — deliberately excluding CJK ideographs and Chinese
+/// fullwidth punctuation such as `，` and `：`).
+const DIACRITIC_OR_FULLWIDTH_GLOB: &str = "*[\u{00AA}\u{00B2}-\u{00B5}\u{00B9}-\u{00BA}\u{00C0}-\u{036F}\u{1AB0}-\u{1EFF}\u{2C60}-\u{2C7F}\u{A720}-\u{A7FF}\u{FB00}-\u{FB4F}\u{FE20}-\u{FE2F}\u{FF10}-\u{FF19}\u{FF21}-\u{FF3A}\u{FF41}-\u{FF5A}]*";
+
+/// Bare exclusions that can be safely pushed down into SQL before sqlite-vec
+/// selects its top-k nearest neighbors. Only terms whose FTS5 match is provably
+/// equivalent to [`crate::query::Operators::accepts_bare`] (under the row-level
+/// breadcrumb and diacritic guards) are included; everything else falls through
+/// to the post-KNN check on original fields.
+#[derive(Debug, Default)]
+pub(crate) struct PushdownExclusions {
+    /// `(fts_phrase, raw_cjk, is_multi_char)`
+    cjk_phrases: Vec<(String, String, bool)>,
+    /// `(fts_phrase, lowercase_ascii_word)`
+    ascii_words: Vec<(String, String)>,
+}
+
+impl PushdownExclusions {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.cjk_phrases.is_empty() && self.ascii_words.is_empty()
+    }
+}
+
+/// Partition bare exclusions into the subset that can be safely pushed down
+/// into SQLite before KNN selection without ever falsely excluding a row.
+pub(crate) fn pushdown_bare_exclusions(
+    excluded: &[String],
+    tok_opts: crate::tokenize::TokenizeOptions,
+) -> PushdownExclusions {
+    let mut out = PushdownExclusions::default();
+    // FTS is always indexed with `identifier_split = true`; if the caller turned
+    // it off for this query, leave all exclusions to post-KNN verification.
+    if !tok_opts.identifier_split {
+        return out;
+    }
+    let mut seen = std::collections::HashSet::new();
+    for raw in excluded.iter().take(crate::query::MAX_EXCLUSIONS) {
+        if raw.is_empty() {
+            continue;
+        }
+        if raw.chars().all(crate::tokenize::is_cjk_char) {
+            let toks = crate::tokenize::index_text_with(raw, tok_opts);
+            if !toks.is_empty() && seen.insert(toks.clone()) {
+                let is_multi = raw.chars().nth(1).is_some();
+                out.cjk_phrases.push((format!("\"{toks}\""), raw.clone(), is_multi));
+            }
+            continue;
+        }
+        if raw.len() >= 2 && raw.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            let lower = raw.to_ascii_lowercase();
+            let parts = crate::tokenize::split_identifier(raw);
+            if parts.len() == 1
+                && parts[0] == lower
+                && !BREADCRUMB_RESERVED.contains(&lower.as_str())
+                && seen.insert(lower.clone())
+            {
+                out.ascii_words.push((format!("\"{lower}\""), lower));
+            }
+        }
+    }
+    out
+}
+
+/// Guard ensuring none of the five metadata fields injected into the FTS
+/// breadcrumb (`date`, `status`, `confidence`, `source_type`, `extra.type`)
+/// contains non-ASCII characters (so a CJK match cannot come from breadcrumbs).
+const META_BREADCRUMB_ASCII_SQL: &str = "json_valid(c.meta_json) \
+    AND length(COALESCE(json_extract(c.meta_json, '$.date'), '')) = octet_length(COALESCE(json_extract(c.meta_json, '$.date'), '')) \
+    AND length(COALESCE(json_extract(c.meta_json, '$.status'), '')) = octet_length(COALESCE(json_extract(c.meta_json, '$.status'), '')) \
+    AND length(COALESCE(json_extract(c.meta_json, '$.confidence'), '')) = octet_length(COALESCE(json_extract(c.meta_json, '$.confidence'), '')) \
+    AND length(COALESCE(json_extract(c.meta_json, '$.source_type'), '')) = octet_length(COALESCE(json_extract(c.meta_json, '$.source_type'), '')) \
+    AND NOT EXISTS (SELECT 1 FROM json_each(c.meta_json, '$.extra') e \
+        WHERE json_extract(e.value, '$[0]') = 'type' \
+          AND length(COALESCE(json_extract(e.value, '$[1]'), '')) != octet_length(COALESCE(json_extract(e.value, '$[1]'), '')))";
+
 /// KNN search across all stored vectors.
 pub fn knn(
     conn: &Connection,
@@ -74,11 +167,12 @@ pub fn knn(
     quant: &str,
     k: usize,
 ) -> Result<Vec<(i64, f32)>> {
-    knn_with_filter(conn, query, dims, quant, k, None)
+    knn_with_filter(conn, query, dims, quant, k, None, None)
 }
 
-/// A `rowid IN` constraint lets sqlite-vec apply the metadata filter before
-/// selecting the nearest k vectors. The filter uses `c` as its chunk alias.
+/// A `rowid IN` constraint lets sqlite-vec apply the metadata filter and any
+/// provably equivalent bare exclusions before selecting the nearest k vectors.
+/// The filter uses `c` as its chunk alias.
 pub(crate) fn knn_with_filter(
     conn: &Connection,
     query: &[f32],
@@ -86,22 +180,87 @@ pub(crate) fn knn_with_filter(
     quant: &str,
     k: usize,
     filter: Option<&CompiledFilter>,
+    exclusions: Option<&PushdownExclusions>,
 ) -> Result<Vec<(i64, f32)>> {
     validate_embedding_prefix(query, dims)?;
     let expr = encode_expr(dims, quant).replace("{BLOB}", "1");
     let mut sql = format!("SELECT rowid, distance FROM vec WHERE embedding MATCH {expr} AND k = ?2");
-    if let Some(filter) = filter {
+    let mut args = vec![Value::Blob(f32_blob(query)), Value::Integer(k.max(1) as i64)];
+    let excl = exclusions.filter(|e| !e.is_empty());
+
+    if filter.is_some() || excl.is_some() {
+        let mut clauses: Vec<String> = Vec::new();
+        if let Some(filter) = filter {
+            clauses.push(format!("({})", filter.sql_at(args.len())));
+            args.extend(filter.args.iter().cloned());
+        }
+        if let Some(excl) = excl {
+            for (fts_phrase, raw, is_multi) in &excl.cjk_phrases {
+                args.push(Value::Text(fts_phrase.clone()));
+                let p_fts = args.len();
+                if *is_multi {
+                    args.push(Value::Text(raw.clone()));
+                    let p_raw = args.len();
+                    // Multi-char CJK could theoretically bridge the end of a
+                    // CJK breadcrumb heading into the start of `chunks.text`.
+                    // Confirm either a real substring in one of the indexed
+                    // text columns or that heading+path are pure ASCII.
+                    clauses.push(format!(
+                        "NOT (c.id IN (SELECT rowid FROM fts WHERE fts MATCH ?{p_fts}) \
+                         AND {META_BREADCRUMB_ASCII_SQL} \
+                         AND (INSTR(c.text, ?{p_raw}) > 0 \
+                              OR INSTR(COALESCE(c.heading, ''), ?{p_raw}) > 0 \
+                              OR INSTR(COALESCE(d.title, ''), ?{p_raw}) > 0 \
+                              OR INSTR(c.path, ?{p_raw}) > 0 \
+                              OR (length(COALESCE(c.heading, '')) = octet_length(COALESCE(c.heading, '')) \
+                                  AND length(c.path) = octet_length(c.path))))"
+                    ));
+                } else {
+                    clauses.push(format!(
+                        "NOT (c.id IN (SELECT rowid FROM fts WHERE fts MATCH ?{p_fts}) \
+                         AND {META_BREADCRUMB_ASCII_SQL})"
+                    ));
+                }
+            }
+            if !excl.ascii_words.is_empty() {
+                args.push(Value::Text(DIACRITIC_OR_FULLWIDTH_GLOB.to_string()));
+                let p_glob = args.len();
+                let no_diacritics = format!(
+                    "NOT (c.path GLOB ?{p_glob} \
+                     OR COALESCE(d.title, '') GLOB ?{p_glob} \
+                     OR COALESCE(c.heading, '') GLOB ?{p_glob} \
+                     OR c.text GLOB ?{p_glob} \
+                     OR c.meta_json GLOB ?{p_glob})"
+                );
+                for (fts_phrase, lower) in &excl.ascii_words {
+                    args.push(Value::Text(fts_phrase.clone()));
+                    let p_fts = args.len();
+                    args.push(Value::Text(lower.clone()));
+                    let p_low = args.len();
+                    clauses.push(format!(
+                        "NOT (c.id IN (SELECT rowid FROM fts WHERE fts MATCH ?{p_fts}) \
+                         AND {META_BREADCRUMB_ASCII_SQL} \
+                         AND INSTR(lower(COALESCE(json_extract(c.meta_json, '$.date'), '')), ?{p_low}) = 0 \
+                         AND INSTR(lower(COALESCE(json_extract(c.meta_json, '$.status'), '')), ?{p_low}) = 0 \
+                         AND INSTR(lower(COALESCE(json_extract(c.meta_json, '$.confidence'), '')), ?{p_low}) = 0 \
+                         AND INSTR(lower(COALESCE(json_extract(c.meta_json, '$.source_type'), '')), ?{p_low}) = 0 \
+                         AND NOT EXISTS (SELECT 1 FROM json_each(c.meta_json, '$.extra') e \
+                             WHERE json_extract(e.value, '$[0]') = 'type' \
+                               AND INSTR(lower(COALESCE(json_extract(e.value, '$[1]'), '')), ?{p_low}) > 0) \
+                         AND {no_diacritics})"
+                    ));
+                }
+            }
+        }
+        let docs_join = if excl.is_some() { " LEFT JOIN docs d ON d.path = c.path" } else { "" };
         sql.push_str(&format!(
-            " AND rowid IN (SELECT v.rowid FROM chunks c JOIN vectors v ON v.chunk_id = c.chunk_id
-                             WHERE ({}))",
-            filter.sql_at(2)
+            " AND rowid IN (SELECT v.rowid FROM chunks c JOIN vectors v ON v.chunk_id = c.chunk_id{docs_join} WHERE {})",
+            clauses.join(" AND ")
         ));
     }
     sql.push_str(" ORDER BY distance ASC");
-    let args = [Value::Blob(f32_blob(query)), Value::Integer(k.max(1) as i64)];
-    let args = args.iter().chain(filter.into_iter().flat_map(|f| &f.args));
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| {
+    let rows = stmt.query_map(rusqlite::params_from_iter(args.iter()), |r| {
         Ok((r.get::<_, i64>(0)?, r.get::<_, f32>(1)?))
     })?;
     let mut out = Vec::new();

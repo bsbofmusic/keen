@@ -316,7 +316,7 @@ impl QuotedClauses {
 }
 
 fn cjk_char(ch: char) -> bool {
-    !ch.is_ascii() && crate::tokenize::has_cjk(ch.encode_utf8(&mut [0; 4]))
+    crate::tokenize::is_cjk_char(ch)
 }
 
 /// Keep punctuation, fold case, and allow whitespace runs to wrap. Whitespace
@@ -556,6 +556,47 @@ mod tests {
     fn snippet_query_keeps_the_phrase_terms() {
         let o = Operators::parse(r#"a "b c" d"#).unwrap();
         assert_eq!(o.snippet_query(), "a d b c");
+    }
+
+    #[test]
+    fn abbreviation_words_respect_operator_boundaries() {
+        // A whole-token exclusion must reject `HTTPServer` only as a token, not
+        // as a substring of a larger identifier.
+        let o = Operators::parse("-HTTPServer 日志").unwrap();
+        assert_eq!(o.text, "日志");
+        assert_eq!(o.excluded, ["httpserver"]);
+        assert!(!o.accepts("这里是 HTTPServer 的错误"));
+        assert!(o.accepts("这里是 http server 的错误"));
+
+        // A quoted phrase must anchor on the identifier boundary.
+        let o = Operators::parse(r#""HTTPServer" 配置"#).unwrap();
+        assert_eq!(o.phrases, ["HTTPServer"]);
+        assert!(o.accepts("把 HTTPServer 配置好"));
+        assert!(!o.accepts("把 MyHTTPServerX 配置好"));
+
+        // Excluding a quoted abbreviation phrase works the same way.
+        let o = Operators::parse(r#"部署 -"HTTPServer""#).unwrap();
+        assert_eq!(o.excluded_phrases, ["HTTPServer"]);
+        assert!(!o.accepts("部署 HTTPServer 指南"));
+        assert!(o.accepts("部署 http server 指南"));
+    }
+
+    #[test]
+    fn extended_ideographs_word_boundaries_and_exclusions() {
+        // Supplementary-plane ideographs are CJK-like: they are not word
+        // characters, so a whole-token exclusion still recognizes them and a
+        // quoted phrase matches them as part of the normalized stream.
+        let o = Operators::parse("-𠀀 正文").unwrap();
+        assert_eq!(o.text, "正文");
+        assert_eq!(o.excluded, ["𠀀"]);
+        assert!(!o.accepts("正文里出现了 𠀀 这个字"));
+        assert!(o.accepts("正文里没有那个字"));
+
+        // A quoted phrase over the supplementary plane must be present as-is.
+        let o = Operators::parse(r#""𠀀𠀁" 文本"#).unwrap();
+        assert_eq!(o.phrases, ["𠀀𠀁"]);
+        assert!(o.accepts("这段文本含𠀀𠀁相连"));
+        assert!(!o.accepts("这段文本只有𠀀单独出现"));
     }
 
     #[test]

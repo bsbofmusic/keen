@@ -19,8 +19,22 @@ pub fn build(text: &str, terms: &[String]) -> String {
     if text.is_empty() {
         return String::new();
     }
-    let lower = text.to_lowercase();
-    let total = lower.chars().count();
+    // One pass builds the lowercase haystack *and* the tables that map a byte
+    // offset in it back to an original char index. `to_lowercase` can expand one
+    // char into several (`İ` -> `i` + combining dot), so the two indices diverge
+    // and only an explicit mapping keeps the slice boundaries exact.
+    let mut orig_starts: Vec<usize> = Vec::with_capacity(text.len());
+    let mut lower = String::with_capacity(text.len());
+    let mut lower_to_orig: Vec<usize> = Vec::with_capacity(text.len());
+    for (ci, (byte, ch)) in text.char_indices().enumerate() {
+        orig_starts.push(byte);
+        for lc in ch.to_lowercase() {
+            lower.push(lc);
+            lower_to_orig.resize(lower.len(), ci);
+        }
+    }
+    orig_starts.push(text.len()); // sentinel: start of the end == one past the last char
+    let total = orig_starts.len() - 1;
 
     let mut windows: Vec<(usize, usize)> = Vec::new();
     for term in terms {
@@ -29,15 +43,17 @@ pub fn build(text: &str, terms: &[String]) -> String {
             continue;
         }
         if let Some(pos) = lower.find(&t) {
-            let char_pos = lower[..pos].chars().count();
-            let start = char_pos.saturating_sub(CONTEXT_BEFORE);
-            let end = (char_pos + t.chars().count() + CONTEXT_AFTER).min(total);
+            let match_start = lower_to_orig[pos];
+            let match_end = lower_to_orig[pos + t.len() - 1] + 1;
+            let start = match_start.saturating_sub(CONTEXT_BEFORE);
+            let end = (match_end + CONTEXT_AFTER).min(total);
             windows.push((start, end));
         }
     }
 
     if windows.is_empty() {
-        return clean(&text.chars().take(FALLBACK_CHARS).collect::<String>());
+        let end = FALLBACK_CHARS.min(total);
+        return clean(&text[..orig_starts[end]]);
     }
 
     windows.sort_by_key(|(s, _)| *s);
@@ -55,7 +71,7 @@ pub fn build(text: &str, terms: &[String]) -> String {
     merged
         .into_iter()
         .take(MAX_WINDOWS)
-        .map(|(s, e)| clean(&text.chars().skip(s).take(e.saturating_sub(s)).collect::<String>()))
+        .map(|(s, e)| clean(&text[orig_starts[s]..orig_starts[e]]))
         .filter(|p| !p.is_empty())
         .collect::<Vec<_>>()
         .join(" … ")
@@ -76,7 +92,7 @@ pub fn terms(query: &str) -> Vec<String> {
         // For CJK segments also look for individual characters so that a
         // partially-matching chunk still produces a useful window.
         for ch in seg.chars() {
-            if is_cjk(ch) {
+            if crate::tokenize::is_cjk_char(ch) {
                 out.push(ch.to_string());
             }
         }
@@ -84,12 +100,6 @@ pub fn terms(query: &str) -> Vec<String> {
     out.sort();
     out.dedup();
     out
-}
-
-fn is_cjk(c: char) -> bool {
-    matches!(c as u32,
-        0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff
-        | 0x3040..=0x30ff | 0xac00..=0xd7af)
 }
 
 #[cfg(test)]
@@ -123,5 +133,41 @@ mod tests {
         assert!(t.contains(&"现金流".to_string()));
         assert!(t.contains(&"现".to_string()));
         assert!(t.contains(&"keen".to_string()));
+    }
+
+    #[test]
+    fn expanding_lowercase_does_not_break_byte_slicing() {
+        // `İ` lowercases to two chars (`i` + U+0307), so a naive char/byte
+        // conversion lands inside a character and the slice panics. The window
+        // must still be found and must be valid UTF-8.
+        let text = format!("{}{}{}", "İ".repeat(80), " markerunicode ", "x".repeat(100));
+        let s = build(&text, &terms("markerunicode"));
+        assert!(s.contains("markerunicode"), "snippet lost the match: {s}");
+    }
+
+    #[test]
+    fn repeated_expansion_and_combining_marks_do_not_panic() {
+        // Multiple expanding chars plus a combining sequence; matching either
+        // the whole run or a character inside it must stay on char boundaries.
+        let text = format!("{}{}{}", "İ".repeat(200), "e\u{0301}x".repeat(50), "tail");
+        let _ = build(&text, &terms("İİİİ"));
+        let s = build(&text, &terms("x"));
+        assert!(s.contains('x'), "{s}");
+        // Match the expanded character itself: search term `i` hits `İ`.
+        let text2 = format!("{}needle{}", "İ".repeat(90), "y".repeat(20));
+        let s2 = build(&text2, &terms("i"));
+        assert!(!s2.is_empty(), "an expanded `İ` must yield a window, not empty");
+    }
+
+    #[test]
+    fn pure_chinese_and_extended_ideographs_round_trip() {
+        let text = format!("{}{}{}", "前文".repeat(40), "现金流", "后文".repeat(40));
+        let s = build(&text, &terms("现金流"));
+        assert!(s.contains("现金流"), "{s}");
+
+        // Supplementary-plane ideographs are valid chars, not a byte hazard.
+        let ext = format!("{}{}{}", "字".repeat(50), "𠀀𠀁𠀂", "文".repeat(50));
+        let s = build(&ext, &terms("𠀀"));
+        assert!(s.contains('𠀀'), "{s}");
     }
 }

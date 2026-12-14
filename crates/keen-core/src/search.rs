@@ -19,7 +19,7 @@
 
 use crate::config::Config;
 use crate::filter;
-use crate::fuse::{self, RrfInput};
+use crate::fuse;
 use crate::lexical;
 use crate::model::{Hit, Routing, SearchResponse};
 use crate::prune::{prune, PruneOptions};
@@ -645,6 +645,7 @@ impl<'a> Engine<'a> {
         // searched collection actually answered from its vector arm.
         let alpha: f32;
         let mut any_vector_evidence = false;
+        let mut any_has_vectors = false;
         let mut vectorless: Vec<String> = Vec::new();
         let mut alpha_note: Option<String> = None;
         let mut open_conns: Vec<Option<rusqlite::Connection>> = Vec::with_capacity(prep.names.len());
@@ -658,8 +659,11 @@ impl<'a> Engine<'a> {
             if slot.vectorless {
                 vectorless.push(name.clone());
             }
+            if slot.has_vectors {
+                any_has_vectors = true;
+            }
             for (cid, b) in slot.proximity {
-                cands.proximity.insert(cid, b);
+                cands.proximity.insert((name.clone(), cid), b);
             }
             if let Some(hits) = slot.lex_hits {
                 cands.record_lexical_hits_from_slot(
@@ -684,23 +688,21 @@ impl<'a> Engine<'a> {
             }
             for (rank, row) in slot.vec_rows.into_iter().enumerate() {
                 let VectorRow { chunk_id: cid, path, line_start, line_end, distance } = row;
-                cands.chunk_vec_capable.insert(cid.clone(), slot.has_vectors);
-                if let Some(d) = slot.dates.get(&cid) {
-                    cands
-                        .chunk_date
-                        .entry(cid.clone())
-                        .or_insert_with(|| d.clone());
+                let key = (name.clone(), cid);
+                cands.chunk_vec_capable.insert(key.clone(), slot.has_vectors);
+                if let Some(d) = slot.dates.get(&key.1) {
+                    cands.chunk_date.entry(key.clone()).or_insert_with(|| d.clone());
                 }
-                cands.chunk_identity.entry(cid.clone()).or_insert_with(|| ChunkIdentity {
+                cands.chunk_identity.entry(key.clone()).or_insert_with(|| ChunkIdentity {
                     key: (name.clone(), path),
                     line_start,
                     line_end,
                 });
-                cands.combined.vector.push((cid.clone(), rank + 1));
-                cands.vec_sim.insert(cid.clone(), vector::distance_to_sim(distance));
+                cands.combined.vector.push((key.clone(), rank + 1));
+                cands.vec_sim.insert(key.clone(), vector::distance_to_sim(distance));
                 cands
                     .chunk_half_life
-                    .entry(cid)
+                    .entry(key)
                     .or_insert(collection.recency_half_life_days);
             }
             for (p, b) in slot.backlinks {
@@ -717,17 +719,22 @@ impl<'a> Engine<'a> {
         // vector arm, and `alpha * 0.0` is indistinguishable from "semantic
         // ranking found nothing". Collapse to pure BM25 and say so, instead of
         // advertising an alpha the run never used.
-        match (prep.intent.alpha(), query_vec.is_some()) {
-            (Some(a), true) if any_vector_evidence => alpha = a,
-            (Some(_), true) => {
+        let intent_alpha = prep.intent.weight();
+        if query_vec.is_some() {
+            if any_vector_evidence {
+                alpha = intent_alpha;
+            } else {
                 alpha = 0.0;
-                alpha_note = Some(format!("alpha_zero:no_vectors_in:{}", prep.names.join(",")));
+                alpha_note = Some(if any_has_vectors {
+                    format!("alpha_zero:no_vector_matches_in:{}", prep.names.join(","))
+                } else {
+                    format!("alpha_zero:no_vectors_in:{}", prep.names.join(","))
+                });
             }
-            _ => {
-                alpha = 0.0;
-                if query_vec.is_none() && prep.intent.alpha().unwrap_or(0.0) > 0.0 {
-                    alpha_note = Some("alpha_zero:no_provider".into());
-                }
+        } else {
+            alpha = 0.0;
+            if intent_alpha > 0.0 {
+                alpha_note = Some("alpha_zero:no_provider".into());
             }
         }
         // Mixed request: state it once, so a low score on a lexical-only
@@ -765,7 +772,7 @@ impl<'a> Engine<'a> {
             .combined
             .vector
             .iter()
-            .filter_map(|(cid, _)| cands.vec_sim.get(cid).copied())
+            .filter_map(|(key, _)| cands.vec_sim.get(key).copied())
             .fold(None::<f32>, |acc, v| match acc {
                 Some(prev) if prev >= v => Some(prev),
                 _ => Some(v),
@@ -805,7 +812,7 @@ impl<'a> Engine<'a> {
             // was built without embeddings, not that nothing is relevant.
             trace.notes.push(format!("vector_sparse:{} hits", cands.combined.vector.len()));
         }
-        let fused = fuse::rrf(&cands.combined);
+        let fused = fuse::rrf_keyed(&cands.combined);
         trace.routing.candidates = fused.len();
         if fused.is_empty() {
             trace.notes.push("no_candidates".into());
@@ -816,19 +823,19 @@ impl<'a> Engine<'a> {
         let now_secs = chrono::Utc::now().timestamp();
         let mut scored: Vec<Hit> = Vec::with_capacity(fused.len());
         for cand in &fused {
-            let bm = *cands.bm25_norm.get(&cand.chunk_id).unwrap_or(&0.0);
-            let vs = *cands.vec_sim.get(&cand.chunk_id).unwrap_or(&0.0);
-            let raw = *cands.bm25_raw.get(&cand.chunk_id).unwrap_or(&0.0);
-            let bdate = cands.chunk_date.get(&cand.chunk_id);
+            let bm = *cands.bm25_norm.get(&cand.key).unwrap_or(&0.0);
+            let vs = *cands.vec_sim.get(&cand.key).unwrap_or(&0.0);
+            let raw = *cands.bm25_raw.get(&cand.key).unwrap_or(&0.0);
+            let bdate = cands.chunk_date.get(&cand.key);
             let recency = fuse::recency_bonus(
                 bdate.map(|d| d.secs).unwrap_or(0),
                 now_secs,
-                *cands.chunk_half_life.get(&cand.chunk_id).unwrap_or(&None),
+                *cands.chunk_half_life.get(&cand.key).unwrap_or(&None),
             );
-            let prox = *cands.proximity.get(&cand.chunk_id).unwrap_or(&0.0);
+            let prox = *cands.proximity.get(&cand.key).unwrap_or(&0.0);
             // Identity is recorded by the arm that produced the chunk; a fused
             // id without it is a bug, so skip rather than emit an anonymous hit.
-            let Some(id) = cands.chunk_identity.get(&cand.chunk_id) else {
+            let Some(id) = cands.chunk_identity.get(&cand.key) else {
                 continue;
             };
             // Total bonus ceiling (`MAX_BONUS = 0.25`) accommodates recency
@@ -842,7 +849,7 @@ impl<'a> Engine<'a> {
                 .unwrap_or(0.0);
             let bonus = fuse::clamp_bonus(recency + prox + backlink);
             let cand_alpha =
-                if alpha > 0.0 && *cands.chunk_vec_capable.get(&cand.chunk_id).unwrap_or(&false) {
+                if alpha > 0.0 && *cands.chunk_vec_capable.get(&cand.key).unwrap_or(&false) {
                     alpha
                 } else {
                     0.0
@@ -859,7 +866,7 @@ impl<'a> Engine<'a> {
             bd.recency_date_source = bdate.map(|d| d.source.as_str().to_string());
             bd.recency_date = bdate.map(|d| d.text.clone());
             scored.push(Hit {
-                chunk_id: cand.chunk_id.clone(),
+                chunk_id: cand.key.1.clone(),
                 collection: id.key.0.clone(),
                 path: id.key.1.clone(),
                 title: None,
@@ -893,9 +900,8 @@ impl<'a> Engine<'a> {
     ) {
         // Margin bypass before spending an API call.
         let mb = &self.cfg.reranker.margin_bypass;
-        let scores: Vec<f32> = scored.iter().map(|h| h.score).collect();
-        let bypass = if prep.sw.margin_bypass {
-            fuse::margin_bypass(&scores, true, mb.margin, mb.floor)
+        let bypass = if prep.sw.margin_bypass && scored.len() >= 2 {
+            fuse::margin_bypass(&[scored[0].score, scored[1].score], true, mb.margin, mb.floor)
         } else {
             None
         };
@@ -923,7 +929,11 @@ impl<'a> Engine<'a> {
                         trace.hydrate_elapsed += t_h.elapsed();
                         let docs: Vec<String> = scored[..pool]
                             .iter()
-                            .map(|h| hydrated_text.remove(&h.chunk_id).unwrap_or_default())
+                            .map(|h| {
+                                hydrated_text
+                                    .remove(&(h.collection.clone(), h.chunk_id.clone()))
+                                    .unwrap_or_default()
+                            })
                             .collect();
                         let query_cap = std::time::Duration::from_secs(
                             self.cfg.provider.query_timeout_secs.max(1),
@@ -1015,7 +1025,7 @@ impl<'a> Engine<'a> {
             Self::hydrate_by_ids(&prep.names, &recalled.open_conns, &pruned, &prep.snippet_query, context);
         trace.hydrate_elapsed += t_h.elapsed();
         for h in pruned.iter_mut() {
-            if let Some(full) = hydrated.remove(&h.chunk_id) {
+            if let Some(full) = hydrated.remove(&(h.collection.clone(), h.chunk_id.clone())) {
                 h.title = full.title;
                 h.heading = full.heading;
                 h.snippet = full.snippet;
@@ -1180,7 +1190,7 @@ impl<'a> Engine<'a> {
         names: &[String],
         open_conns: &[Option<rusqlite::Connection>],
         hits: &[Hit],
-    ) -> HashMap<String, String> {
+    ) -> HashMap<ChunkKey, String> {
         let mut out = HashMap::new();
         for (idx, coll_ids) in Self::group_ids_by_collection(names, hits).into_iter().enumerate() {
             if coll_ids.is_empty() {
@@ -1195,7 +1205,7 @@ impl<'a> Engine<'a> {
             };
             for id in coll_ids {
                 if let Ok(t) = stmt.query_row([id.as_str()], |r| r.get::<_, String>(0)) {
-                    out.insert(id, t);
+                    out.insert((names[idx].clone(), id), t);
                 }
             }
         }
@@ -1210,7 +1220,7 @@ impl<'a> Engine<'a> {
         hits: &[Hit],
         query: &str,
         context: usize,
-    ) -> HashMap<String, Hit> {
+    ) -> HashMap<ChunkKey, Hit> {
         let mut out = HashMap::new();
         for (idx, coll_ids) in Self::group_ids_by_collection(names, hits).iter().enumerate() {
             if coll_ids.is_empty() {
@@ -1222,7 +1232,7 @@ impl<'a> Engine<'a> {
             let Ok(m) = lexical::hydrate(conn, coll_ids, query, context) else {
                 continue;
             };
-            out.extend(m);
+            out.extend(m.into_iter().map(|(k, v)| ((names[idx].clone(), k), v)));
         }
         out
     }
@@ -1384,6 +1394,7 @@ impl<'a> Engine<'a> {
                 } else {
                     OPERATOR_KNN_K
                 };
+                let pushdown = vector::pushdown_bare_exclusions(&ctx.ops.excluded, ctx.tok_opts);
                 let vec_result = vector::knn_with_filter(
                     &conn,
                     qv,
@@ -1391,10 +1402,21 @@ impl<'a> Engine<'a> {
                     &collection.quantization,
                     k,
                     ctx.filter_sql,
+                    (!pushdown.is_empty()).then_some(&pushdown),
                 )
-                .and_then(|rows| resolve_vector_rows(&conn, rows, ctx.ops, ctx.tok_opts, ARM_K));
+                .and_then(|raw_rows| {
+                    let raw_count = raw_rows.len();
+                    resolve_vector_rows(&conn, raw_rows, ctx.ops, ctx.tok_opts, ARM_K)
+                        .map(|rows| (raw_count, rows))
+                });
                 match vec_result {
-                    Ok(rows) => {
+                    Ok((raw_count, rows)) => {
+                        if !ctx.ops.is_plain() && raw_count == k && rows.len() < ARM_K {
+                            slot.notes.push(format!(
+                                "vector_operator_window_exhausted:{name}:scanned={raw_count},kept={}",
+                                rows.len()
+                            ));
+                        }
                         if !rows.is_empty() {
                             slot.any_vector_evidence = true;
                         }
@@ -1658,25 +1680,30 @@ struct ChunkIdentity {
     line_end: usize,
 }
 
+/// A chunk's identity across collections: `(collection, chunk_id)`. The same
+/// `chunk_id` exists in two collections whenever two vaults hold an identical
+/// file, so every accumulator is keyed by the pair, never by `chunk_id` alone.
+type ChunkKey = (String, String);
+
 /// Per-search candidate accumulators shared across the lexical, hint, and
 /// vector arms of [`Engine::search_inner`].
 #[derive(Default)]
 struct CandidatePool {
-    combined: RrfInput,
-    bm25_norm: HashMap<String, f32>,
-    bm25_raw: HashMap<String, f32>,
-    vec_sim: HashMap<String, f32>,
+    combined: fuse::KeyedRrfInput<ChunkKey>,
+    bm25_norm: HashMap<ChunkKey, f32>,
+    bm25_raw: HashMap<ChunkKey, f32>,
+    vec_sim: HashMap<ChunkKey, f32>,
     // Business date per chunk, resolved from frontmatter/path and only
     // finally from mtime. A bulk re-clean (`.wxclean`) rewrites old files
     // with a fresh mtime, so using mtime directly would make a 2022 chat
     // and a 2026 chat tie on recency.
-    chunk_date: HashMap<String, crate::dates::BusinessDate>,
-    proximity: HashMap<String, f32>,
-    chunk_half_life: HashMap<String, Option<f32>>,
+    chunk_date: HashMap<ChunkKey, crate::dates::BusinessDate>,
+    proximity: HashMap<ChunkKey, f32>,
+    chunk_half_life: HashMap<ChunkKey, Option<f32>>,
     // Bounded graph bonus per (collection, path). Keyed by path because the
     // graph is per-file, and reported per hit through `backlink_boost`.
     chunk_backlink: HashMap<(String, String), f32>,
-    chunk_identity: HashMap<String, ChunkIdentity>,
+    chunk_identity: HashMap<ChunkKey, ChunkIdentity>,
     // Whether the candidate's own collection can answer from a vector arm.
     //
     // A single run-level alpha applies one weight to hits from collections
@@ -1686,7 +1713,7 @@ struct CandidatePool {
     // another collection in the same request happens to be embedded. The
     // weight a candidate is scored with must describe the arm that produced
     // it, so it is tracked per candidate and reported per hit.
-    chunk_vec_capable: HashMap<String, bool>,
+    chunk_vec_capable: HashMap<ChunkKey, bool>,
 }
 
 impl CandidatePool {
@@ -1705,31 +1732,29 @@ impl CandidatePool {
         dates: &HashMap<String, crate::dates::BusinessDate>,
     ) {
         for h in hits {
-            self.chunk_vec_capable.insert(h.chunk_id.clone(), has_vectors);
+            let key = (collection.name.clone(), h.chunk_id.clone());
+            self.chunk_vec_capable.insert(key.clone(), has_vectors);
             self.chunk_identity
-                .entry(h.chunk_id.clone())
+                .entry(key.clone())
                 .or_insert_with(|| ChunkIdentity {
                     key: (collection.name.clone(), h.path),
                     line_start: h.line_start,
                     line_end: h.line_end,
                 });
-            self.combined.keyword.push((h.chunk_id.clone(), h.rank));
+            self.combined.keyword.push((key.clone(), h.rank));
             if let Some(factor) = damping {
                 let damped = h.bm25_norm * factor;
-                let e = self.bm25_norm.entry(h.chunk_id.clone()).or_insert(0.0);
+                let e = self.bm25_norm.entry(key.clone()).or_insert(0.0);
                 *e = e.max(damped);
-                self.bm25_raw.entry(h.chunk_id.clone()).or_insert(h.bm25_raw);
+                self.bm25_raw.entry(key.clone()).or_insert(h.bm25_raw);
             } else {
-                self.bm25_norm.insert(h.chunk_id.clone(), h.bm25_norm);
-                self.bm25_raw.insert(h.chunk_id.clone(), h.bm25_raw);
+                self.bm25_norm.insert(key.clone(), h.bm25_norm);
+                self.bm25_raw.insert(key.clone(), h.bm25_raw);
             }
             if let Some(d) = dates.get(&h.chunk_id) {
-                self.chunk_date
-                    .entry(h.chunk_id.clone())
-                    .or_insert_with(|| d.clone());
+                self.chunk_date.entry(key.clone()).or_insert_with(|| d.clone());
             }
-            self.chunk_half_life
-                .insert(h.chunk_id, collection.recency_half_life_days);
+            self.chunk_half_life.insert(key, collection.recency_half_life_days);
         }
     }
 }
@@ -3753,5 +3778,173 @@ include_by_default = true
         );
         let payload = res.expect_err("worker panic must propagate out of run_work_stealing");
         std::panic::resume_unwind(payload);
+    }
+}
+
+#[cfg(test)]
+mod cross_collection_identity {
+    use super::*;
+    use crate::chunk::ChunkOptions;
+    use crate::scan::ScanOptions;
+    use crate::writer::{index_collection, IndexMode, IndexPlan};
+    use std::fs;
+
+    /// The body (frontmatter stripped) is byte-identical across both vaults, so
+    /// `same.md` produces exactly the same `chunk_id` in `alpha` and `beta`. Only
+    /// the YAML title and the surrounding corpus differ.
+    const BODY: &str = "zebra matters for retrieval quality\n";
+
+    fn build(name: &str) -> (std::path::PathBuf, Config) {
+        let root = std::env::temp_dir().join(format!("keen-cross-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        for coll in ["alpha", "beta"] {
+            fs::create_dir_all(vault.join(coll)).unwrap();
+        }
+        fs::write(
+            vault.join("alpha/same.md"),
+            format!("---\ntitle: Alpha Doc\n---\n{BODY}"),
+        )
+        .unwrap();
+        fs::write(
+            vault.join("beta/same.md"),
+            format!("---\ntitle: Beta Doc\n---\n{BODY}"),
+        )
+        .unwrap();
+        // `beta`'s extra fillers only hold other words, so they change the
+        // collection's IDF and average length without ever matching `zebra`.
+        for i in 0..30 {
+            fs::write(
+                vault.join("beta").join(format!("filler_{i}.md")),
+                format!("padding {i}\n"),
+            )
+            .unwrap();
+        }
+
+        let idx = root.join("state");
+        fs::create_dir_all(idx.join("collections")).unwrap();
+        for coll in ["alpha", "beta"] {
+            index_collection(
+                &IndexPlan {
+                    vault_root: &vault.join(coll),
+                    db_path: &idx.join(format!("collections/{coll}.sqlite")),
+                    collection: coll,
+                    scan: ScanOptions::default(),
+                    chunk: ChunkOptions::default(),
+                    dims: 8,
+                    quant: "int8",
+                    provider_id: "none",
+                    model_id: "",
+                    embed: None,
+                },
+                IndexMode::Manual,
+            )
+            .unwrap();
+        }
+
+        let mut cfg: Config = toml::from_str(&format!(
+            r#"
+[provider]
+kind = "none"
+
+[[collections]]
+name = "alpha"
+path = {a}
+include_by_default = true
+
+[[collections]]
+name = "beta"
+path = {b}
+include_by_default = true
+"#,
+            a = serde_json::json!(vault.join("alpha")),
+            b = serde_json::json!(vault.join("beta")),
+        ))
+        .unwrap();
+        // The test compares exact scores, so nothing may silently trim the tail.
+        cfg.search.full_blood = false;
+        cfg.search.autocut_enabled = false;
+        (idx, cfg)
+    }
+
+    fn query(e: &Engine, collections: &[&str], hints: &[&str]) -> crate::model::SearchResponse {
+        e.search(&SearchRequest {
+            query: "zebra",
+            collections: collections.iter().map(|s| s.to_string()).collect(),
+            limit: 10,
+            min_score: 0.0,
+            filter: None,
+            context_chunks: 0,
+            rerank: Some(false),
+            explain: true,
+            lex_hints: hints.iter().map(|s| s.to_string()).collect(),
+            mode: Default::default(),
+            full_blood: None,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn cross_collection_identical_chunk_ids_keep_distinct_scores_and_titles() {
+        let (idx, cfg) = build("identical");
+        let e = Engine::new(&cfg, idx);
+
+        // Single-collection baselines. `beta` carries 30 extra documents, so its
+        // IDF differs and the identical chunk must score differently there.
+        let alpha = query(&e, &["alpha"], &[]);
+        let beta = query(&e, &["beta"], &[]);
+        assert_eq!(alpha.hits.len(), 1, "alpha notes={:?}", alpha.notes);
+        assert_eq!(beta.hits.len(), 1, "beta notes={:?}", beta.notes);
+        let score_a = alpha.hits[0].score;
+        let score_b = beta.hits[0].score;
+        assert_ne!(score_a, score_b, "different corpora must yield different BM25 scores");
+        assert_eq!(alpha.hits[0].title.as_deref(), Some("Alpha Doc"));
+        assert_eq!(beta.hits[0].title.as_deref(), Some("Beta Doc"));
+
+        // Merged in either order, with and without an extra lexical hint: two
+        // hits, each keeping its own title and its own single-collection score.
+        for order in [["alpha", "beta"], ["beta", "alpha"]] {
+            for hints in [Vec::<&str>::new(), vec!["zebra"]] {
+                let r = query(&e, &order, &hints);
+                assert_eq!(
+                    r.hits.len(),
+                    2,
+                    "order={order:?} hints={hints:?} notes={:?}",
+                    r.notes
+                );
+                let a = r
+                    .hits
+                    .iter()
+                    .find(|h| h.collection == "alpha")
+                    .expect("alpha hit");
+                let b = r
+                    .hits
+                    .iter()
+                    .find(|h| h.collection == "beta")
+                    .expect("beta hit");
+                assert_eq!(
+                    a.title.as_deref(),
+                    Some("Alpha Doc"),
+                    "order={order:?} hints={hints:?}"
+                );
+                assert_eq!(
+                    b.title.as_deref(),
+                    Some("Beta Doc"),
+                    "order={order:?} hints={hints:?}"
+                );
+                assert!(
+                    (a.score - score_a).abs() < 1e-5,
+                    "alpha score drifted: {} vs {} order={order:?} hints={hints:?}",
+                    a.score,
+                    score_a
+                );
+                assert!(
+                    (b.score - score_b).abs() < 1e-5,
+                    "beta score drifted: {} vs {} order={order:?} hints={hints:?}",
+                    b.score,
+                    score_b
+                );
+            }
+        }
     }
 }

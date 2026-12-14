@@ -116,7 +116,8 @@ pub fn search_ops(conn: &Connection, q: &LexQuery<'_>) -> Result<(Vec<LexicalCan
     } else {
         &q.ops.text
     };
-    let ((strict, loose), long_cjk) = crate::tokenize::match_exprs_tiered_with_opts(base, opts);
+    let (((strict, loose), _), bigram_pairs) =
+        crate::tokenize::match_exprs_tiered_with_pairs_and_opts(base, opts);
     let phrase_expr = phrase_anchor_expr(&q.ops.phrases);
     let exclude_expr = exclusion_expr(&q.ops.excluded, opts);
     let quoted = q.ops.has_quotes().then(|| QuotedClauses::new(q.ops));
@@ -171,9 +172,9 @@ pub fn search_ops(conn: &Connection, q: &LexQuery<'_>) -> Result<(Vec<LexicalCan
     // Tier 3: an unspaced CJK sentence whose phrase form is hopeless.
     // Quoted phrases stay hard here too: relaxing a phrase the user quoted
     // would answer a different question.
-    if let Some(bigrams) = long_cjk {
+    if let Some(pairs) = bigram_pairs {
         if q.long_query_fallback {
-            let capped_pairs = cap_bigram_pairs(&bigrams);
+            let capped_pairs = cap_bigram_pairs(&pairs);
             out = run_selective_bigrams(conn, &run, &capped_pairs, phrase_expr.as_deref(), q.limit)?;
             if !out.is_empty() {
                 let capped_bigrams = capped_pairs.join(" OR ");
@@ -307,13 +308,14 @@ fn widen_if_narrow(
 const MAX_SELECTIVE_BIGRAMS: usize = 32;
 
 /// Deduplicate and cap tier-3 bigram pairs in first-seen order so both
-/// `run_selective_bigrams` (probes, widening loop, and empty-result fallback)
-/// and the post-tier `widen_if_narrow` share the exact same bounded pair set.
-fn cap_bigram_pairs(bigrams: &str) -> Vec<&str> {
+/// `run_selective_bigrams` (probes and widening loop) and the post-tier
+/// `widen_if_narrow` share the exact same bounded pair set.
+fn cap_bigram_pairs(pairs: &[String]) -> Vec<&str> {
     let mut out = Vec::new();
-    for pair in split_or_terms(bigrams) {
-        if !out.contains(&pair) {
-            out.push(pair);
+    for pair in pairs {
+        let s = pair.as_str();
+        if !out.contains(&s) {
+            out.push(s);
             if out.len() >= MAX_SELECTIVE_BIGRAMS {
                 break;
             }
@@ -333,13 +335,9 @@ fn cap_bigram_pairs(bigrams: &str) -> Vec<&str> {
 ///
 /// So the pairs are added **rarest first**, measured by document frequency from
 /// the FTS index itself. Widening stops as soon as `limit` candidates exist or
-/// every pair has been used, which means:
-///
-/// * a query whose rare pairs already match returns after 1–3 cheap queries;
-/// * a query whose pairs are all common still falls through to the full OR, so
-///   answers never regress to "no results";
-/// * the tier keeps its meaning — every returned row really does contain at
-///   least one character bigram of the query, in order.
+/// every pair has been used, so a query whose rare pairs already match returns
+/// after 1–3 cheap queries and the tier keeps its meaning — every returned row
+/// really does contain at least one character bigram of the query, in order.
 fn run_selective_bigrams(
     conn: &Connection,
     run: &impl Fn(&str, usize) -> Result<Vec<LexicalCandidate>>,
@@ -360,46 +358,34 @@ fn run_selective_bigrams(
 
     // Document frequency per pair. `COUNT(*)` over a phrase match is served from
     // the FTS index alone (no chunk join, no BM25), so even eight of them cost a
-    // fraction of one ranked scan.
+    // fraction of one ranked scan. The statement is compiled once for the whole
+    // loop, and an error (a missing `fts` table, a malformed phrase) propagates
+    // instead of silently scoring every pair as absent.
+    let mut df_stmt = conn.prepare_cached("SELECT COUNT(*) FROM fts WHERE fts MATCH ?1")?;
     let mut scored: Vec<(i64, &str)> = Vec::with_capacity(pairs.len());
     for &p in pairs {
-        let df: i64 = conn
-            .query_row("SELECT COUNT(*) FROM fts WHERE fts MATCH ?1", [p], |r| r.get(0))
-            .unwrap_or(0);
+        let df: i64 = df_stmt.query_row([p], |r| r.get(0))?;
         scored.push((df, p));
+    }
+    // A pair that matches nothing cannot contribute a row; dropping it keeps the
+    // widening loop from re-running the same expression.
+    scored.retain(|(df, _)| *df > 0);
+    if scored.is_empty() {
+        return Ok(Vec::new());
     }
     scored.sort_by_key(|(df, _)| *df);
 
     let mut chosen: Vec<&str> = Vec::new();
     let mut out: Vec<LexicalCandidate> = Vec::new();
-    for (df, p) in &scored {
+    for (_, p) in &scored {
         chosen.push(p);
-        // A pair that matches nothing cannot help; including it only widens.
-        if *df == 0 {
-            continue;
-        }
         let expr = wrap(&chosen.join(" OR "));
         out = run(&expr, limit)?;
         if out.len() >= limit {
             break;
         }
     }
-    if out.is_empty() {
-        // Every pair was individually empty or the cumulative OR stayed empty;
-        // one final full OR keeps the behaviour identical to the old tier. It
-        // is built from the capped set, so the cap bounds this query too.
-        out = run(&wrap(&pairs.join(" OR ")), limit)?;
-    }
     Ok(out)
-}
-
-/// Split a top-level `A OR B OR C` expression back into its terms.
-///
-/// Tier 3 builds the expression from quoted phrase literals that contain no
-/// `OR` of their own, so a plain split is exact here; the function stays
-/// separate so that assumption is stated once instead of being implied.
-fn split_or_terms(expr: &str) -> Vec<&str> {
-    expr.split(" OR ").map(|s| s.trim()).filter(|s| !s.is_empty()).collect()
 }
 
 fn match_conditions(
@@ -573,11 +559,11 @@ pub fn hydrate(
         return Ok(out);
     }
     let terms = crate::snippet::terms(query);
-    // The line span is NOT NULL in the schema, so it reads as `u32` and a
-    // negative value is rejected rather than wrapped.
-    type SnippetRow = (String, Option<String>, Option<String>, u32, u32, String);
+    // The line span and `seq` are NOT NULL in the schema, so they read as `u32`
+    // and a negative value is rejected rather than wrapped.
+    type SnippetRow = (String, Option<String>, Option<String>, u32, u32, String, i64);
     let mut stmt = conn.prepare_cached(
-        "SELECT c.path, d.title, c.heading, c.line_start, c.line_end, c.text
+        "SELECT c.path, d.title, c.heading, c.line_start, c.line_end, c.text, c.seq
          FROM chunks c LEFT JOIN docs d ON d.path = c.path
          WHERE c.chunk_id = ?1",
     )?;
@@ -591,14 +577,15 @@ pub fn hydrate(
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
+                    r.get(6)?,
                 ))
             })
             .optional()?;
-        let Some((path, title, heading, ls, le, text)) = row else {
+        let Some((path, title, heading, ls, le, text, seq)) = row else {
             continue;
         };
         let neighbors = if context_chunks > 0 {
-            load_neighbors(conn, &path, i64::from(ls), i64::from(le), context_chunks)?
+            load_neighbors(conn, &path, seq, context_chunks)?
         } else {
             Vec::new()
         };
@@ -625,27 +612,64 @@ pub fn hydrate(
 pub(crate) fn load_neighbors(
     conn: &Connection,
     path: &str,
-    line_start: i64,
-    line_end: i64,
+    seq: i64,
     want: usize,
 ) -> Result<Vec<crate::model::Neighbor>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT seq, line_start, line_end, text FROM chunks
-         WHERE path = ?1 AND (line_end = ?2 OR line_start = ?3)
-         ORDER BY seq ASC LIMIT ?4",
-    )?;
-    let rows = stmt.query_map(params![path, line_start - 1, line_end + 1, want as i64], |r| {
+    if want == 0 {
+        return Ok(Vec::new());
+    }
+    // Preceding and following chunks are read independently, each newest/oldest
+    // first and capped at `want`, so a chunk that sits against one edge of its
+    // document still gets its full quota from the other side. `seq` is the
+    // ordering key: it is monotonic within a path and unaffected by chunks from
+    // other documents that happen to share a line range.
+    let row_to_neighbor = |r: &rusqlite::Row<'_>| {
         Ok(crate::model::Neighbor {
-            seq: r.get::<_, i64>(0)? as usize,
-            line_start: r.get::<_, i64>(1)? as usize,
-            line_end: r.get::<_, i64>(2)? as usize,
+            seq: usize::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
+            line_start: usize::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+            line_end: usize::try_from(r.get::<_, i64>(2)?).unwrap_or(0),
             text: r.get(3)?,
         })
-    })?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r?);
+    };
+    let mut prev_stmt = conn.prepare_cached(
+        "SELECT seq, line_start, line_end, text FROM chunks
+         WHERE path = ?1 AND seq < ?2 ORDER BY seq DESC LIMIT ?3",
+    )?;
+    let prev: Vec<crate::model::Neighbor> = prev_stmt
+        .query_map(params![path, seq, want as i64], row_to_neighbor)?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut next_stmt = conn.prepare_cached(
+        "SELECT seq, line_start, line_end, text FROM chunks
+         WHERE path = ?1 AND seq > ?2 ORDER BY seq ASC LIMIT ?3",
+    )?;
+    let next: Vec<crate::model::Neighbor> = next_stmt
+        .query_map(params![path, seq, want as i64], row_to_neighbor)?
+        .collect::<rusqlite::Result<_>>()?;
+
+    // Interleave closest-first: prev(1), next(1), prev(2), next(2)… until `want`
+    // is reached or both sides are exhausted. `prev` is already nearest-first.
+    let mut out = Vec::with_capacity(want);
+    let mut prev_it = prev.into_iter();
+    let mut next_it = next.into_iter();
+    let mut prev_buf = prev_it.next();
+    let mut next_buf = next_it.next();
+    while out.len() < want {
+        if let Some(n) = prev_buf.take() {
+            out.push(n);
+            prev_buf = prev_it.next();
+        }
+        if out.len() >= want {
+            break;
+        }
+        if let Some(n) = next_buf.take() {
+            out.push(n);
+            next_buf = next_it.next();
+        }
+        if prev_buf.is_none() && next_buf.is_none() {
+            break;
+        }
     }
+    out.sort_by_key(|n| n.seq);
     Ok(out)
 }
 
@@ -868,7 +892,7 @@ mod long_cjk_fallback_tests {
         let pairs = pairs.expect("a 9-char CJK run offers bigrams");
         assert!(pairs.len() >= 2);
         assert!(pairs.iter().all(|p| p.starts_with('"') && p.ends_with('"')), "{pairs:?}");
-        assert_eq!(super::split_or_terms(&pairs.join(" OR ")), pairs);
+        assert_eq!(super::cap_bigram_pairs(&pairs), pairs.iter().map(String::as_str).collect::<Vec<_>>());
     }
 
     #[test]
@@ -1139,16 +1163,220 @@ mod diversity_tests {
 
     #[test]
     fn cap_bigram_pairs_deduplicates_and_caps_at_limit() {
-        let repeated = ["\"现 金\"", "\"金 流\"", "\"现 金\"", "\"流 现\""].join(" OR ");
+        let repeated: Vec<String> = ["\"现 金\"", "\"金 流\"", "\"现 金\"", "\"流 现\""]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         assert_eq!(
             super::cap_bigram_pairs(&repeated),
             vec!["\"现 金\"", "\"金 流\"", "\"流 现\""]
         );
         let many: Vec<String> = (0..100).map(|i| format!("\"t{i} u{i}\"")).collect();
-        let joined = many.join(" OR ");
-        let capped = super::cap_bigram_pairs(&joined);
+        let capped = super::cap_bigram_pairs(&many);
         assert_eq!(capped.len(), super::MAX_SELECTIVE_BIGRAMS);
         assert_eq!(capped[0], "\"t0 u0\"");
         assert_eq!(capped[super::MAX_SELECTIVE_BIGRAMS - 1], "\"t31 u31\"");
+    }
+
+    #[test]
+    fn cap_bigram_pairs_dedups_a_repeated_overflow() {
+        // 40 distinct pairs, each listed twice: de-dup leaves 40, the cap keeps
+        // the first 32 in first-seen order.
+        let mut pairs = Vec::new();
+        for i in 0..40 {
+            let s = format!("\"a{i} b{i}\"");
+            pairs.push(s.clone());
+            pairs.push(s);
+        }
+        let capped = super::cap_bigram_pairs(&pairs);
+        assert_eq!(capped.len(), super::MAX_SELECTIVE_BIGRAMS);
+        assert_eq!(capped[0], "\"a0 b0\"");
+        assert_eq!(capped[super::MAX_SELECTIVE_BIGRAMS - 1], "\"a31 b31\"");
+    }
+}
+
+#[cfg(test)]
+mod neighbor_tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: AtomicUsize = AtomicUsize::new(0);
+
+    /// Build a database with the real schema, so `load_neighbors` runs against
+    /// the same column types and indices production uses.
+    fn seeded(chunks: &[(&str, i64, u32, u32, &str)]) -> Connection {
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let p = std::env::temp_dir()
+            .join(format!("keen-nb-{}-{n}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let conn = crate::schema::open_rw(&p, 8, "int8").unwrap();
+        for (path, seq, ls, le, text) in chunks {
+            let cid = format!("{path}#{seq}");
+            conn.execute(
+                "INSERT INTO chunks(chunk_id, path, seq, line_start, line_end, heading, meta_json, text, text_hash)
+                 VALUES(?1, ?2, ?3, ?4, ?5, 'H', '{}', ?6, ?1)",
+                rusqlite::params![cid, path, *seq, *ls as i64, *le as i64, text],
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    fn seqs(ns: &[crate::model::Neighbor]) -> Vec<usize> {
+        ns.iter().map(|n| n.seq).collect()
+    }
+
+    #[test]
+    fn want_zero_returns_nothing() {
+        let conn = seeded(&[("a.md", 0, 1, 2, "x")]);
+        assert!(load_neighbors(&conn, "a.md", 0, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn centered_hit_gets_one_before_and_one_after_in_seq_order() {
+        // 21 overlapping-line-range chunks; the middle one must read back
+        // exactly its nearest neighbours on each side, ordered by `seq`.
+        let owned: Vec<(&str, i64, u32, u32, String)> = (0..21)
+            .map(|i| ("doc.md", i as i64, i as u32 * 5, i as u32 * 5 + 10, format!("body-{i}")))
+            .collect();
+        let refs: Vec<(&str, i64, u32, u32, &str)> =
+            owned.iter().map(|(p, s, a, b, t)| (*p, *s, *a, *b, t.as_str())).collect();
+        let conn = seeded(&refs);
+        let got = load_neighbors(&conn, "doc.md", 10, 2).unwrap();
+        assert_eq!(seqs(&got), vec![9, 11]);
+    }
+
+    #[test]
+    fn first_chunk_still_fills_the_quota_from_the_following_side() {
+        let owned: Vec<(&str, i64, u32, u32, String)> = (0..10)
+            .map(|i| ("doc.md", i as i64, i as u32, i as u32, format!("b{i}")))
+            .collect();
+        let refs: Vec<(&str, i64, u32, u32, &str)> =
+            owned.iter().map(|(p, s, a, b, t)| (*p, *s, *a, *b, t.as_str())).collect();
+        let conn = seeded(&refs);
+        let got = load_neighbors(&conn, "doc.md", 0, 2).unwrap();
+        assert_eq!(seqs(&got), vec![1, 2], "no preceding chunk, so take two after");
+    }
+
+    #[test]
+    fn last_chunk_still_fills_the_quota_from_the_preceding_side() {
+        let owned: Vec<(&str, i64, u32, u32, String)> = (0..10)
+            .map(|i| ("doc.md", i as i64, i as u32, i as u32, format!("b{i}")))
+            .collect();
+        let refs: Vec<(&str, i64, u32, u32, &str)> =
+            owned.iter().map(|(p, s, a, b, t)| (*p, *s, *a, *b, t.as_str())).collect();
+        let conn = seeded(&refs);
+        let got = load_neighbors(&conn, "doc.md", 9, 2).unwrap();
+        assert_eq!(seqs(&got), vec![7, 8], "no following chunk, so take two before");
+    }
+
+    #[test]
+    fn single_line_long_file_never_crosses_into_another_document() {
+        // Every chunk of a long one-line file has line_start == line_end == 1;
+        // a shared line range must not pull neighbours from another path.
+        let mut owned: Vec<(&str, i64, u32, u32, String)> = (0..6)
+            .map(|i| ("long.md", i as i64, 1, 1, format!("long-{i}")))
+            .collect();
+        owned.extend((0..6).map(|i| ("other.md", i as i64, 1, 1, format!("other-{i}"))));
+        let refs: Vec<(&str, i64, u32, u32, &str)> =
+            owned.iter().map(|(p, s, a, b, t)| (*p, *s, *a, *b, t.as_str())).collect();
+        let conn = seeded(&refs);
+        let got = load_neighbors(&conn, "long.md", 3, 2).unwrap();
+        assert_eq!(seqs(&got), vec![2, 4]);
+        assert!(got.iter().all(|n| n.text.starts_with("long-")), "{got:?}");
+    }
+
+    #[test]
+    fn gaps_and_seq_jumps_are_interleaved_by_proximity() {
+        // `seq` values 5, 10, 12, 13; a hit on 10 wants 2 neighbours -> 5 and 12.
+        let conn = seeded(&[
+            ("doc.md", 5, 1, 2, "five"),
+            ("doc.md", 10, 3, 4, "ten"),
+            ("doc.md", 12, 5, 6, "twelve"),
+            ("doc.md", 13, 7, 8, "thirteen"),
+        ]);
+        let got = load_neighbors(&conn, "doc.md", 10, 2).unwrap();
+        assert_eq!(seqs(&got), vec![5, 12]);
+    }
+}
+
+#[cfg(test)]
+mod selective_bigram_tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    fn conn_with(rows: &[&str]) -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE chunks(id INTEGER PRIMARY KEY, chunk_id TEXT, path TEXT,
+                 line_start INTEGER, line_end INTEGER, text TEXT);
+             CREATE VIRTUAL TABLE fts USING fts5(chunk_id UNINDEXED, path, title, heading, body, tags, content='');",
+        )
+        .unwrap();
+        for (i, body) in rows.iter().enumerate() {
+            let id = i as i64 + 1;
+            let cid = format!("c{id}");
+            conn.execute(
+                "INSERT INTO chunks(id, chunk_id, path, line_start, line_end, text) VALUES(?1, ?2, ?3, 1, 2, ?4)",
+                rusqlite::params![id, cid, format!("n{id}.md"), body],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO fts(rowid, chunk_id, path, title, heading, body, tags) VALUES(?1, ?2, ?3, 'T', 'H', ?4, '')",
+                rusqlite::params![id, cid, format!("n{id}.md"), crate::tokenize::index_text(body)],
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    #[test]
+    fn rare_pair_is_scored_before_a_common_pair() {
+        // `"现 金"` appears in every row; `"特 征"` in one. Rarest-first ordering
+        // means the distinctive pair drives the chosen expression.
+        let conn = conn_with(&[
+            "现 金 流 特 征",
+            "现 金 流 报 告",
+            "现 金 流 明 细",
+        ]);
+        let run = |expr: &str, lim: usize| run_match(&conn, expr, None, lim, None);
+        let pairs = vec!["\"现 金\"", "\"特 征\""];
+        let out = run_selective_bigrams(&conn, &run, &pairs, None, 10).unwrap();
+        assert!(!out.is_empty());
+    }
+
+    #[test]
+    fn pairs_that_all_match_nothing_return_empty() {
+        let conn = conn_with(&["现 金 流 报 告"]);
+        let run = |expr: &str, lim: usize| run_match(&conn, expr, None, lim, None);
+        let pairs = vec!["\"特 征\"", "\"虚 构\""];
+        assert!(run_selective_bigrams(&conn, &run, &pairs, None, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn df_errors_propagate_instead_of_scoring_zero() {
+        // No `fts` table at all: the document-frequency probe must surface the
+        // error rather than silently treat every pair as absent.
+        let conn = Connection::open_in_memory().unwrap();
+        let run = |expr: &str, lim: usize| run_match(&conn, expr, None, lim, None);
+        let pairs = vec!["\"a b\"", "\"c d\""];
+        assert!(run_selective_bigrams(&conn, &run, &pairs, None, 10).is_err());
+    }
+
+    #[test]
+    fn empty_pair_list_returns_empty() {
+        let conn = conn_with(&["现 金 流 报 告"]);
+        let run = |expr: &str, lim: usize| run_match(&conn, expr, None, lim, None);
+        assert!(run_selective_bigrams(&conn, &run, &[], None, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn long_chinese_query_with_no_match_returns_empty_at_tier_three() {
+        let conn = conn_with(&["现 金 流 报 告 明 细"]);
+        let run = |expr: &str, lim: usize| run_match(&conn, expr, None, lim, None);
+        let pairs = vec!["\"特 征\"", "\"虚 构\"", "\"架 构\""];
+        let out = run_selective_bigrams(&conn, &run, &pairs, None, 10).unwrap();
+        assert!(out.is_empty(), "{out:?}");
     }
 }

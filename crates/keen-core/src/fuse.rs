@@ -42,29 +42,51 @@ pub struct FusedCandidate {
     pub vector_rank: Option<usize>,
 }
 
+/// RRF input keyed by whatever identifies a candidate. [`crate::search`] uses
+/// `(collection, chunk_id)`, because the same chunk id exists in two collections
+/// whenever two vaults hold the same file.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct KeyedRrfInput<K> {
+    pub keyword: Vec<(K, usize)>,
+    pub vector: Vec<(K, usize)>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct KeyedFusedCandidate<K> {
+    pub key: K,
+    pub rrf: f32,
+    pub keyword_rank: Option<usize>,
+    pub vector_rank: Option<usize>,
+}
+
 /// Merge two ranked lists into one RRF-ordered candidate pool.
-pub fn rrf(input: &RrfInput) -> Vec<FusedCandidate> {
+///
+/// This is *the* definition of the formula; [`rrf`] is a thin adapter so the
+/// pre-existing `String`-keyed API keeps working without a second copy of it.
+pub(crate) fn rrf_keyed<K: Eq + std::hash::Hash + Ord + Clone>(
+    input: &KeyedRrfInput<K>,
+) -> Vec<KeyedFusedCandidate<K>> {
     use std::collections::HashMap;
 
-    let mut acc: HashMap<String, FusedCandidate> = HashMap::new();
+    let top_bonus = TOP1_BONUS_UNITS / (RRF_K + 1.0);
+    let near_bonus = TOP2_BONUS_UNITS / (RRF_K + 1.0);
+    let mut acc: HashMap<K, KeyedFusedCandidate<K>> = HashMap::new();
     for (list, weight) in [(&input.keyword, W_KEYWORD), (&input.vector, W_VECTOR)] {
-        let top_bonus = TOP1_BONUS_UNITS / (RRF_K + 1.0);
-        let near_bonus = TOP2_BONUS_UNITS / (RRF_K + 1.0);
-        for (cid, rank) in list {
-            let contrib = weight / (RRF_K + *rank as f32);
+        let is_keyword = std::ptr::eq(list, &input.keyword);
+        for (key, rank) in list {
             let bonus = match rank {
                 1 => top_bonus,
                 2 | 3 => near_bonus,
                 _ => 0.0,
             };
-            let e = acc.entry(cid.clone()).or_insert_with(|| FusedCandidate {
-                chunk_id: cid.clone(),
+            let e = acc.entry(key.clone()).or_insert_with(|| KeyedFusedCandidate {
+                key: key.clone(),
                 rrf: 0.0,
                 keyword_rank: None,
                 vector_rank: None,
             });
-            e.rrf += contrib + bonus;
-            if std::ptr::eq(list, &input.keyword) {
+            e.rrf += weight / (RRF_K + *rank as f32) + bonus;
+            if is_keyword {
                 // A chunk can appear in several keyword lists (query + lex
                 // hints); report its best rank.
                 e.keyword_rank = Some(e.keyword_rank.map_or(*rank, |r: usize| r.min(*rank)));
@@ -74,14 +96,30 @@ pub fn rrf(input: &RrfInput) -> Vec<FusedCandidate> {
         }
     }
 
-    let mut out: Vec<FusedCandidate> = acc.into_values().collect();
+    let mut out: Vec<KeyedFusedCandidate<K>> = acc.into_values().collect();
     out.sort_by(|a, b| {
         b.rrf
             .partial_cmp(&a.rrf)
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.chunk_id.cmp(&b.chunk_id))
+            .then_with(|| a.key.cmp(&b.key))
     });
     out
+}
+
+/// Merge two `chunk_id`-keyed ranked lists into one RRF-ordered pool.
+pub fn rrf(input: &RrfInput) -> Vec<FusedCandidate> {
+    rrf_keyed(&KeyedRrfInput {
+        keyword: input.keyword.clone(),
+        vector: input.vector.clone(),
+    })
+    .into_iter()
+    .map(|c| FusedCandidate {
+        chunk_id: c.key,
+        rrf: c.rrf,
+        keyword_rank: c.keyword_rank,
+        vector_rank: c.vector_rank,
+    })
+    .collect()
 }
 
 /// Decide the intent class from the raw query shape.
@@ -201,6 +239,38 @@ mod tests {
         let a = &out[0];
         assert_eq!(a.keyword_rank, Some(1));
         assert_eq!(a.vector_rank, Some(2));
+    }
+
+    #[test]
+    fn the_string_api_is_the_keyed_api() {
+        let input = rrf_in(&[("a", 1), ("b", 3)], &[("b", 1), ("c", 2)]);
+        let keyed = rrf_keyed(&KeyedRrfInput {
+            keyword: input.keyword.clone(),
+            vector: input.vector.clone(),
+        });
+        let plain = rrf(&input);
+        assert_eq!(keyed.len(), plain.len());
+        for (k, p) in keyed.iter().zip(&plain) {
+            assert_eq!(k.key, p.chunk_id);
+            assert!((k.rrf - p.rrf).abs() < 1e-7);
+            assert_eq!(k.keyword_rank, p.keyword_rank);
+            assert_eq!(k.vector_rank, p.vector_rank);
+        }
+    }
+
+    /// `(collection, chunk_id)` keys: the same chunk id in two collections is two
+    /// candidates, and a total tie is broken by the key, never by hash order.
+    #[test]
+    fn keyed_ties_break_on_the_key() {
+        let key = |c: &str| (c.to_string(), "ck_same".to_string());
+        let out = rrf_keyed(&KeyedRrfInput {
+            keyword: vec![(key("b"), 1), (key("a"), 1)],
+            vector: Vec::new(),
+        });
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].key.0, "a");
+        assert_eq!(out[1].key.0, "b");
+        assert!((out[0].rrf - out[1].rrf).abs() < 1e-7, "identical ranks must tie");
     }
 
     #[test]
