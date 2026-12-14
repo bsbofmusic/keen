@@ -4,7 +4,7 @@
 
 # keen
 
-**A fast, single-binary search knife for your Markdown folder and AI agents.**
+**One 17 MB static binary. Zero daemon. Hybrid search for Markdown vaults and AI agents.**
 
 [![Release](https://img.shields.io/github/v/release/bsbofmusic/keen?style=flat-square&color=ea580c)](https://github.com/bsbofmusic/keen/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-3fb950?style=flat-square)](LICENSE)
@@ -15,16 +15,21 @@
 
 </div>
 
-Plain-text search (`grep`, `ripgrep`) only matches exact words, so it misses a note the moment you forget how you phrased it. Heavy RAG stacks and memory servers fix that, but force you to run Docker, PostgreSQL, or background daemons that eat gigabytes of RAM.
+Point `keen` at any folder of `.md` files (Obsidian vaults, project docs, exported chats) to search it from your terminal or inside an AI coding agent over MCP.
 
-**`keen` sits cleanly in between.** Point it at any folder of `.md` files (an Obsidian vault, project docs, or exported chat logs) and search them from your terminal or inside your AI coding agent via MCP.
+- **Read-only & disposable:** Never mutates your `.md` files. Indexes live in local SQLite files you can delete and rebuild anytime.
+- **Zero-cost offline, instant hybrid:** Runs free offline with lexical, phrase, and YAML metadata search (**17 ms** single query, **16.1 MB** peak RSS on 21k docs / 458k chunks). Plug in any OpenAI-compatible embedding/rerank endpoint (cloud or local Ollama/vLLM) for full hybrid retrieval (**556 ms p50** at 4-thread concurrency, **0 MB** idle RAM).
+- **Agent-native output:** Clean JSON on every CLI command and a pure `stdio` MCP server built on the official Rust SDK (`rmcp`).
 
-- **Your files stay yours:** 100% read-only over plain Markdown. Indexes are disposable local SQLite caches you can delete and rebuild anytime.
-- **One binary, zero daemon:** A ~17 MB native executable for Linux, macOS, and Windows. Runs on demand, exits immediately (**0 MB idle RAM**).
-- **Free offline, or full hybrid:** Works out of the box with no API key (keyword + phrase + YAML metadata search), or plugs into any OpenAI-compatible embedding/rerank endpoint (cloud or local Ollama/vLLM) for semantic search.
-- **Built for AI agents, never competing with them:** `keen` never bundles a heavy local LLM to "think" for you. Your main agent handles reasoning and query expansion; `keen` focuses strictly on fast, grounded retrieval and returns clean JSON on every command.
+## Design Creed
 
----
+`keen` is built as a small-bore pocket cannon, not a platform. Every feature and PR is held to five rules:
+
+1. **Minimal & thin:** One ~17 MB static executable across Linux, macOS, and Windows. No Docker, no background daemon, no bundled local LLM competing with your main agent for reasoning.
+2. **Public crates first:** Delegate storage, parsing, vector math, HTTP/TLS, and MCP framing to battle-tested public Rust crates. Custom code stays strictly in the thin retrieval brain.
+3. **High-leverage mechanics over heavy infra:** Match heavy RAG stacks using pure CPU/SQLite mechanics (exact lexical fast-path, metadata pushdown inside KNN, BM25F + RRF + MMR + AutoCut, `[[wikilink]]` boosts, business-date decay, byte-capped streaming reads) instead of servers and clusters.
+4. **Subtract before adding:** Prefer deleting shims, dead paths, and transitive dependencies over adding abstractions. When an upstream crate closes a gap, retire the local code.
+5. **Zero forced re-embedding:** Preserve on-disk vector compatibility across upgrades. Never force a full re-embed of existing indexes unless the user explicitly switches embedding models.
 
 ## Quick Start (3 Steps)
 
@@ -42,16 +47,16 @@ Windows (x86-64 PowerShell):
 irm https://github.com/bsbofmusic/keen/releases/latest/download/keen-cli-installer.ps1 | iex
 ```
 
-Prebuilt packages with SHA-256 checksums for Linux (`x86_64` / `aarch64` static musl), macOS (`x86_64` / Apple Silicon), and Windows (`x86_64`) are on the [latest release page](https://github.com/bsbofmusic/keen/releases/latest). Open a new shell if your terminal has not picked up `~/.local/bin`. You can also build from source with `cargo install --locked --path crates/keen-cli` (Rust 1.90+ and a C toolchain).
+Prebuilt binaries with SHA-256 checksums for Linux (`x86_64` / `aarch64` static musl), macOS (`x86_64` / Apple Silicon), and Windows (`x86_64`) are on the [latest release page](https://github.com/bsbofmusic/keen/releases/latest). Build from source with `cargo install --locked --path crates/keen-cli` (Rust 1.90+ and a C toolchain).
 
-### 2. Point it at a folder and search
+### 2. Index and search a folder
 
 ```bash
 keen init --path "$HOME/notes"
 keen search --query "cashflow" --limit 3
 ```
 
-`keen init` writes your config and builds an offline keyword index right away (re-running it on the same folder is safe and incremental). Every command outputs clean JSON ready for scripts or AI agents:
+`keen init` writes `config.toml` and builds the offline keyword index (safe and incremental to re-run). Every command emits structured JSON to `stdout`:
 
 ```json
 {
@@ -71,7 +76,7 @@ keen search --query "cashflow" --limit 3
 
 ### 3. Connect to your AI agent (MCP)
 
-`keen mcp` runs over clean `stdio` via the official Rust MCP SDK (`rmcp`) with zero stderr noise. Add it to Claude Code, Cursor, Codex, or any MCP host:
+Add `keen mcp` (zero stderr noise over `stdio`) to Claude Code, Cursor, Codex, or any MCP host:
 
 ```json
 {
@@ -84,213 +89,144 @@ keen search --query "cashflow" --limit 3
 }
 ```
 
-*(If your MCP host does not inherit your shell `PATH`, pass the absolute path to the `keen` binary.)*
+*(Pass the absolute path to `keen` if your MCP host does not inherit your shell `PATH`.)*
 
-The server exposes 5 read-only tools designed to work together:
-
-| MCP Tool | What your agent uses it for |
+| MCP Tool | Role |
 | :--- | :--- |
-| `keen_search` | Hybrid or lexical search across collections; returns ranked snippets with file paths and line ranges, and can trigger a detached background index refresh without blocking. Pass `view="files"` for a lightweight per-file list deduplicated by collection and path. |
-| `keen_get` | Fetch indexed chunks by ID or path, or read lines from the current file with `from_line` / `max_lines` (`stale: true` if changed). `max_bytes` limits the compact JSON tool result, excluding the MCP envelope. |
-| `keen_metadata` | Inspect which YAML frontmatter fields and values exist in a collection so the agent writes accurate `--filter` queries without guessing. |
-| `keen_status` | Fast snapshot of document, chunk, and vector counts per collection. |
-| `keen_doctor` | Health check covering credentials, provider reachability, and index integrity. |
+| `keen_search` | Hybrid or lexical search with ranked snippets, paths, and line ranges; triggers detached background refresh after returning. Pass `view="files"` for a deduplicated per-file list. |
+| `keen_get` | Fetch chunks by ID/path or read live lines from disk (`from_line` / `max_lines`, marks `stale: true` if edited). `max_bytes` caps the compact JSON payload (excluding MCP envelope). |
+| `keen_metadata` | Inspect actual YAML frontmatter fields and value distributions so agents write accurate `--filter` expressions. |
+| `keen_status` | Per-collection document, chunk, and vector counts plus config fingerprint. |
+| `keen_doctor` | Verify credentials, provider reachability, and SQLite index integrity. |
 
----
-
-## Two Ways to Run `keen`
-
-Switch anytime in `config.toml` or per query with `--mode`:
-
-| | Offline Mode (`--mode lexical`) | Full Hybrid Mode (`full_blood = true`) |
-| :--- | :--- | :--- |
-| **Cost & setup** | **$0**, no API key, works fully offline | Any OpenAI-compatible embedding/rerank endpoint (cloud or local Ollama/vLLM) |
-| **What it feels like** | `ripgrep` with a brain: exact phrases (`"C++"`), exclusions (`-draft`), YAML frontmatter filters, `[[wikilink]]` boosts, business-date recency | Finds the right concept note even when you forget the exact wording, reranks top hits, deduplicates overlapping chunks, and flags off-topic queries |
-| **Measured speed (21k docs / 458k chunks)** | **17 ms** single query · **355 ms p50** (8-thread) · **16.1 MB** peak RSS | **556 ms p50** (4-thread concurrent, all switches ON) · **0 MB** idle RAM |
-
----
-
-## Configuration (Offline to Full-Blood)
+## Configuration
 
 Default paths: `~/.config/keen/config.toml` and `~/.local/state/keen` on Linux/macOS (`%APPDATA%\keen` and `%LOCALAPPDATA%\keen` on Windows). Override with `KEEN_CONFIG` and `KEEN_INDEX_DIR`.
 
-Here is a complete, ready-to-edit `config.toml`. Start with `kind = "none"` for offline use, or fill in `[provider]` and `[reranker]` for full semantic hybrid search:
+Keep `kind = "none"` for free offline mode, or fill `[provider]` and `[reranker]` for full hybrid search:
 
 ```toml
 [provider]
 # Offline: kind = "none"
 # Hybrid:  kind = "openai-compatible"
 kind = "openai-compatible"
-base_url = "https://api.openai.com/v1"     # Or local Ollama: http://127.0.0.1:11434/v1
+base_url = "https://api.openai.com/v1"     # Local Ollama: http://127.0.0.1:11434/v1
 model = "text-embedding-3-large"           # Or bge-m3 / Qwen3-Embedding
-native_dims = 3072                         # Must match your model's output dimensions
-api_key_file = "~/.config/keen/api.key"    # Omit for keyless local servers like Ollama
+native_dims = 3072                         # Must match model output dimensions
+api_key_file = "~/.config/keen/api.key"    # Omit for keyless local endpoints
 
 [reranker]
-enabled = false                            # Set true with any compatible /rerank endpoint
+enabled = false                            # Set true for any compatible /rerank endpoint
 base_url = "https://api.siliconflow.cn/v1"
 model = "Qwen/Qwen3-Reranker-4B"
 endpoint_path = "/rerank"                  # DashScope uses "/reranks"
 api_key_file = "~/.config/keen/api.key"
 
 [search]
-full_blood = true   # true = enable every wired retrieval mechanism; false = tune 18 switches individually
+full_blood = true   # true = enable all wired mechanisms; false = tune 18 switches individually
 limit = 10
-context_chunks = 0  # Set to 1 or 2 to include neighboring chunks around each hit
-auto_sync = true    # Detached, windowless background refresh after search (never blocks your query)
+context_chunks = 0  # Set 1 or 2 to include neighboring chunks around each hit
+auto_sync = true    # Detached, windowless background refresh after search
 
 [[collections]]
 name = "notes"
 path = "/path/to/your/markdown-vault"
 include_by_default = true
 quantization = "int8"                      # "int8" (4x smaller, default) or "f32"
-description = "Personal knowledge base"     # Optional one-line note shown per matched collection
-dir_descriptions = { policy = "Current active decisions" }  # Optional per-directory one-liners (display only)
+description = "Personal knowledge base"    # Optional display-only note per collection
+dir_descriptions = { policy = "Current active decisions" }  # Optional display-only per-dir notes
 ```
 
-After switching from offline to `openai-compatible`, run `keen index` once to embed your chunks (unchanged paragraphs reuse existing vectors automatically).
-
-Search results group optional descriptions under `contexts`. For `policy/archive/a.md`, the directory note for `policy/archive` takes precedence over `policy`. Editing these notes changes only what readers see.
+Run `keen index` once after enabling embeddings; unchanged paragraphs reuse compatible vectors automatically. Collection and directory descriptions appear under `contexts` (most specific directory wins) and never alter indexing or ranking.
 
 <details>
-<summary>What <code>full_blood = true</code> turns on (and where to tune all 18 switches)</summary>
+<summary>What <code>full_blood = true</code> enables (18 switches reference)</summary>
 
-With `full_blood = true` (default), `keen` automatically activates every wired mechanism without faking missing credentials: BM25F field weighting, CJK/identifier tokenization, exact phrase & exclusion operators, YAML frontmatter pre-filtering inside `sqlite-vec`, `[[wikilink]]` backlink boost, business-date recency decay, RRF fusion, MMR diversity, per-document quota, adjacent-chunk dedup, AutoCut tail trimming, off-topic safety signaling, query cache, bounded parallel search, and detached background auto-sync.
+Activates every wired mechanism without faking missing credentials: BM25F field weighting, CJK/identifier tokenization, original-text phrase & exclusion verification, `sqlite-vec` native metadata pre-filtering, `[[wikilink]]` backlink boost, business-date recency decay, RRF fusion, MMR diversity, per-document quota, adjacent-chunk dedup, AutoCut tail trimming, off-topic safety signaling, query cache, bounded parallel search, and detached background auto-sync.
 
-Every switch can be toggled independently when `full_blood = false`. See **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** for all 18 switches, multi-vendor endpoint examples (OpenAI, DashScope, SiliconFlow, Ollama), and design invariants.
+Set `full_blood = false` to toggle any switch independently. See **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** for all 18 switches, vendor endpoint examples (OpenAI, DashScope, SiliconFlow, Ollama), and internal invariants.
 
 </details>
 
----
+## CLI Cheat Sheet
 
-## Command Reference
-
-Every CLI command outputs JSON to `stdout` and structured errors (`{"ok":false,"error":"..."}`) to `stderr` (exit codes: `0` ok, `1` runtime error, `2` usage error):
+Exit codes: `0` ok, `1` runtime error, `2` usage error. Errors emit `{"ok":false,"error":"..."}` to `stderr`.
 
 | Command | Purpose |
 | :--- | :--- |
-| `keen init --path <dir>` | Create config for a Markdown folder and build its initial keyword index (idempotent). |
-| `keen search --query <text>` | Search indexed collections (`--mode`, `--filter`, `--lex`, `--collections`, `--context-chunks`, `--explain`, `--files` for a per-file list). |
-| `keen get` | Fetch indexed chunks by ID or path, or read a line range from disk. `--max-bytes N` limits successful output to N UTF-8 bytes, including the final newline. |
-| `keen index` | Build or incrementally refresh indexes (`--collection all`, or surgical `--path <file> --force`). |
-| `keen miss` | Explain exactly why a specific note did not appear in a query's results (filtered out, excluded, unindexed, or ranked below cutoff). |
-| `keen status` | Per-collection document, chunk, and vector counts plus profile hash. |
-| `keen doctor` | Verify config, credentials, provider health, and index integrity (supports `--smoke-query`). |
-| `keen prune` | List (and with `--apply` remove) orphaned SQLite files left behind by deleted collections. |
-| `keen mcp` | Start the read-only MCP server over `stdio`. |
-
-Everyday examples:
+| `keen init --path <dir>` | Create config and build initial offline keyword index (idempotent). |
+| `keen search --query <text>` | Search collections (`--mode`, `--filter`, `--lex`, `--collections`, `--context-chunks`, `--explain`, `--files`). |
+| `keen get` | Read chunks by ID/path or disk line ranges (`--from-line`, `--max-lines`, `--max-bytes`). |
+| `keen index` | Build or incrementally refresh indexes (`--collection all`, or `--path <file> --force`). |
+| `keen miss` | Explain exactly why a note missed a query (filtered, excluded, unindexed, or below cutoff). |
+| `keen status` | Per-collection document, chunk, vector counts, and profile hash. |
+| `keen doctor` | Verify config, credentials, provider health, and index integrity (`--smoke-query`). |
+| `keen prune` | List (or `--apply` remove) orphaned SQLite files from deleted collections. |
+| `keen mcp` | Start the read-only `stdio` MCP server. |
 
 ```bash
-# Search with YAML frontmatter filters (pushed natively into sqlite-vec KNN)
+# YAML frontmatter filter (pushed directly into sqlite-vec KNN)
 keen search --query "architecture" --filter "status == 'stable' && has:tags"
 
-# List one entry per file instead of per chunk (skips snippets and neighbours)
+# Lightweight per-file view (one entry per file, skips snippets and neighbors)
 keen search --query "architecture" --files
 
-# Exact phrase & exclusion verified against original text ("C++" never matches plain "C")
+# Original-text phrase & exclusion ("C++" never matches plain "C")
 keen search --query '"C++" -draft' --mode lexical
 
-# Pass extra lexical hints (synonyms or translations) alongside your main query
+# Extra lexical hints (synonyms or cross-language terms)
 keen search --query "cashflow" --lex "现金流" --lex "working capital"
 
-# Read lines 1..80 of a matched note directly from disk
-keen get --collection notes --path concepts/cashflow.md --from-line 1 --max-lines 80
-
-# Cap the get response by real UTF-8 bytes; a truncated reply carries a resume cursor
+# Strict UTF-8 byte-capped read with resume cursor
 keen get --collection notes --path concepts/cashflow.md --from-line 1 --max-bytes 8192
 
-# Debug why a note didn't show up for a query
+# Diagnose why a note did not rank, or run a live end-to-end check
 keen miss --collection notes --path concepts/cashflow.md --query "margin"
-
-# Check health with a live end-to-end smoke query
 keen doctor --smoke-query "cashflow"
 ```
 
-With `--files`, `files` replaces `hits`. Each entry keeps the collection, path, chunk ID, line range and score. `--limit` counts distinct files across collections. For exact lookups such as `E0425` or a quoted phrase, keen can skip vector search and reranking. Pass `--mode hybrid` to opt out of this shortcut.
+- **Exact fast-path:** Lookups like `E0425` or quoted phrases can skip embedding and reranking automatically (pass `--mode hybrid` to opt out).
+- **Resumable reads:** When `get --max-bytes` returns `truncated: true`, continue with `--from-line <next_line>` or remaining IDs from `next_id`. If one line or chunk exceeds the budget, raise it to `next_chunk_bytes`.
 
-When `get` returns `truncated: true`, resume with `--from-line` set to `next_line`, or pass the remaining IDs starting at `next_id`. Indexed chunks can overlap. For continuous reading, start with `--from-line 1`. If the first line or chunk cannot fit, raise the budget to `next_chunk_bytes` when provided. A budget too small for the cursor itself returns an error.
+## Public Stack & Evolution Tech Tree
 
----
-
-## Why It Stays Tiny & Low-Maintenance
-
-`keen` delegates every foundational layer to battle-tested public Rust crates and keeps custom code strictly to retrieval logic:
+Foundational layers stay on upstream stable crates tracked weekly by Dependabot:
 
 | Layer | Public Crate | Role |
 | :--- | :--- | :--- |
-| CLI & directory walk | `clap` · `ignore` | Argument validation and `.gitignore`-aware parallel traversal |
+| CLI & walk | `clap` · `ignore` | Argument validation and `.gitignore`-aware parallel scan |
 | YAML & Markdown | `serde-saphyr` · `pulldown-cmark` · `text-splitter` | Safe frontmatter, code-fence-aware headings, optional AST chunking |
 | Storage, FTS & vectors | `rusqlite` · SQLite FTS5 · `sqlite-vec` | Single-file ACID index, native pre-filtered KNN, 0 MB idle RAM |
 | MCP & HTTP | `rmcp` · `ureq` · `rustls` | Official MCP `stdio` server and minimal synchronous HTTP/TLS |
 
-Weekly Dependabot PRs track upstream stable releases automatically.
+### 1. Wait for Upstream (Adopt & Delete Local Code)
 
-### Evolution Roadmap & Tech Tree
+Track upstream releases and verify against existing indexes and 3-OS release targets before adopting:
 
-Any future work must preserve the core invariants: single static binary (~17 MB), zero daemon (0 MB idle RAM), strictly read-only on `.md` sources, and no forced re-embedding of existing vector indexes unless explicitly migrating embedding models.
+1. **Retire `scripts/musl-compat.h`** ([`asg017/sqlite-vec#314`](https://github.com/asg017/sqlite-vec/issues/314)): Drop the musl BSD `u_int*_t` shim once upstream fixes embedded SQLite header builds on musl.
+2. **Adopt upstream `f64` cosine/normalization accuracy** ([`asg017/sqlite-vec#376`](https://github.com/asg017/sqlite-vec/pull/376)): Upgrade `sqlite-vec` once our precision fix for `float32` scalar cosine distance and `vec_normalize` ships in a stable release.
+3. **Evaluate faster vector search:** Compare stable [`sqlite-vec` releases](https://github.com/asg017/sqlite-vec/releases) against exact scan on recall, latency, [filter correctness](https://github.com/asg017/sqlite-vec/issues/308), and migration cost before adopting `rescore` or `DiskANN` (trigger: corpus approaching 1M+ vectors).
+4. **Retire default custom window chunker (`chunk.rs`)** ([`benbrandt/text-splitter#1434`](https://github.com/benbrandt/text-splitter/issues/1434)): Converge default chunking onto `text-splitter` once upstream exposes line/offset-friendly Markdown splitting with lighter CJK packaging.
+5. **Keep lightweight CJK tokenization:** Embedding Jieba via `lindera-sqlite` grew the static musl binary from 17.1 to 69.6 MB ([`lindera-sqlite#91`](https://github.com/lindera/lindera-sqlite/issues/91)) and required an FTS rebuild. Revisit only when a compact, single-config CJK alternative emerges.
 
-#### 1. Wait for Upstream (Adopt & Delete Local Code)
-Track upstream releases and test against existing indexes and 3-OS release targets before adopting:
+### 2. Candidate Mechanisms (High Leverage, Gated by Trigger)
 
-1. **Retire `scripts/musl-compat.h` musl build shim** ([`asg017/sqlite-vec#314`](https://github.com/asg017/sqlite-vec/issues/314)): Remove the musl BSD `u_int*_t` compatibility header and force-include once upstream fixes the embedded SQLite header build on musl.
-2. **Adopt upstream `f64` cosine/normalization accuracy** ([`asg017/sqlite-vec#376`](https://github.com/asg017/sqlite-vec/pull/376)): Upgrade `sqlite-vec` once our precision fix for `float32` scalar cosine distance and `vec_normalize` merges and ships in a stable release.
-3. **Evaluate faster vector search.** Compare stable [`sqlite-vec` releases](https://github.com/asg017/sqlite-vec/releases) against the current exact scan on recall, latency, [filter correctness](https://github.com/asg017/sqlite-vec/issues/308), and migration cost before adopting `rescore` or `DiskANN` (target trigger: corpus approaching 1M+ vectors).
-4. **Retire the default custom window chunker (`chunk.rs`)** ([`benbrandt/text-splitter#1434`](https://github.com/benbrandt/text-splitter/issues/1434)): Converge default chunking onto `text-splitter` once upstream exposes line/offset-friendly Markdown splitting with lighter CJK packaging.
-5. **Keep the lightweight CJK tokenizer.** In [our static musl experiment](https://github.com/lindera/lindera-sqlite/issues/91), embedding Jieba grew the binary from 17.1 to 69.6 MB and switching tokenizers required rebuilding FTS. Revisit only when a compact, single-config CJK alternative emerges.
+Deferred until their trigger justifies the complexity:
 
-#### 2. Candidate Mechanisms (High Leverage, Gated by Trigger)
-High-value upgrades that fit the single-binary budget, deferred until their trigger is met:
+- **Golden-query regression suite (next best low-risk step):** Offline benchmark of real queries and expected note paths (nDCG/MRR) so ranking tweaks, `sqlite-vec` upgrades, and new mechanisms are measured rather than guessed.
+- **1-hop `[[wikilink]]` neighborhood expansion (`--expand-links`):** Pure SQLite lookup returning or boosting immediate link neighbors of top-K hits; delivers most local-graph recall gains with zero new dependencies and zero vector rebuilds.
+- **Contextual chunk prefixes (gate: next embedding-model migration):** Inject file path and heading breadcrumbs into embedded text only when a full re-embed is already required by an embedding model change.
+- **Optional reasoning reranker tier (gate: GA stability & low false-block rate):** Keep dedicated rerankers as default; add an opt-in reasoning-model tier for cross-note causal queries only once provider safety false-positives and API stability are resolved.
+- **Opt-in local query expansion:** Keep synonym/translation hints on the caller side via `--lex` by default; only add an optional local hook if human CLI queries frequently hit low-score/off-topic fallbacks.
 
-- **Golden-query regression suite (next best low-risk step):** Maintain an offline benchmark of real queries and expected note paths (nDCG/MRR) so ranking tweaks, `sqlite-vec` upgrades, and new mechanisms are verified quantitatively rather than by feel.
-- **1-hop `[[wikilink]]` neighborhood expansion (`--expand-links`):** Pure SQLite lookup returning or boosting immediate link neighbors of top-K hits; captures most local-graph recall gains with zero new dependencies and zero vector rebuilds.
-- **Contextual chunk prefixes (gate: next embedding-model migration):** Inject file path and heading breadcrumbs into embedded text only when a full re-embed is already required by an embedding model upgrade.
-- **Optional reasoning reranker tier (gate: GA stability & low false-block rate):** Keep dedicated rerankers as the default; consider adding an opt-in reasoning-model rerank mode for cross-note causal queries only once provider safety false-positives and API stability are resolved.
-- **Opt-in local query expansion:** Keep synonym/translation hints on the caller side via `--lex` by default; only add an optional expansion hook if direct human CLI queries frequently hit low-score/off-topic fallbacks.
+### 3. Keep Custom (Core Moat, Do Not Outsource)
 
-#### 3. Keep Custom (Core Moat, Do Not Outsource)
 Thin, Markdown-native retrieval layers that generic engines do not provide:
 
-- **Agent-first budget & diagnostics:** `search --files`, byte-capped `get --max-bytes` with resume cursors, `--explain`, and `keen miss`.
+- **Agent budget & diagnostics:** `search --files`, strict UTF-8 `get --max-bytes` with resume cursors, `--explain`, and `keen miss`.
 - **Hybrid ranking & annealing pipeline:** Strict-exact lexical fast-path (protecting symbols like `CI/CD`), BM25F + RRF fusion, MMR diversity, per-document quota, adjacent-chunk dedup, AutoCut tail trimming, business-date recency decay, `[[wikilink]]` boost, and per-request rerank dedup.
-- **Zero-reembed incremental sync & durability:** Line-shift FTS skip, `embed = false` fast bypass, post-retrieval low-priority background refresh (`nice +10`), cross-platform file locking, original-text phrase/exclusion verification, and bounded rotating diagnostics (`diaglog.rs`, 2 MiB cap).
+- **Zero-reembed sync & durability:** Line-shift FTS skip, `embed = false` fast bypass, post-retrieval low-priority refresh (`nice +10`), cross-platform file locking, original-text phrase/exclusion verification, and bounded rotating diagnostics (`diaglog.rs`, 2 MiB cap).
 
----
+## Changelog & License
 
-## Changelog
-
-See [CHANGELOG.md](CHANGELOG.md) for the complete release history (`v0.1.0` through `v0.6.0`).
-
-### v0.6.0
-
-- **Upgrade in place.** Existing v0.5.1 indexes using the default `window` strategy need no rebuild or re-embedding. The next `keen index` refreshes backlinks and affected tokenizer rows once on local CPU without touching vectors.
-- **Choose sources before reading.** Use `search --files` to pick a file and `get --max-bytes` to read within a budget. Both options are also available over MCP.
-- **More accurate matches.** Identical chunks in different collections keep their own scores. Overlapping windows return the correct neighbours, and code examples no longer add backlink weight after the refresh.
-- **Fewer provider calls.** Exact lookups can use lexical search alone. Identical passages share one rerank score per request, and collections with `embed = false` no longer trigger query embedding when searched on their own.
-
-### v0.5.1
-
-- **Source-aware wide windows:** Wide searches now keep each candidate’s collection, path and line range through pruning. This prevents missing sources and accidental merges at the tail of the candidate list. Only returned hits need snippets and requested context. Across 42 probes on six index snapshots, no hit lacked a source. No reindex is needed. The scoring formula is unchanged, though affected results can differ.
-- **`rusqlite 0.44`:** SQLite `3.55.0`. In a dependency-only control static musl build the binary grows 57,472 B (+0.34%, 17,098,896 → 17,156,368 B). Existing indexes keep working.
-
-### v0.5.0
-
-- **Native metadata pre-filtering in `sqlite-vec`:** Filters run inside KNN before selecting top-k vectors, eliminating narrow-filter recall drops with zero index rebuild from `v0.4.5`.
-- **Full Windows / macOS / Linux parity:** Native Windows config/index paths, windowless background refresh (`LockFileEx` + Win32 process liveness), and 3-OS native CI.
-- **One-line native installers:** Unified `cargo-dist` release pipeline publishing 5 platform binaries, Shell/PowerShell installers, and SHA-256 checksums, plus idempotent `keen init` with automatic initial keyword indexing.
-
-<details>
-<summary>Previous releases (v0.4.0 – v0.4.5)</summary>
-
-- **v0.4.5:** Preserve text around ultra-long base64 image lines; verify quoted phrases and exclusions against original text (`"C++"` no longer matches plain `C`); harden provider validation and single-file refresh.
-- **v0.4.4:** Public-repo hygiene, modularized search pipeline, stderr-free `keen-core` library.
-- **v0.4.3:** Deterministic CI tests, `keen init` hardening, poison-safe slot locks.
-- **v0.4.2:** Introduced `keen init` subcommand and host-agnostic defaults.
-- **v0.4.1:** Moved background refresh after retrieval, added `nice +10` child priority and strict input bounds.
-- **v0.1.0 – v0.4.0:** See the full history in [CHANGELOG.md](CHANGELOG.md).
-
-</details>
-
-## License
-
-[MIT](LICENSE)
+Full release history (`v0.1.0` through `v0.6.0`): **[CHANGELOG.md](CHANGELOG.md)**. Licensed under **[MIT](LICENSE)**.
