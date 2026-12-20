@@ -7,7 +7,7 @@
 **一个 17 MB 静态二进制，零常驻进程。给 Markdown 知识库与 AI Agent 用的混合检索引擎。**
 
 [![Release](https://img.shields.io/github/v/release/bsbofmusic/keen?style=flat-square&color=ea580c)](https://github.com/bsbofmusic/keen/releases/latest)
-[![License: MIT](https://img.shields.io/badge/License-MIT-3fb950?style=flat-square)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg?style=flat-square)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.90%2B-58a6ff?style=flat-square&logo=rust)](Cargo.toml)
 [![MCP](https://img.shields.io/badge/MCP-stdio%20就绪-a371f7?style=flat-square)](#3-接入-ai-agentmcp)
 
@@ -228,4 +228,4 @@ keen doctor --smoke-query "现金流"
 
 ## 更新日志与开源协议
 
-完整版本记录（`v0.1.0` 至 `v0.6.0`）见 **[CHANGELOG.md](CHANGELOG.md)**。本项目采用 **[MIT](LICENSE)** 协议开源。
+完整版本记录（`v0.1.0` 至 `v0.6.0`）见 **[CHANGELOG.md](CHANGELOG.md)**。本项目采用 **[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)**（`SPDX-License-Identifier: LicenseRef-MITNC-1.0`）发布。

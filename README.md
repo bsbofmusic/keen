@@ -7,7 +7,7 @@
 **One 17 MB static binary. Zero daemon. Hybrid search for Markdown vaults and AI agents.**
 
 [![Release](https://img.shields.io/github/v/release/bsbofmusic/keen?style=flat-square&color=ea580c)](https://github.com/bsbofmusic/keen/releases/latest)
-[![License: MIT](https://img.shields.io/badge/License-MIT-3fb950?style=flat-square)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg?style=flat-square)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.90%2B-58a6ff?style=flat-square&logo=rust)](Cargo.toml)
 [![MCP](https://img.shields.io/badge/MCP-stdio%20ready-a371f7?style=flat-square)](#3-connect-to-your-ai-agent-mcp)
 
@@ -229,4 +229,4 @@ Thin, Markdown-native retrieval layers that generic engines do not provide:
 
 ## Changelog & License
 
-Full release history (`v0.1.0` through `v0.6.0`): **[CHANGELOG.md](CHANGELOG.md)**. Licensed under **[MIT](LICENSE)**.
+Full release history (`v0.1.0` through `v0.6.0`): **[CHANGELOG.md](CHANGELOG.md)**. Licensed under **[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)** (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`).
