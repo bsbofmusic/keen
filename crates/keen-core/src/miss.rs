@@ -599,42 +599,26 @@ fn chunk_ids_for_path(conn: &Connection, path: &str) -> Result<Vec<String>> {
     Ok(ids)
 }
 
-/// Use the same field matching as each arm that recalled this chunk. FTS5
-/// also folds diacritics, so the vector post-filter alone cannot explain every
-/// lexical exclusion.
+/// Both recall arms verify exclusions on the same original fields.
 fn matching_exclusion<'a>(
     conn: &Connection,
     hit: &Hit,
     ops: &'a Operators,
     tok_opts: TokenizeOptions,
 ) -> Result<Option<(&'a str, bool)>> {
-    let Some(scores) = &hit.score_breakdown else { return Ok(None) };
     let fields = conn.query_row(
-        "SELECT c.id, c.path, COALESCE(d.title, ''), COALESCE(c.heading, ''), c.text, c.meta_json
+        "SELECT c.path, COALESCE(d.title, ''), COALESCE(c.heading, ''), c.text, c.meta_json
          FROM chunks c LEFT JOIN docs d ON d.path = c.path WHERE c.chunk_id = ?1",
         [&hit.chunk_id],
-        |r| Ok((r.get::<_, i64>(0)?, [r.get::<_, String>(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?])),
+        |r| Ok([r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?]),
     ).optional()?;
-    let Some((rowid, [path, title, heading, text, meta_json])) = fields else { return Ok(None) };
+    let Some([path, title, heading, text, meta_json]) = fields else { return Ok(None) };
     let tags = extract_tags_text(&meta_json);
     let fields = [path.as_str(), &title, &heading, &text, &tags];
     for term in &ops.excluded {
-        if scores.vector_rank.is_some() {
-            let only = Operators { excluded: vec![term.clone()], ..Operators::default() };
-            if !only.accepts_fields(&fields, tok_opts) {
-                return Ok(Some((term, false)));
-            }
-        }
-        if scores.keyword_rank.is_some() {
-            if let Some(expr) = crate::lexical::exclusion_expr(std::slice::from_ref(term), tok_opts) {
-                let matched = conn.query_row(
-                    "SELECT EXISTS (SELECT 1 FROM fts WHERE rowid = ?1 AND fts MATCH ?2)",
-                    (rowid, expr), |r| r.get::<_, bool>(0),
-                )?;
-                if matched {
-                    return Ok(Some((term, false)));
-                }
-            }
+        let only = Operators { excluded: vec![term.clone()], ..Operators::default() };
+        if !only.accepts_fields(&fields, tok_opts) {
+            return Ok(Some((term, false)));
         }
     }
     for phrase in &ops.excluded_phrases {
@@ -861,7 +845,7 @@ include_by_default = true
         };
         for (query, term) in [
             ("现金流 -irrelevant -draft", "-draft"),
-            ("现金流 -cafe", "-cafe"),
+            ("现金流 -café", "-café"),
             (r#"现金流 -"café""#, "-\"café\""),
             (r#""现金流"-时间序列 -"资金流入 与 流出""#, "-\"资金流入 与 流出\""),
         ] {
@@ -872,8 +856,10 @@ include_by_default = true
             assert!(!exclusion.survived && exclusion.detail.contains(term), "{r:#?}");
             assert!(!exclusion.detail.contains("irrelevant"), "{r:#?}");
         }
-        let accent = ask(&cfg, r#"现金流 -"cafe""#, "a.md");
-        assert!(accent.found, "{accent:#?}");
+        for query in ["现金流 -cafe", r#"现金流 -"cafe""#] {
+            let accent = ask(&cfg, query, "a.md");
+            assert!(accent.found, "{accent:#?}");
+        }
         let r = ask(&cfg, r#""不存在的短语" -draft"#, "a.md");
         assert_eq!(r.dropped_at.as_deref(), Some("rrf_fusion"), "{r:#?}");
 

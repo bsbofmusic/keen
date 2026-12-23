@@ -21,7 +21,7 @@ pub const LOG_FILE: &str = "keen.log";
 pub const BACKUP_FILE: &str = "keen.log.1";
 pub const MAX_LOG_BYTES: u64 = 1024 * 1024;
 pub const MAX_LINE_BYTES: usize = 4096;
-pub const TAIL_READ_BYTES: u64 = 64 * 1024;
+pub const TAIL_READ_BYTES: u64 = MAX_LOG_BYTES;
 pub const LARGE_WAL_BYTES: u64 = 32 * 1024 * 1024;
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 const RECENT_EVENT_LIMIT: usize = 5;
@@ -108,7 +108,7 @@ pub struct DiagSummary {
     #[serde(default)]
     pub tail_bytes_scanned: u64,
     /// True when `log_bytes > tail_bytes_scanned`, i.e. the combined log is
-    /// larger than the 64 KiB tail window, so `counts_24h` is only a lower bound.
+    /// larger than the tail window, so `counts_24h` is only a lower bound.
     #[serde(default)]
     pub counts_24h_truncated: bool,
 }
@@ -582,7 +582,7 @@ mod tests {
     fn summarize_ignores_malformed_and_partial_head_lines() {
         let dir = tmpdir("malformed");
         let mut content = String::new();
-        // Fill > 64 KiB so summarize must seek to a non-zero offset and drop partial line.
+        // Fill past the tail budget so summarize must drop a partial line.
         let filler = serde_json::to_string(
             &LogEvent::new("warn", "slow_search").with_detail("a".repeat(300)),
         )
@@ -612,6 +612,20 @@ mod tests {
     }
 
     #[test]
+    fn a_132_kib_log_counts_every_event() {
+        let dir = tmpdir("tail-132k");
+        let event = serde_json::to_string(&LogEvent::new("warn", "slow_search")).unwrap();
+        let content = format!("{event:1023}\n").repeat(132);
+        assert_eq!(content.len(), 132 * 1024);
+        fs::write(dir.join(LOG_FILE), content).unwrap();
+        let summary = summarize(&dir, &[]);
+        assert_eq!(summary.tail_bytes_scanned, 132 * 1024);
+        assert_eq!(summary.counts_24h.slow_search, 132);
+        assert!(!summary.counts_24h_truncated);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn small_log_reports_full_tail_coverage_and_no_truncation() {
         let dir = tmpdir("tail-small");
         record(&dir, LogEvent::new("warn", "slow_search").with_detail("small"));
@@ -630,7 +644,7 @@ mod tests {
     #[test]
     fn oversized_log_reports_tail_cap_and_truncation_lower_bound() {
         let dir = tmpdir("tail-large");
-        // A rotation backup with > 64 KiB of valid events.
+        // A rotation backup with more valid events than the tail budget allows.
         let mut backup = String::new();
         let filler = serde_json::to_string(
             &LogEvent::new("error", "index_refresh_error").with_detail("b".repeat(300)),

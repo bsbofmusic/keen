@@ -542,10 +542,11 @@ fn window_response(
     obj.insert("stale".into(), json!(stale));
     if let Some((next_line, hint)) = truncated {
         obj.insert("truncated".into(), json!(true));
-        obj.insert("next_line".into(), json!(next_line));
         if let Some((needed, hint)) = hint {
             obj.insert("next_chunk_bytes".into(), json!(needed));
             obj.insert("hint".into(), json!(hint));
+        } else {
+            obj.insert("next_line".into(), json!(next_line));
         }
     }
     Value::Object(obj)
@@ -1002,7 +1003,7 @@ fn get_by_window(
         stale,
         line_cursor,
     ));
-    let hint = format!("increase max_bytes to at least {needed} or read fewer lines with max_lines");
+    let hint = format!("increase max_bytes to at least {needed} or fetch by chunk_id with ids");
     let minimal = window_response(
         rel,
         &c.name,
@@ -1019,7 +1020,7 @@ fn get_by_window(
         return Ok(minimal);
     }
     bail!(
-        "max_bytes ({budget}) is too small for the minimal response ({min_bytes} bytes); one line of `{rel}` needs {needed} bytes (or use max_lines 1)"
+        "max_bytes ({budget}) is too small for the minimal response ({min_bytes} bytes); one line of `{rel}` needs {needed} bytes (or fetch by chunk_id with ids)"
     );
 }
 
@@ -1592,7 +1593,7 @@ mod tests {
         assert!(small_detail.contains(&format!("tail_scanned={small_bytes},")), "{small_detail}");
         assert!(!small_detail.contains("[lower bound]"), "{small_detail}");
 
-        // Oversized log: 800 events blow past 64 KiB -> tail capped, lower bound.
+        // Rotate once so the two logs together exceed the tail budget.
         let big = fixture("tail-big", &[("a.md", "# A\n\nhello world\n")], false);
         index(&big);
         for i in 0..800 {
@@ -1600,7 +1601,7 @@ mod tests {
                 &big.index_dir,
                 keen_core::diaglog::LogEvent::new("warn", "slow_search")
                     .with_collection("wiki")
-                    .with_detail(format!("event-{i:04}-{}", "x".repeat(120))),
+                    .with_detail(format!("event-{i:04}-{}", "x".repeat(1500))),
             );
         }
         let checks = doctor_checks(&big.cfg, &big.index_dir);

@@ -15,7 +15,7 @@ pub struct PruneOptions {
     pub max_per_path: usize,
     /// Drop anything scoring below this.
     pub min_score: f32,
-    /// Drop a chunk whose line range touches the previous one from the same file.
+    /// Drop adjacent windows of the same document.
     pub dedup_adjacent: bool,
 }
 
@@ -76,12 +76,7 @@ fn file_key(h: &Hit) -> String {
 fn collapse_adjacent(hits: Vec<Hit>) -> Vec<Hit> {
     let mut out: Vec<Hit> = Vec::with_capacity(hits.len());
     for h in hits {
-        let overlaps = out.iter().any(|p| {
-            same_file(p, &h)
-                && (h.line_start <= p.line_end.saturating_add(1)
-                    && p.line_start <= h.line_end.saturating_add(1))
-        });
-        if !overlaps {
+        if !out.iter().any(|p| same_file(p, &h) && p.seq.abs_diff(h.seq) <= 1) {
             out.push(h);
         }
     }
@@ -150,6 +145,7 @@ mod tests {
     fn hit(id: &str, path: &str, score: f32, ls: usize, le: usize) -> Hit {
         Hit {
             chunk_id: id.into(),
+            seq: 0,
             collection: String::new(),
             path: path.into(),
             title: None,
@@ -205,18 +201,18 @@ mod tests {
 
     #[test]
     fn adjacent_chunks_collapse() {
-        let hits = vec![
-            hit("a", "same.md", 0.9, 1, 40),
-            hit("b", "same.md", 0.8, 38, 80),
-            hit("c", "same.md", 0.7, 200, 240),
+        let mut hits = vec![
+            hit("a", "same.md", 0.9, 1, 1),
+            hit("b", "same.md", 0.8, 1, 1),
+            hit("c", "same.md", 0.7, 1, 1),
         ];
+        for (seq, h) in hits.iter_mut().enumerate() { h.seq = seq; }
         let out = prune(
             hits,
             10,
             &PruneOptions { dedup_adjacent: true, max_per_path: 0, ..Default::default() },
         );
-        assert_eq!(out.len(), 2, "overlapping ranges must collapse: {out:?}");
-        assert!(out.iter().any(|h| h.chunk_id == "c"));
+        assert_eq!(ids(&out), ["a", "c"], "a long line can span distant chunks");
     }
 
     #[test]

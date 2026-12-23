@@ -789,6 +789,22 @@ fn get_max_bytes_caps_utf8_json_and_resumes_cleanly() {
 }
 
 #[test]
+fn oversized_first_line_suggests_chunk_id_without_a_looping_cursor() {
+    let body = format!("intro\n{}\nlast", "正文".repeat(5000));
+    let sb = Sandbox::offline("long-line", &[("a.md", &body)]);
+    sb.index(&[]);
+    let get = |cap: &str| sb.verb("get", &["--path", "a.md", "--from-line", "2", "--max-bytes", cap]);
+    let page = get("512").assert_code(0).json();
+    assert!(page.get("next_line").is_none(), "{page}");
+    assert_eq!(page["chunks"], serde_json::json!([]));
+    let error = get("1").assert_code(1).error();
+    for message in [page["hint"].as_str().unwrap(), &error] {
+        assert!(message.contains("chunk_id"), "{message}");
+        assert!(!message.contains("max_lines"), "{message}");
+    }
+}
+
+#[test]
 fn doctor_exits_1_until_the_collection_is_built() {
     let sb = Sandbox::offline("doctor", &notes());
 

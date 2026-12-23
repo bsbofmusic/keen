@@ -519,6 +519,9 @@ where
     I: IntoIterator<Item = &'a str>,
 {
     let mut out = HashMap::new();
+    if conn.query_row("SELECT 1 FROM links LIMIT 1", [], |_| Ok(())).is_err() {
+        return out;
+    }
     let Ok(mut stmt) = conn.prepare("SELECT COUNT(*) FROM links WHERE dst_path = ?1") else {
         return out;
     };
@@ -552,6 +555,14 @@ pub fn boost(degree: u32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_links_skip_candidate_lookups() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(LINKS_SCHEMA).unwrap();
+        let paths = ["a.md", "b.md"].into_iter().inspect(|_| panic!("unexpected lookup"));
+        assert!(indegrees_for(&conn, paths).is_empty());
+    }
 
     #[test]
     fn wikilinks_are_extracted_in_all_the_spellings_notes_use() {

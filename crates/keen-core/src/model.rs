@@ -77,6 +77,9 @@ pub struct Chunk {
 #[derive(Debug, Clone, Serialize)]
 pub struct Hit {
     pub chunk_id: String,
+    /// Internal chunk ordinal. Several windows can occupy one long source line.
+    #[serde(skip)]
+    pub seq: usize,
     /// The collection this hit was read from. A path is only unique inside one
     /// collection (`index.md` exists in many), so anything that groups hits by
     /// file, or fetches one back with `keen_get`, needs both.
@@ -421,6 +424,7 @@ mod view_tests {
     fn one_hit() -> Hit {
         Hit {
             chunk_id: "ck_1".into(),
+            seq: 0,
             collection: "vault".into(),
             path: "policy/a.md".into(),
             title: None,

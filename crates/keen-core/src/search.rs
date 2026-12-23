@@ -886,13 +886,14 @@ impl<'a> Engine<'a> {
                 any_vector_evidence = true;
             }
             for (rank, row) in slot.vec_rows.into_iter().enumerate() {
-                let VectorRow { text_hash, chunk_id: cid, path, line_start, line_end, distance } = row;
+                let VectorRow { text_hash, chunk_id: cid, path, seq, line_start, line_end, distance } = row;
                 let key = (name.clone(), cid);
                 cands.chunk_vec_capable.insert(key.clone(), slot.has_vectors);
                 cands.chunk_identity.entry(key.clone()).or_insert_with(|| ChunkIdentity {
                     key: (name.clone(), path),
                     direct: false,
                     text_hash,
+                    seq,
                     line_start,
                     line_end,
                 });
@@ -1044,6 +1045,7 @@ impl<'a> Engine<'a> {
             bd.recency_date = bdate.map(|d| d.text.clone());
             scored.push(Hit {
                 chunk_id: cand.key.1.clone(),
+                seq: id.seq,
                 collection: id.key.0.clone(),
                 path: id.key.1.clone(),
                 title: None,
@@ -1593,17 +1595,7 @@ impl<'a> Engine<'a> {
             identifier_split: ctx.sw.identifier_split,
         };
         if ctx.sw.proximity_boost {
-            // Proximity only boosts candidates already admitted by a retrieval
-            // arm. The normalized FTS exclusion expression serves bare terms.
-            let near_ex = lexical::exclusion_expr(&ctx.ops.excluded, ctx.tok_opts);
-            if let Ok(near) = crate::proximity::near_hits_with(
-                &conn,
-                ctx.clean_query,
-                ctx.filter_sql,
-                ARM_K,
-                near_ex.as_deref(),
-                ctx.sw.identifier_split,
-            ) {
+            if let Ok(near) = crate::proximity::near_hits_ops(&conn, ctx.clean_query, &lex_query) {
                 for (cid, rank) in near {
                     slot.proximity.push((cid, crate::proximity::boost(rank)));
                 }
@@ -1985,6 +1977,7 @@ struct ChunkIdentity {
     text_hash: String,
     key: (String, String),
     direct: bool,
+    seq: usize,
     line_start: usize,
     line_end: usize,
 }
@@ -2075,6 +2068,7 @@ impl CandidatePool {
                     key: (collection.name.clone(), h.path),
                     direct: !h.fallback && damping.is_none(),
                     text_hash: h.text_hash,
+                    seq: h.seq,
                     line_start: h.line_start,
                     line_end: h.line_end,
                 });
@@ -2145,6 +2139,7 @@ struct VectorRow {
     text_hash: String,
     chunk_id: String,
     path: String,
+    seq: usize,
     line_start: usize,
     line_end: usize,
     distance: f32,
@@ -2165,13 +2160,13 @@ fn resolve_vector_rows(
     let check_ops = !ops.is_plain();
     let quoted = crate::query::QuotedClauses::new(ops);
     let sql = if check_ops {
-        "SELECT c.chunk_id, c.path, c.line_start, c.line_end, COALESCE(d.title, ''), COALESCE(c.heading, ''), c.text, c.meta_json, c.text_hash
+        "SELECT c.chunk_id, c.path, c.line_start, c.line_end, c.seq, COALESCE(d.title, ''), COALESCE(c.heading, ''), c.text, c.meta_json, c.text_hash
          FROM vectors v
          JOIN chunks c ON c.chunk_id = v.chunk_id
          LEFT JOIN docs d ON d.path = c.path
          WHERE v.rowid = ?1"
     } else {
-        "SELECT c.chunk_id, c.path, c.line_start, c.line_end, c.text_hash FROM vectors v
+        "SELECT c.chunk_id, c.path, c.line_start, c.line_end, c.seq, c.text_hash FROM vectors v
          JOIN chunks c ON c.chunk_id = v.chunk_id WHERE v.rowid = ?1"
     };
     let mut stmt = conn.prepare_cached(sql)?;
@@ -2182,10 +2177,10 @@ fn resolve_vector_rows(
         let cid: String = r.get(0)?;
         let path: String = r.get(1)?;
         if check_ops {
-            let title: String = r.get(4)?;
-            let heading: String = r.get(5)?;
-            let text: String = r.get(6)?;
-            let meta_json: String = r.get(7)?;
+            let title: String = r.get(5)?;
+            let heading: String = r.get(6)?;
+            let text: String = r.get(7)?;
+            let meta_json: String = r.get(8)?;
             let tags = extract_tags_text(&meta_json);
             let fields = [&*path, &title, &heading, &text, &tags];
             if !quoted.accepts_fields(&fields) || !ops.accepts_bare(&fields, tok_opts) {
@@ -2194,7 +2189,8 @@ fn resolve_vector_rows(
         }
         let line_start = r.get::<_, u32>(2)? as usize;
         let line_end = r.get::<_, u32>(3)? as usize;
-        out.push(VectorRow { text_hash: r.get("text_hash")?, chunk_id: cid, path, line_start, line_end, distance });
+        let seq = r.get::<_, u32>(4)? as usize;
+        out.push(VectorRow { text_hash: r.get("text_hash")?, chunk_id: cid, path, seq, line_start, line_end, distance });
         if out.len() >= want {
             break;
         }
@@ -2575,7 +2571,7 @@ include_by_default = true
                 )
             });
             assert_eq!(h.collection, "c", "identity lost on {path}");
-            assert_eq!((h.line_start, h.line_end), (1, 3), "wrong span on {path}");
+            assert_eq!((h.line_start, h.line_end), (1, 2), "wrong span on {path}");
             assert!(!h.snippet.is_empty(), "no snippet on {path}");
             let rank = h.score_breakdown.as_ref().and_then(|b| b.keyword_rank).unwrap();
             assert!(rank > 100, "{path} ranked {rank}, expected rank > 100");
@@ -3063,6 +3059,7 @@ mod autocut_order {
     fn hit(id: &str, path: &str, score: f32) -> Hit {
         Hit {
             chunk_id: id.into(),
+            seq: 0,
             collection: String::new(),
             path: path.into(),
             title: None,

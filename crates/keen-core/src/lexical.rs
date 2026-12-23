@@ -12,7 +12,7 @@
 use crate::model::Hit;
 use crate::query::{has_indexable_text, QuotedClauses};
 use anyhow::Result;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, types::Value, Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
 
 /// Weight vector, kept in one place so `bm25()` and any test agree.
@@ -39,6 +39,7 @@ pub struct LexicalCandidate {
     /// candidate: pruning needs it to judge adjacency and per-file quota.
     pub line_start: usize,
     pub line_end: usize,
+    pub seq: usize,
     pub rank: usize,
     pub bm25_raw: f32,
     pub bm25_norm: f32,
@@ -101,6 +102,170 @@ pub fn search(
 /// Re-exported from [`crate::query::MAX_EXCLUSIONS`] so parser and arms agree.
 pub use crate::query::MAX_EXCLUSIONS;
 
+/// Words that appear verbatim in the FTS breadcrumb header (`[path]`, `[src]`,
+/// `source_type=...`, etc.) and therefore cannot be excluded via FTS alone
+/// without risking false exclusion of chunks whose prose never mentions them.
+const BREADCRUMB_RESERVED: &[&str] = &[
+    "path",
+    "heading",
+    "date",
+    "src",
+    "type",
+    "status",
+    "confidence",
+    "source_type",
+    "source",
+];
+
+/// SQLite `GLOB` pattern matching any character that FTS5 `unicode61
+/// remove_diacritics 2` could fold into an ASCII letter or digit (Latin
+/// extended/diacritics, combining marks, presentation ligatures, and fullwidth
+/// ASCII alphanumerics — deliberately excluding CJK ideographs and Chinese
+/// fullwidth punctuation such as `，` and `：`).
+const DIACRITIC_OR_FULLWIDTH_GLOB: &str = "*[\u{00AA}\u{00B2}-\u{00B5}\u{00B9}-\u{00BA}\u{00C0}-\u{036F}\u{1AB0}-\u{1EFF}\u{2C60}-\u{2C7F}\u{A720}-\u{A7FF}\u{FB00}-\u{FB4F}\u{FE20}-\u{FE2F}\u{FF10}-\u{FF19}\u{FF21}-\u{FF3A}\u{FF41}-\u{FF5A}]*";
+
+/// Only push down FTS matches equivalent to [`crate::query::Operators::accepts_bare`]
+/// under the breadcrumb and diacritic guards. Other rows need original-field checks.
+#[derive(Debug, Default)]
+pub(crate) struct PushdownExclusions {
+    /// `(fts_phrase, raw_cjk, is_multi_char)`
+    cjk_phrases: Vec<(String, String, bool)>,
+    /// `(fts_phrase, lowercase_ascii_word)`
+    ascii_words: Vec<(String, String)>,
+}
+
+impl PushdownExclusions {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.cjk_phrases.is_empty() && self.ascii_words.is_empty()
+    }
+}
+
+/// Partition bare exclusions into the subset that can be safely pushed down
+/// into SQLite before ranking without ever falsely excluding a row.
+pub(crate) fn pushdown_bare_exclusions(
+    excluded: &[String],
+    tok_opts: crate::tokenize::TokenizeOptions,
+) -> PushdownExclusions {
+    let mut out = PushdownExclusions::default();
+    // FTS is always indexed with `identifier_split = true`; if the caller turned
+    // it off for this query, leave all exclusions to field verification.
+    if !tok_opts.identifier_split {
+        return out;
+    }
+    let mut seen = std::collections::HashSet::new();
+    for raw in excluded.iter().take(MAX_EXCLUSIONS) {
+        if raw.is_empty() {
+            continue;
+        }
+        if raw.chars().all(crate::tokenize::is_cjk_char) {
+            let toks = crate::tokenize::index_text_with(raw, tok_opts);
+            if !toks.is_empty() && seen.insert(toks.clone()) {
+                let is_multi = raw.chars().nth(1).is_some();
+                out.cjk_phrases.push((format!("\"{toks}\""), raw.clone(), is_multi));
+            }
+            continue;
+        }
+        if raw.len() >= 2 && raw.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            let lower = raw.to_ascii_lowercase();
+            let parts = crate::tokenize::split_identifier(raw);
+            if parts.len() == 1
+                && parts[0] == lower
+                && !BREADCRUMB_RESERVED.contains(&lower.as_str())
+                && seen.insert(lower.clone())
+            {
+                out.ascii_words.push((format!("\"{lower}\""), lower));
+            }
+        }
+    }
+    out
+}
+
+/// Guard ensuring none of the five metadata fields injected into the FTS
+/// breadcrumb (`date`, `status`, `confidence`, `source_type`, `extra.type`)
+/// contains non-ASCII characters (so a CJK match cannot come from breadcrumbs).
+const META_BREADCRUMB_ASCII_SQL: &str = "json_valid(c2.meta_json) \
+    AND length(COALESCE(json_extract(c2.meta_json, '$.date'), '')) = octet_length(COALESCE(json_extract(c2.meta_json, '$.date'), '')) \
+    AND length(COALESCE(json_extract(c2.meta_json, '$.status'), '')) = octet_length(COALESCE(json_extract(c2.meta_json, '$.status'), '')) \
+    AND length(COALESCE(json_extract(c2.meta_json, '$.confidence'), '')) = octet_length(COALESCE(json_extract(c2.meta_json, '$.confidence'), '')) \
+    AND length(COALESCE(json_extract(c2.meta_json, '$.source_type'), '')) = octet_length(COALESCE(json_extract(c2.meta_json, '$.source_type'), '')) \
+    AND NOT EXISTS (SELECT 1 FROM json_each(c2.meta_json, '$.extra') e \
+        WHERE json_extract(e.value, '$[0]') = 'type' \
+          AND length(COALESCE(json_extract(e.value, '$[1]'), '')) != octet_length(COALESCE(json_extract(e.value, '$[1]'), '')))";
+
+impl PushdownExclusions {
+    pub(crate) fn append_sql(&self, rowid: &str, clauses: &mut Vec<String>, args: &mut Vec<Value>) {
+        // Each exclusion runs its guards inside a `c.id NOT IN (SELECT c2.id ...)`
+        // subquery driven by `c2.id IN (SELECT rowid FROM fts WHERE fts MATCH ?)`.
+        // SQLite resolves the FTS hit set first and probes `chunks` by primary key,
+        // so `GLOB` / `json_extract` / `json_each` never scan non-matching rows
+        // even on a 200k+ chunk collection.
+        for (fts_phrase, raw, is_multi) in &self.cjk_phrases {
+            args.push(Value::Text(fts_phrase.clone()));
+            let p_fts = args.len();
+            if *is_multi {
+                args.push(Value::Text(raw.clone()));
+                let p_raw = args.len();
+                // Multi-char CJK could theoretically bridge the end of a
+                // CJK breadcrumb heading into the start of `chunks.text`.
+                // Confirm either a real substring in one of the indexed
+                // text columns or that heading+path are pure ASCII.
+                clauses.push(format!(
+                    "{rowid} NOT IN (SELECT c2.id FROM chunks c2 LEFT JOIN docs d2 ON d2.path = c2.path \
+                     WHERE c2.id IN (SELECT rowid FROM fts WHERE fts MATCH ?{p_fts}) \
+                     AND {META_BREADCRUMB_ASCII_SQL} \
+                     AND (INSTR(c2.text, ?{p_raw}) > 0 \
+                          OR INSTR(COALESCE(c2.heading, ''), ?{p_raw}) > 0 \
+                          OR INSTR(COALESCE(d2.title, ''), ?{p_raw}) > 0 \
+                          OR INSTR(c2.path, ?{p_raw}) > 0 \
+                          OR (length(COALESCE(c2.heading, '')) = octet_length(COALESCE(c2.heading, '')) \
+                              AND length(c2.path) = octet_length(c2.path))))"
+                ));
+            } else {
+                clauses.push(format!(
+                    "{rowid} NOT IN (SELECT c2.id FROM chunks c2 \
+                     WHERE c2.id IN (SELECT rowid FROM fts WHERE fts MATCH ?{p_fts}) \
+                     AND {META_BREADCRUMB_ASCII_SQL})"
+                ));
+            }
+        }
+        if !self.ascii_words.is_empty() {
+            args.push(Value::Text(DIACRITIC_OR_FULLWIDTH_GLOB.to_string()));
+            let p_glob = args.len();
+            // unicode61 also splits `fooBar-baz` at the hyphen. The indexed
+            // subwords are foo, bar and baz, so `-foobar` needs a raw check.
+            let no_diacritics = format!(
+                "NOT (c2.path GLOB ?{p_glob} \
+                 OR COALESCE(d2.title, '') GLOB ?{p_glob} \
+                 OR COALESCE(c2.heading, '') GLOB ?{p_glob} \
+                 OR c2.text GLOB ?{p_glob} \
+                 OR c2.meta_json GLOB ?{p_glob})"
+            );
+            for (fts_phrase, lower) in &self.ascii_words {
+                args.push(Value::Text(fts_phrase.clone()));
+                let p_fts = args.len();
+                args.push(Value::Text(lower.clone()));
+                let p_low = args.len();
+                let fields = "lower(c2.path || ' ' || coalesce(d2.title, '') || ' ' || coalesce(c2.heading, '') || ' ' || c2.text || ' ' || coalesce(json_extract(c2.meta_json, '$.tags'), ''))";
+                clauses.push(format!(
+                    "{rowid} NOT IN (SELECT c2.id FROM chunks c2 LEFT JOIN docs d2 ON d2.path = c2.path \
+                     WHERE c2.id IN (SELECT rowid FROM fts WHERE fts MATCH ?{p_fts}) \
+                     AND {META_BREADCRUMB_ASCII_SQL} \
+                     AND INSTR(lower(COALESCE(json_extract(c2.meta_json, '$.date'), '')), ?{p_low}) = 0 \
+                     AND INSTR(lower(COALESCE(json_extract(c2.meta_json, '$.status'), '')), ?{p_low}) = 0 \
+                     AND INSTR(lower(COALESCE(json_extract(c2.meta_json, '$.confidence'), '')), ?{p_low}) = 0 \
+                      AND INSTR(lower(COALESCE(json_extract(c2.meta_json, '$.source_type'), '')), ?{p_low}) = 0 \
+                      AND {fields} NOT GLOB ('*[-_]' || ?{p_low} || '*') \
+                      AND {fields} NOT GLOB ('*' || ?{p_low} || '[-_]*') \
+                     AND NOT EXISTS (SELECT 1 FROM json_each(c2.meta_json, '$.extra') e \
+                         WHERE json_extract(e.value, '$[0]') = 'type' \
+                           AND INSTR(lower(COALESCE(json_extract(e.value, '$[1]'), '')), ?{p_low}) > 0) \
+                     AND {no_diacritics})"
+                ));
+            }
+        }
+    }
+}
+
 /// Run BM25F honouring `"exact phrase"` and `-exclusion`.
 ///
 /// Tries the strict (AND-of-phrases) form first and falls back to the loose
@@ -120,12 +285,7 @@ pub fn search_ops(conn: &Connection, q: &LexQuery<'_>) -> Result<(Vec<LexicalCan
     let (((strict, loose), _), bigram_pairs) =
         crate::tokenize::match_exprs_tiered_with_pairs_and_opts(base, opts);
     let phrase_expr = phrase_anchor_expr(&q.ops.phrases);
-    let exclude_expr = exclusion_expr(&q.ops.excluded, opts);
-    let quoted = q.ops.has_quotes().then(|| QuotedClauses::new(q.ops));
-    let run = |expr: &str, limit| match &quoted {
-        Some(quoted) => run_quoted_match(conn, expr, q.filter, limit, exclude_expr.as_deref(), quoted),
-        None => run_match(conn, expr, q.filter, limit, exclude_expr.as_deref()),
-    };
+    let run = |expr: &str, limit| run_ops_match(conn, expr, q, limit);
 
     // Nothing to rank on at all (a query that is only exclusions was rejected at
     // parse time, so this means the base text tokenized to nothing).
@@ -153,8 +313,27 @@ pub fn search_ops(conn: &Connection, q: &LexQuery<'_>) -> Result<(Vec<LexicalCan
         return Ok((out, false));
     }
 
-    // Tier 2: OR the base segments, keep the operator clauses hard. Damped: a hit
-    // on one of three segments must not outrank a document matching all three.
+    // Retry the normal AND/OR tiers once after separating every ASCII/CJK
+    // boundary. An AND match still satisfies all terms and keeps full weight.
+    if crate::tokenize::has_cjk(base) && base.bytes().any(|b| b.is_ascii_alphanumeric()) {
+        let mut spaced = String::new();
+        let mut prev = ' ';
+        for ch in base.chars() {
+            if (prev.is_ascii_alphanumeric() && crate::tokenize::is_cjk_char(ch))
+                || (crate::tokenize::is_cjk_char(prev) && ch.is_ascii_alphanumeric())
+            {
+                spaced.push(' ');
+            }
+            spaced.push(ch);
+            prev = ch;
+        }
+        if spaced != base {
+            let ops = crate::query::Operators { text: spaced, ..q.ops.clone() };
+            return search_ops(conn, &LexQuery { ops: &ops, ..*q });
+        }
+    }
+
+    // Tier 2: OR the base segments, keep the operator clauses hard.
     if let Some(loose) = loose {
         let loose_full = match &phrase_expr {
             Some(p) => format!("({loose}) AND {p}"),
@@ -227,32 +406,6 @@ fn phrase_anchor_expr(phrases: &[String]) -> Option<String> {
     Some(anchors.join(" AND "))
 }
 
-/// `"a" OR "b"` for the excluded terms, or `None` when there are none.
-pub(crate) fn exclusion_expr(
-    excluded: &[String],
-    opts: crate::tokenize::TokenizeOptions,
-) -> Option<String> {
-    let parts: Vec<String> = excluded
-        .iter()
-        .take(MAX_EXCLUSIONS)
-        .filter_map(|e| {
-            let toks = crate::tokenize::index_text_with(e, opts);
-            if toks.is_empty() {
-                None
-            } else {
-                Some(format!("\"{toks}\""))
-            }
-        })
-        .collect();
-    if parts.is_empty() {
-        None
-    } else if parts.len() == 1 {
-        Some(parts.into_iter().next().unwrap())
-    } else {
-        Some(format!("({})", parts.join(" OR ")))
-    }
-}
-
 /// How many distinct files a candidate window should be able to represent.
 ///
 /// A quota of `max_per_path` chunks per file is useless if the window itself
@@ -303,24 +456,19 @@ fn widen_if_narrow(
 ///
 /// This tier spends one `COUNT(*)` probe plus one widening `MATCH` per pair, and
 /// a legal 2 KiB query of unspaced CJK yields ~680 pairs. Bounding the pair
-/// count bounds the whole tier; the leading pairs are kept because that is
-/// where a sentence carries its meaning, and a caller with a longer query
-/// should split it rather than pay for it here.
+/// count bounds the whole tier. Retain both ends so a specific trailing
+/// term survives even when a long query opens with generic prose.
 const MAX_SELECTIVE_BIGRAMS: usize = 32;
 
 /// Deduplicate and cap tier-3 bigram pairs in first-seen order so both
 /// `run_selective_bigrams` (probes and widening loop) and the post-tier
 /// `widen_if_narrow` share the exact same bounded pair set.
 fn cap_bigram_pairs(pairs: &[String]) -> Vec<&str> {
-    let mut out = Vec::new();
-    for pair in pairs {
-        let s = pair.as_str();
-        if !out.contains(&s) {
-            out.push(s);
-            if out.len() >= MAX_SELECTIVE_BIGRAMS {
-                break;
-            }
-        }
+    let mut seen = HashSet::new();
+    let mut out: Vec<_> = pairs.iter().map(String::as_str).filter(|s| seen.insert(*s)).collect();
+    if out.len() > MAX_SELECTIVE_BIGRAMS {
+        let half = MAX_SELECTIVE_BIGRAMS / 2;
+        out.drain(half..out.len() - half);
     }
     out
 }
@@ -409,64 +557,112 @@ fn match_conditions(
     (sql, args)
 }
 
+pub(crate) fn run_ops_match(
+    conn: &Connection,
+    expr: &str,
+    q: &LexQuery<'_>,
+    limit: usize,
+) -> Result<Vec<LexicalCandidate>> {
+    let token = q.ops.text.trim();
+    // C++ and C# still get hybrid retrieval. FTS alone loses the suffix.
+    let symbolic = token.ends_with(['+', '#']) && token.bytes().all(|b| b.is_ascii_graphic());
+    let exact = !token.is_empty() && (crate::fuse::is_strict_exact_query(q.ops) || symbolic);
+    if !exact && !q.ops.has_quotes() && q.ops.excluded.is_empty() {
+        return run_match(conn, expr, q.filter, limit, None);
+    }
+    // FTS loses separators, so a/b/c also admits a b c. Verify the identifier
+    // with the same field boundaries and case folding as a quoted phrase.
+    if exact {
+        let mut ops = q.ops.clone();
+        ops.phrases.push(token.into());
+        let anchors = phrase_anchor_expr(&ops.phrases);
+        return run_quoted_match(conn, anchors.as_deref().unwrap_or(expr), q, limit, &QuotedClauses::new(&ops));
+    }
+    run_quoted_match(conn, expr, q, limit, &QuotedClauses::new(q.ops))
+}
+
 fn run_quoted_match(
     conn: &Connection,
     expr: &str,
-    filter_sql: Option<&crate::filter::CompiledFilter>,
+    q: &LexQuery<'_>,
     limit: usize,
-    exclude: Option<&str>,
     quoted: &QuotedClauses,
 ) -> Result<Vec<LexicalCandidate>> {
     // Sort only ids and scores. Read stored text in that order and stop at
     // `limit` survivors, so a high-ranked normalized alias cannot crowd out an
     // exact match or incorrectly suppress the fallback tiers.
-    let (conditions, args) = match_conditions(expr, filter_sql, exclude);
-    let join = if filter_sql.is_some() { " JOIN chunks c ON c.id = fts.rowid" } else { "" };
+    let opts = crate::tokenize::TokenizeOptions { identifier_split: q.identifier_split };
+    let (mut conditions, mut args) = match_conditions(expr, q.filter, None);
+    let mut clauses = Vec::new();
+    pushdown_bare_exclusions(&q.ops.excluded, opts).append_sql("fts.rowid", &mut clauses, &mut args);
+    for clause in clauses {
+        conditions.push_str(" AND ");
+        conditions.push_str(&clause);
+    }
+    let join = if q.filter.is_some() { " JOIN chunks c ON c.id = fts.rowid" } else { "" };
     let sql = format!(
         "SELECT fts.rowid, bm25(fts, {WEIGHTS}) AS score FROM fts{join}
-         {conditions} ORDER BY score ASC, fts.rowid ASC"
+         {conditions} ORDER BY score ASC, fts.rowid ASC LIMIT ? OFFSET ?"
     );
     let mut ranked = conn.prepare_cached(&sql)?;
-    let mut rows = ranked.query(rusqlite::params_from_iter(&args))?;
     let mut fields = conn.prepare_cached(
-        "SELECT c.chunk_id, c.path, COALESCE(d.title, ''), COALESCE(c.heading, ''), c.text, c.meta_json, c.line_start, c.line_end, c.text_hash
+        "SELECT c.chunk_id, c.path, COALESCE(d.title, ''), COALESCE(c.heading, ''), c.text, c.meta_json, c.line_start, c.line_end, c.seq, c.text_hash
          FROM chunks c LEFT JOIN docs d ON d.path = c.path WHERE c.id = ?1",
     )?;
     let mut out = Vec::new();
+    // Grow geometrically when many normalized aliases precede a real hit.
+    // Bound each page, not total recall: a valid row may follow many pages.
+    const MAX_BATCH: i64 = 4096;
+    let mut batch = limit.clamp(64, MAX_BATCH as usize) as i64;
+    let mut offset = 0i64;
     while out.len() < limit {
-        let Some(row) = rows.next()? else { break };
-        let mut raw_rows = fields.query([row.get::<_, i64>(0)?])?;
-        let Some(raw_row) = raw_rows.next()? else { continue };
-        let path: String = raw_row.get(1)?;
-        let title: String = raw_row.get(2)?;
-        let heading: String = raw_row.get(3)?;
-        let text: String = raw_row.get(4)?;
-        let meta: String = raw_row.get(5)?;
-        // `u32` rejects a negative line number outright; a plain `as usize`
-        // would wrap it into a huge span.
-        let line_start: u32 = raw_row.get(6)?;
-        let line_end: u32 = raw_row.get(7)?;
-        let tags = crate::search::extract_tags_text(&meta);
-        if !quoted.accepts_fields(&[&path, &title, &heading, &text, &tags]) {
-            continue;
+        let page = [Value::Integer(batch), Value::Integer(offset)];
+        let mut rows = ranked.query(rusqlite::params_from_iter(args.iter().chain(&page)))?;
+        let start = offset;
+        while let Some(row) = rows.next()? {
+            offset += 1;
+            let mut raw_rows = fields.query([row.get::<_, i64>(0)?])?;
+            let Some(raw_row) = raw_rows.next()? else { continue };
+            let path: String = raw_row.get(1)?;
+            let title: String = raw_row.get(2)?;
+            let heading: String = raw_row.get(3)?;
+            let text: String = raw_row.get(4)?;
+            let meta: String = raw_row.get(5)?;
+            // `u32` rejects a negative line number outright; a plain `as usize`
+            // would wrap it into a huge span.
+            let line_start: u32 = raw_row.get(6)?;
+            let line_end: u32 = raw_row.get(7)?;
+            let tags = crate::search::extract_tags_text(&meta);
+            let original: [&str; 5] = [&path, &title, &heading, &text, &tags];
+            if !quoted.accepts_fields(&original) || !q.ops.accepts_bare(&original, opts) {
+                continue;
+            }
+            let raw = row.get(1)?;
+            out.push(LexicalCandidate {
+                chunk_id: raw_row.get(0)?,
+                text_hash: raw_row.get("text_hash")?,
+                path,
+                seq: raw_row.get::<_, u32>(8)? as usize,
+                line_start: line_start as usize,
+                line_end: line_end as usize,
+                rank: out.len() + 1,
+                bm25_raw: raw,
+                bm25_norm: bm25_to_score(raw),
+                fallback: false,
+            });
+            if out.len() == limit {
+                return Ok(out);
+            }
         }
-        let raw = row.get(1)?;
-        out.push(LexicalCandidate {
-            chunk_id: raw_row.get(0)?,
-            text_hash: raw_row.get("text_hash")?,
-            path,
-            line_start: line_start as usize,
-            line_end: line_end as usize,
-            rank: out.len() + 1,
-            bm25_raw: raw,
-            bm25_norm: bm25_to_score(raw),
-            fallback: false,
-        });
+        if offset - start < batch {
+            break;
+        }
+        batch = (batch * 2).min(MAX_BATCH);
     }
     Ok(out)
 }
 
-fn run_match(
+pub(crate) fn run_match(
     conn: &Connection,
     expr: &str,
     filter_sql: Option<&crate::filter::CompiledFilter>,
@@ -477,7 +673,7 @@ fn run_match(
     let limit_ph = args.len() + 1;
     let sql = if filter_sql.is_some() {
         format!(
-            "SELECT c.chunk_id, c.path, bm25(fts, {WEIGHTS}) AS score, c.line_start, c.line_end, c.text_hash
+            "SELECT c.chunk_id, c.path, bm25(fts, {WEIGHTS}) AS score, c.line_start, c.line_end, c.seq, c.text_hash
              FROM fts JOIN chunks c ON c.id = fts.rowid
              {conditions} ORDER BY score ASC, fts.rowid ASC LIMIT ?{limit_ph}"
         )
@@ -485,7 +681,7 @@ fn run_match(
         // Deferred JOIN: rank inside FTS5 first and only fetch `chunks` rows
         // for the top `limit` hits instead of joining every match.
         format!(
-            "SELECT c.chunk_id, c.path, t.score, c.line_start, c.line_end, c.text_hash
+            "SELECT c.chunk_id, c.path, t.score, c.line_start, c.line_end, c.seq, c.text_hash
              FROM (
                  SELECT rowid, bm25(fts, {WEIGHTS}) AS score
                  FROM fts
@@ -508,6 +704,7 @@ fn run_match(
             chunk_id: r.get(0)?,
             text_hash: r.get("text_hash")?,
             path: r.get(1)?,
+            seq: r.get::<_, u32>(5)? as usize,
             line_start: r.get::<_, u32>(3)? as usize,
             line_end: r.get::<_, u32>(4)? as usize,
             rank: out.len() + 1,
@@ -600,6 +797,7 @@ pub fn hydrate(
                 path,
                 title,
                 heading,
+                seq: usize::try_from(seq)?,
                 line_start: ls as usize,
                 line_end: le as usize,
                 score: 0.0,
@@ -951,6 +1149,7 @@ mod fallback_damping_tests {
                 text_hash: String::new(),
                 chunk_id: "a".into(),
                 path: "a.md".into(),
+                seq: 0,
                 line_start: 1,
                 line_end: 10,
                 rank: 1,
@@ -962,6 +1161,7 @@ mod fallback_damping_tests {
                 text_hash: String::new(),
                 chunk_id: "b".into(),
                 path: "b.md".into(),
+                seq: 0,
                 line_start: 1,
                 line_end: 10,
                 rank: 2,
@@ -978,8 +1178,8 @@ mod fallback_damping_tests {
     #[test]
     fn damping_preserves_relative_order() {
         let mut hits = vec![
-            LexicalCandidate { text_hash: String::new(), chunk_id: "a".into(), path: "a.md".into(), line_start: 1, line_end: 10, rank: 1, bm25_raw: -8.0, bm25_norm: 0.9, fallback: false },
-            LexicalCandidate { text_hash: String::new(), chunk_id: "b".into(), path: "b.md".into(), line_start: 1, line_end: 10, rank: 2, bm25_raw: -4.0, bm25_norm: 0.4, fallback: false },
+            LexicalCandidate { text_hash: String::new(), chunk_id: "a".into(), path: "a.md".into(), seq: 0, line_start: 1, line_end: 10, rank: 1, bm25_raw: -8.0, bm25_norm: 0.9, fallback: false },
+            LexicalCandidate { text_hash: String::new(), chunk_id: "b".into(), path: "b.md".into(), seq: 0, line_start: 1, line_end: 10, rank: 2, bm25_raw: -4.0, bm25_norm: 0.4, fallback: false },
         ];
         damp(&mut hits);
         assert!(hits[0].bm25_norm > hits[1].bm25_norm);
@@ -1139,6 +1339,7 @@ mod diversity_tests {
         }
         for (query, want, fallback) in [
             (r#""C++""#, vec!["c3"], false),
+            ("C++", vec!["c3"], false),
             (r#"baseline extra "C++""#, vec!["c3"], true),
             (r#"baseline "***""#, vec!["c3"], false),
             (r#"baseline -extra -"C++""#, vec!["c4", "c5", "c6"], false),
@@ -1180,13 +1381,15 @@ mod diversity_tests {
         let capped = super::cap_bigram_pairs(&many);
         assert_eq!(capped.len(), super::MAX_SELECTIVE_BIGRAMS);
         assert_eq!(capped[0], "\"t0 u0\"");
-        assert_eq!(capped[super::MAX_SELECTIVE_BIGRAMS - 1], "\"t31 u31\"");
+        assert_eq!(capped[15], "\"t15 u15\"");
+        assert_eq!(capped[16], "\"t84 u84\"");
+        assert_eq!(capped[31], "\"t99 u99\"");
     }
 
     #[test]
     fn cap_bigram_pairs_dedups_a_repeated_overflow() {
         // 40 distinct pairs, each listed twice: de-dup leaves 40, the cap keeps
-        // the first 32 in first-seen order.
+        // 16 from each end.
         let mut pairs = Vec::new();
         for i in 0..40 {
             let s = format!("\"a{i} b{i}\"");
@@ -1196,7 +1399,7 @@ mod diversity_tests {
         let capped = super::cap_bigram_pairs(&pairs);
         assert_eq!(capped.len(), super::MAX_SELECTIVE_BIGRAMS);
         assert_eq!(capped[0], "\"a0 b0\"");
-        assert_eq!(capped[super::MAX_SELECTIVE_BIGRAMS - 1], "\"a31 b31\"");
+        assert_eq!(capped[super::MAX_SELECTIVE_BIGRAMS - 1], "\"a39 b39\"");
     }
 }
 
@@ -1315,7 +1518,8 @@ mod selective_bigram_tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE chunks(id INTEGER PRIMARY KEY, chunk_id TEXT, path TEXT, text_hash TEXT DEFAULT '',
-                 line_start INTEGER, line_end INTEGER, text TEXT);
+                 seq INTEGER DEFAULT 42, line_start INTEGER, line_end INTEGER, text TEXT, heading TEXT, meta_json TEXT DEFAULT '{}');
+             CREATE TABLE docs(path TEXT PRIMARY KEY, title TEXT);
              CREATE VIRTUAL TABLE fts USING fts5(chunk_id UNINDEXED, path, title, heading, body, tags, content='');",
         )
         .unwrap();
@@ -1334,6 +1538,57 @@ mod selective_bigram_tests {
             .unwrap();
         }
         conn
+    }
+
+    #[test]
+    fn bare_and_quoted_exclusions_ignore_index_only_breadcrumbs() {
+        let conn = conn_with(&["[path] [src] status=draft 沉没成本 café", "沉没成本 path status draft cafe"]);
+        conn.execute("UPDATE chunks SET text = '沉没成本 café', meta_json = ?1 WHERE id = 1", [r#"{"status":"draft"}"#]).unwrap();
+        for ex in ["-path", "-status", "-draft", r#"-"path""#, "-cafe"] {
+            let ops = crate::query::Operators::parse(&format!("沉没成本 {ex}")).unwrap();
+            let hits = search_ops(&conn, &LexQuery::new(&ops, 10)).unwrap().0;
+            assert_eq!(hits.iter().map(|h| h.chunk_id.as_str()).collect::<Vec<_>>(), ["c1"], "{ex}");
+            let near = crate::proximity::near_hits_ops(&conn, "沉没 成本", &LexQuery::new(&ops, 10)).unwrap();
+            assert_eq!(near, HashMap::from([("c1".into(), 1)]), "{ex}");
+        }
+        let conn = conn_with(&["token fooBar-baz", "token foobar"]);
+        let ops = crate::query::Operators::parse("token -foobar").unwrap();
+        let hits = search_ops(&conn, &LexQuery::new(&ops, 10)).unwrap().0;
+        assert_eq!(hits.iter().map(|h| h.chunk_id.as_str()).collect::<Vec<_>>(), ["c1"]);
+    }
+
+    #[test]
+    fn strict_path_skips_normalized_aliases_across_ranked_batches() {
+        let mut rows = vec!["a b c"; 300];
+        rows.push("a/b/c");
+        let conn = conn_with(&rows);
+        for query in ["a/b/c", r#""a/b/c""#] {
+            let ops = crate::query::Operators::parse(query).unwrap();
+            let hits = search_ops(&conn, &LexQuery::new(&ops, 1)).unwrap().0;
+            assert_eq!(hits[0].chunk_id, "c301");
+            assert_eq!(hits[0].seq, 42);
+        }
+        let conn = conn_with(&["/myApi/status"]);
+        assert_eq!(search(&conn, "/myapi/status", None, 1).unwrap().0.len(), 1);
+    }
+
+    #[test]
+    fn mixed_script_relaxes_only_after_a_phrase_miss() {
+        let conn = conn_with(&["Keen 支持语义搜索", "语义搜索", "Keen 关键字"]);
+        for (query, want, fallback) in [
+            ("Keen语义搜索", "c1", false),
+            ("Keen语义搜索 支持", "c1", false),
+            ("Keen关键字", "c3", false),
+            ("Keen不存在", "c1", true),
+        ] {
+            let (hits, relaxed) = search(&conn, query, None, 10).unwrap();
+            assert!(hits.iter().any(|h| h.chunk_id == want), "{query}");
+            assert_eq!(relaxed, fallback);
+            assert!(hits.iter().all(|hit| hit.fallback == fallback));
+            if !fallback {
+                assert_eq!(hits.len(), 1);
+            }
+        }
     }
 
     #[test]

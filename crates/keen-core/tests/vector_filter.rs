@@ -241,7 +241,9 @@ fn narrow_filter_recalls_a_vector_behind_405_closer_drafts() {
 #[test]
 fn document_filters_include_later_chunks_but_mixed_filters_match_each_chunk() {
     for quant in ["int8", "f32"] {
-        let fixture = Fixture::with_corpus("multi-chunk", quant, 2, 8);
+        let mut fixture = Fixture::with_corpus("multi-chunk", quant, 2, 8);
+        // Assert both adjacent windows made it through the SQL filter.
+        fixture.cfg.search.dedup_adjacent = false;
         let engine = Engine::new(&fixture.cfg, fixture.root.clone());
         let conn = schema::open_rw(&engine.db_path("wiki"), 8, quant).unwrap();
         conn.execute(

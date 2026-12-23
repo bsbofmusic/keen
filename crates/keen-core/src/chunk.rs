@@ -654,7 +654,7 @@ fn emit(
         ),
         seq,
         line_start: index.line_of(start),
-        line_end: index.line_of(end),
+        line_end: index.line_of(start + slice.trim_end_matches(['\r', '\n']).len() - 1),
         heading,
         text: text.to_string(),
         text_hash,
@@ -806,6 +806,23 @@ mod oversized_regression {
             assert!(chunks.len() > 10, "min_chars={min_chars}, got {} chunks", chunks.len());
             let reconstructed: String = chunks.iter().map(|c| compact(&c.text)).collect();
             assert!(reconstructed == compact(&body), "text coverage differs at min_chars={min_chars}");
+        }
+    }
+
+    #[test]
+    fn trailing_newlines_do_not_extend_the_chunk_line_range() {
+        for strategy in [Strategy::Window, Strategy::Markdown] {
+            let opts = ChunkOptions { strategy, ..ChunkOptions::default() };
+            let body = "first\n末行";
+            let original = chunk_body(body, opts);
+            for suffix in ["\n", "\r\n\r\n", "\n\n"] {
+                let chunks = chunk_body(&format!("{body}{suffix}"), opts);
+                assert_eq!(chunks.len(), 1);
+                assert_eq!(chunks[0].line_end, 2);
+                assert_eq!(chunks[0].text, body);
+                assert_eq!(chunks[0].text_hash, original[0].text_hash);
+                assert_eq!(chunks[0].chunk_id, original[0].chunk_id);
+            }
         }
     }
 
@@ -1007,7 +1024,7 @@ mod linear_index_oracle {
             ),
             seq,
             line_start: line_of_ref(body, start),
-            line_end: line_of_ref(body, end),
+            line_end: line_of_ref(body, start) + slice.trim_end_matches(['\r', '\n']).lines().count() - 1,
             heading,
             text: text.to_string(),
             text_hash,
