@@ -9,6 +9,8 @@ hosting = ["github"]
 installers = ["shell", "powershell"]
 install-path = "~/.local/bin"
 checksum = "sha256"
+auto-includes = false
+include = ["LICENSE", "README.md", "CHANGELOG.md"]
 targets = [
     "x86_64-unknown-linux-musl",
     "aarch64-unknown-linux-musl",
@@ -19,6 +21,9 @@ targets = [
 pr-run-mode = "upload"
 github-build-setup = "../dist-build-setup.yml"
 global-artifacts-jobs = ["./release-smoke"]
+
+[dist.github-action-commits]
+"actions/checkout" = "v7"
 
 [dist.github-custom-runners]
 x86_64-unknown-linux-musl = "ubuntu-22.04"
