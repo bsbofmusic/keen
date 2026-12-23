@@ -414,15 +414,17 @@ fn every_tool_succeeds_with_one_block_and_structured_content() {
 }
 
 #[test]
-fn status_and_doctor_accept_omitted_or_null_arguments() {
+fn status_and_doctor_accept_omitted_or_empty_arguments_but_reject_null() {
     let env = Env::new();
     let mut c = Client::start(&env);
     for tool in ["keen_status", "keen_doctor"] {
-        for params in [json!({ "name": tool }), json!({ "name": tool, "arguments": null })] {
+        for params in [json!({ "name": tool }), json!({ "name": tool, "arguments": {} })] {
             let reply = c.request("tools/call", params);
             assert!(reply.get("error").is_none(), "{tool}: {reply}");
             assert_eq!(payload(&reply["result"])["ok"], true, "{tool}");
         }
+        let reply = c.request("tools/call", json!({ "name": tool, "arguments": null }));
+        assert_eq!(reply["error"]["code"], -32602, "{tool}: {reply}");
     }
 }
 

@@ -69,63 +69,22 @@ pub fn near_hits_with(
     let Some(expr) = near_expr_with(query, opts) else {
         return Ok(HashMap::new());
     };
-    let mut args: Vec<rusqlite::types::Value> =
-        vec![rusqlite::types::Value::Text(expr)];
-    if let Some(ex) = exclude {
-        args.push(rusqlite::types::Value::Text(ex.to_string()));
-    }
-    let sql = if let Some(f) = filter_sql {
-        let mut sql = String::from(
-            "SELECT c.chunk_id FROM fts JOIN chunks c ON c.id = fts.rowid WHERE fts MATCH ?1",
-        );
-        if exclude.is_some() {
-            sql.push_str(" AND fts.rowid NOT IN (SELECT rowid FROM fts WHERE fts MATCH ?2)");
-        }
-        let offset = args.len();
-        sql.push_str(" AND (");
-        sql.push_str(&f.sql_at(offset));
-        sql.push(')');
-        args.extend(f.args.iter().cloned());
-        // Rank by relevance, not rowid: the boost is derived from this rank, and
-        // without an ORDER BY the first 80 NEAR matches are simply the oldest rows.
-        let limit_ph = args.len() + 1;
-        sql.push_str(&format!(
-            " ORDER BY bm25(fts, {}) ASC, fts.rowid ASC LIMIT ?{limit_ph}",
-            crate::lexical::WEIGHTS
-        ));
-        sql
-    } else {
-        let limit_ph = args.len() + 1;
-        let ex_clause = if exclude.is_some() {
-            " AND fts.rowid NOT IN (SELECT rowid FROM fts WHERE fts MATCH ?2)"
-        } else {
-            ""
-        };
-        format!(
-            "SELECT c.chunk_id
-             FROM (
-                 SELECT rowid, bm25(fts, {}) AS score
-                 FROM fts
-                 WHERE fts MATCH ?1{ex_clause}
-                 ORDER BY score ASC, rowid ASC
-                 LIMIT ?{limit_ph}
-             ) t
-             JOIN chunks c ON c.id = t.rowid
-             ORDER BY t.score ASC, t.rowid ASC",
-            crate::lexical::WEIGHTS
-        )
-    };
-    args.push(rusqlite::types::Value::Integer(limit as i64));
+    let hits = crate::lexical::run_match(conn, &expr, filter_sql, limit, exclude)?;
+    Ok(hits.into_iter().map(|hit| (hit.chunk_id, hit.rank)).collect())
+}
 
-    let mut stmt = conn.prepare_cached(&sql)?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(args.iter()), |r| {
-        r.get::<_, String>(0)
-    })?;
-    let mut out = HashMap::new();
-    for (i, row) in rows.enumerate() {
-        out.insert(row?, i + 1);
-    }
-    Ok(out)
+/// Apply the same original-field checks before assigning a NEAR rank as BM25F.
+pub(crate) fn near_hits_ops(
+    conn: &Connection,
+    query: &str,
+    q: &crate::lexical::LexQuery<'_>,
+) -> Result<HashMap<String, usize>> {
+    let opts = crate::tokenize::TokenizeOptions { identifier_split: q.identifier_split };
+    let Some(expr) = near_expr_with(query, opts) else {
+        return Ok(HashMap::new());
+    };
+    let hits = crate::lexical::run_ops_match(conn, &expr, q, q.limit)?;
+    Ok(hits.into_iter().map(|hit| (hit.chunk_id, hit.rank)).collect())
 }
 
 /// Boost for a chunk at `rank` in the NEAR list, decaying with rank.

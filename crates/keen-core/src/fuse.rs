@@ -223,8 +223,8 @@ fn is_strict_exact_token(token: &str) -> bool {
     // Path or protocol id. A bare two-word slash pair (`CI/CD`, `UI/UX`,
     // `TCP/IP`, `client/server`, `pros/cons`, `read/write`) is ordinary English
     // shorthand, not an identifier, and must stay on the semantic path. What
-    // makes a token an identifier here is a Windows separator, three or more
-    // segments, or a segment carrying a digit, a dot or an underscore —
+    // makes a token an identifier here is a rooted route, a Windows separator,
+    // three or more segments, or a segment carrying a digit, dot or underscore —
     // `policy\2026\a.md`, `crates/keen-core/src/search.rs`, `HTTP/2`,
     // `src/search.rs`, `v1/api_key`. That also keeps the one-letter
     // abbreviation pairs `A/B` and `I/O` out.
@@ -235,7 +235,8 @@ fn is_strict_exact_token(token: &str) -> bool {
             .collect();
         return segs.len() >= 2
             && segs.iter().all(|s| s.chars().any(|c| c.is_ascii_alphanumeric()))
-            && (token.contains('\\')
+            && (token.starts_with('/')
+                || token.contains('\\')
                 || segs.len() >= 3
                 || segs
                     .iter()
@@ -553,6 +554,8 @@ mod tests {
             "docs/a.md",
             "HTTP/2",
             "a/b.md",
+            "/mcp/keen",
+            "/v1/reranks",
             r"policy\2026\a.md",
         ] {
             assert!(strict(q), "{q} must be exact");

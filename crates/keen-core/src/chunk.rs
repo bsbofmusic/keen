@@ -12,10 +12,8 @@
 //! squared distance from the window edge, so a heading near the ideal cut still
 //! wins over a newline right at the boundary.
 //!
-//! Every chunk is prefixed with a deterministic breadcrumb header. This is the
-//! "zero-LLM contextual chunking" trick: a cheap string prepend that makes a
-//! chunk attributable to its section, and that both the BM25 columns and the
-//! embedding then see.
+//! The writer prefixes the FTS body with a deterministic breadcrumb. Embeddings
+//! and content hashes use the plain chunk text.
 
 use crate::config::Collection;
 use crate::model::Chunk;
@@ -296,21 +294,17 @@ fn collect_headings_and_links<'a>(
                 headings.push(HeadingNode { line_start, level, text: label, parent: top });
                 top = Some(headings.len() - 1);
             }
-            Event::Start(Tag::Link { link_type: LinkType::WikiLink { .. }, ref dest_url, .. })
-            | Event::Start(Tag::Image { link_type: LinkType::WikiLink { .. }, ref dest_url, .. }) => {
-                if let Some(t) = crate::backlink::normalize_target(dest_url) {
-                    if !links.contains(&t) {
-                        links.push(t);
+            _ => {
+                if let Event::Start(Tag::Link { link_type: LinkType::WikiLink { .. }, dest_url, .. })
+                    | Event::Start(Tag::Image { link_type: LinkType::WikiLink { .. }, dest_url, .. }) = event
+                {
+                    if let Some(t) = crate::backlink::normalize_target(&dest_url) {
+                        if !links.contains(&t) {
+                            links.push(t);
+                        }
                     }
                 }
-                // A `[[wikilink]]` inside a heading is part of the heading's
-                // inline source, exactly like any other inline markup.
-                if let Some(h) = open.as_mut() {
-                    let (from, to) = h.text.unwrap_or((range.start, range.end));
-                    h.text = Some((from.min(range.start), to.max(range.end)));
-                }
-            }
-            _ => {
+                // A wikilink in a heading contributes its full inline source.
                 if let Some(h) = open.as_mut() {
                     let (from, to) = h.text.unwrap_or((range.start, range.end));
                     h.text = Some((from.min(range.start), to.max(range.end)));
@@ -321,9 +315,9 @@ fn collect_headings_and_links<'a>(
     (headings, links)
 }
 
-/// The text of the first heading of `body`, the document's title when its
-/// frontmatter has none. CommonMark decides what a heading is (see
-/// [`collect_headings`]), so a `# comment` line in a fenced block or a `#tag`
+/// The first heading of `body` takes precedence over the frontmatter title.
+/// CommonMark decides what a heading is (see [`collect_headings_and_links`]),
+/// so a `# comment` line in a fenced block or a `#tag`
 /// is never the title. Stops at the first heading instead of parsing the rest.
 pub fn first_heading(body: &str) -> Option<String> {
     let mut open: Option<(usize, usize)> = None;
@@ -382,7 +376,7 @@ pub fn chunk_body_for(path: &str, body: &str, opts: ChunkOptions) -> Vec<Chunk> 
     chunk_body_with_links(path, body, opts).0
 }
 
-/// Chunks plus the document's `[[wikilink]]` targets, from a single parse.
+/// Chunks, `[[wikilink]]` targets and the first heading from a single parse.
 ///
 /// Heading collection and link extraction both need the CommonMark parse, so
 /// they share it: [`BodyIndex`] is built once from `ENABLE_WIKILINKS` events and
@@ -392,22 +386,27 @@ pub fn chunk_body_for(path: &str, body: &str, opts: ChunkOptions) -> Vec<Chunk> 
 /// every line keeps its number.
 pub(crate) fn chunk_body_with_links(
     path: &str,
-    body: &str,
+    original: &str,
     opts: ChunkOptions,
-) -> (Vec<Chunk>, Vec<String>) {
-    let folded = fold_inline_base64_images(body);
+) -> (Vec<Chunk>, Vec<String>, Option<String>) {
+    let folded = fold_inline_base64_images(original);
     let body = folded.as_ref();
     let (index, links) = BodyIndex::with_links(body);
     let chunks = match opts.strategy {
         Strategy::Window => window_chunks(path, body, &index, opts),
         Strategy::Markdown => markdown_chunks(path, body, &index, opts),
     };
-    (chunks, links)
+    // Only folded documents need a separate title lookup on the original text.
+    let title = match folded {
+        Cow::Borrowed(_) => index.headings.into_iter().next().map(|h| h.text.into_owned()),
+        Cow::Owned(_) => first_heading(original),
+    };
+    (chunks, links, title)
 }
 
 /// Replace single-line image payloads before building the chunk index. Every
 /// newline and every byte outside the payload keeps its original line number.
-fn fold_inline_base64_images(body: &str) -> Cow<'_, str> {
+pub(crate) fn fold_inline_base64_images(body: &str) -> Cow<'_, str> {
     const PREFIX: &[u8] = b"data:image/";
     const BASE64: &[u8] = b";base64";
     let bytes = body.as_bytes();
@@ -655,7 +654,7 @@ fn emit(
         ),
         seq,
         line_start: index.line_of(start),
-        line_end: index.line_of(end),
+        line_end: index.line_of(start + slice.trim_end_matches(['\r', '\n']).len() - 1),
         heading,
         text: text.to_string(),
         text_hash,
@@ -807,6 +806,23 @@ mod oversized_regression {
             assert!(chunks.len() > 10, "min_chars={min_chars}, got {} chunks", chunks.len());
             let reconstructed: String = chunks.iter().map(|c| compact(&c.text)).collect();
             assert!(reconstructed == compact(&body), "text coverage differs at min_chars={min_chars}");
+        }
+    }
+
+    #[test]
+    fn trailing_newlines_do_not_extend_the_chunk_line_range() {
+        for strategy in [Strategy::Window, Strategy::Markdown] {
+            let opts = ChunkOptions { strategy, ..ChunkOptions::default() };
+            let body = "first\n末行";
+            let original = chunk_body(body, opts);
+            for suffix in ["\n", "\r\n\r\n", "\n\n"] {
+                let chunks = chunk_body(&format!("{body}{suffix}"), opts);
+                assert_eq!(chunks.len(), 1);
+                assert_eq!(chunks[0].line_end, 2);
+                assert_eq!(chunks[0].text, body);
+                assert_eq!(chunks[0].text_hash, original[0].text_hash);
+                assert_eq!(chunks[0].chunk_id, original[0].chunk_id);
+            }
         }
     }
 
@@ -1008,7 +1024,7 @@ mod linear_index_oracle {
             ),
             seq,
             line_start: line_of_ref(body, start),
-            line_end: line_of_ref(body, end),
+            line_end: line_of_ref(body, start) + slice.trim_end_matches(['\r', '\n']).lines().count() - 1,
             heading,
             text: text.to_string(),
             text_hash,
@@ -2530,9 +2546,10 @@ mod markdown_strategy {
     #[test]
     fn chunk_body_with_links_keeps_heading_and_ignores_code_wikilinks() {
         let body = "# 关于 [[foo]] 的说明\n\n正文见 [[bar|别名]] 与 `[[inline_fake]]`。\n\n```md\n[[fenced_fake]]\n```\n";
-        let (chunks, links) = chunk_body_with_links("note.md", body, ChunkOptions::default());
+        let (chunks, links, title) = chunk_body_with_links("note.md", body, ChunkOptions::default());
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].heading.as_deref(), Some("关于 [[foo]] 的说明"));
+        assert_eq!(title.as_deref(), Some("关于 [[foo]] 的说明"));
         assert_eq!(first_heading(body).as_deref(), Some("关于 [[foo]] 的说明"));
         assert_eq!(links, vec!["foo".to_string(), "bar".to_string()]);
     }

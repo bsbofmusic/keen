@@ -2,6 +2,34 @@
 
 All notable changes to `keen` are documented here, ordered from newest to oldest.
 
+## [v0.6.1](https://github.com/bsbofmusic/keen/releases/tag/v0.6.1) (2026-12-23)
+
+**Upgrading from v0.6.0.** Keep the same embedding profile and default `window` chunking to reuse 100% of your existing index and vectors. `FORMAT_REV`, `profile_hash`, `text_hash` and `chunk_id` are unchanged. The next incremental `keen index` skips unchanged documents. The upgrade requires no re-embedding.
+
+### Search, ranking, and filtering
+
+- A successful rerank keeps judged candidates ahead of the unjudged tail. Search never fills vacancies from that tail. Each collection gets its top hit into the pool as space allows. QMD-style position-aware blending protects direct matches near the top. A very low rerank score carries more weight and cancels bonuses. Business-date recency now applies after reranking.
+- A cross-language query or paraphrase with no lexical hits can pass a rerank check on up to 16 vector candidates. Low cosine still stops the query early. With default grounding, unverified results stay hidden. `keen miss` distinguishes low cosine from missing lexical support and failed verification.
+- `--rerank on` overrides `margin_bypass`. Automatic bypass requires direct lexical evidence for the leading hit. `full_blood = true` respects explicit `false` values for `query_cache_enabled` and `off_topic_lexical_grounding`, just as it does for `auto_sync`.
+- Reranking reads the title, section and passage from SQLite without reopening Markdown files. It folds long inline base64 images and sends identical rendered inputs once per request. The new `[reranker]` key `instruct` defaults to a retrieval instruction for model names containing `qwen3` and is omitted for other models. Set `instruct = ""` to disable it.
+- With diversity enabled, `chunks.text_hash` removes exact copies. MMR compares character trigrams by Jaccard similarity in place of a same-file penalty. It loads missing passages only after adjacency and per-file limits have narrowed the pool.
+- Document-only vector filters use `docs` and `idx_chunks_path` to evaluate JSON once per document without a schema change. On a 157,933-chunk reference collection, median filtered KNN time fell from 1,618 to 201 ms (about 8× faster). Four alternating runs with the same query vector returned identical top-80 row IDs and distances in order.
+- Lexical, vector and proximity searches check exclusions against the same five original fields. Generated labels alone no longer trigger `-path`, `-status` or `-source`. The strict exact shortcut recognizes routes such as `/mcp/keen`. Lexical search verifies bare tokens such as `C++` and `a/b/c` against the original fields.
+- Long CJK queries sample up to 32 distinct bigrams from both ends. Mixed queries such as `Keen语义搜索` retry at script boundaries. Quoted lookups stream one ranked FTS query per pass, avoiding repeated sorts for pagination. Collections with empty `links` skip per-hit in-degree lookups.
+
+### Chunking, reading, and diagnostics
+
+- New and refreshed chunks report the last content line in `line_end` without changing `chunk.text` or `text_hash`. `dedup_adjacent` uses chunk `seq` so a long single line can yield several nonadjacent hits.
+- If one source line exceeds `get --max-bytes`, the hint gives the required budget and suggests `keen get --ids <chunk_id>`. Reducing `--max-lines` cannot split a line.
+- `keen doctor` scans up to 1 MiB across the active and rotated diagnostic logs for 24-hour counts, including slow searches. `counts_24h_truncated` still flags partial coverage. Every append uses non-blocking `try_lock` to keep both logs within 2 MiB combined under concurrent writes.
+
+### Dependencies, CI, and codebase slimming
+
+- Upgrade to `rmcp 3.17.0`, `tokio 1.55.0`, `serde-saphyr 3.1.0`, `dirs 7.0.0`, `windows-sys 0.101.0`, `chrono 0.4.46` and `libc 0.2.192`. Keep `sqlite-vec` pinned to `=0.1.9`. MCP stdio tests now check that `arguments: null` returns JSON-RPC `-32602`. For tools with no parameters, omit `arguments` or pass `{}`.
+- The license changed to [MIT + NO CLAUDE (MITNC-1.0)](LICENSE). For workspace `license-file = "LICENSE"`, `cargo-dist 0.34.0` uses `auto-includes = false` and explicit root includes for all five targets. Release workflows use `actions/checkout@v7`. The Docker build defaults to `v0.6.1`.
+- `dependabot-auto-merge.yml` uses `pull_request` to avoid public-repository restrictions on `pull_request_target`, declares write permissions for contents and pull requests, and reads `dependabot/fetch-metadata@v3` before requesting auto-merge for minor and patch updates.
+- Remove the direct `walkdir` dev-dependency and about 410 lines of migration comparison tests. New databases omit the unused `idx_links_src` index. Reuse `doc_hash_of`, CommonMark parsing and resolved switches, and avoid repeated database opens and response sizing in `get`.
+
 ## [v0.6.0](https://github.com/bsbofmusic/keen/releases/tag/v0.6.0) (2026-12-14)
 
 **Upgrading from v0.5.1.** Keep your current embedding profile and default `window` strategy to reuse existing indexes and vectors. The upgrade leaves `profile_hash` unchanged. The next `keen index` runs a one-time local refresh for backlinks and affected full-text token rows. Neither step re-chunks files or re-embeds vectors.
@@ -340,8 +368,8 @@ Post-release audit fixes; no behaviour change on a healthy collection.
 Five upstream components replaced, the incremental writer rebuilt, and the
 indexing bottleneck measured and fixed.
 
-- **Header-only refresh is ~180× faster.** `keen index` on the 209k-chunk
-  `wechat` collection was capped at ~300 chunks/minute (an 11-hour pass). The
+- **Header-only refresh is ~180× faster.** `keen index` on a 209k-chunk
+  reference collection was capped at ~300 chunks/minute (an 11-hour pass). The
   reuse lookup used `rowid IN (SELECT rowid FROM vec)`, which made SQLite
   materialise every vector rowid of the collection *per chunk* (131.8 ms/chunk
   measured on a 197k-vector copy, against 0.037 ms for a point lookup), and the

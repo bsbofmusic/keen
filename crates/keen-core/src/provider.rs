@@ -323,9 +323,14 @@ pub(crate) fn valid_embedding(vector: &[f32]) -> bool {
     norm.is_finite() && norm > f32::EPSILON
 }
 
+const QWEN3_RERANK_INSTRUCT: &str = "Rank passages by whether they directly answer the query or provide the requested evidence. \
+    Consider the title and section context. Prefer exact identifiers, versions, dates and constraints when specified. \
+    A topical mention alone is insufficient. Judge relevance across languages.";
+
 pub struct RerankerClient {
     base_url: String,
     model: String,
+    instruct: Option<String>,
     api_key: Option<String>,
     timeout: std::time::Duration,
     path: String,
@@ -360,6 +365,11 @@ impl RerankerClient {
         Ok(Some(Self {
             base_url: r.base_url.trim_end_matches('/').to_string(),
             model: r.model.clone(),
+            instruct: match &r.instruct {
+                Some(text) => (!text.trim().is_empty()).then(|| text.clone()),
+                None if r.model.to_ascii_lowercase().contains("qwen3") => Some(QWEN3_RERANK_INSTRUCT.into()),
+                None => None,
+            },
             api_key: read_key(r.api_key_file.as_deref())?,
             timeout: std::time::Duration::from_secs(r.timeout_secs.max(1)),
             path: normalize_path(&r.endpoint_path, "/rerank"),
@@ -388,13 +398,16 @@ impl RerankerClient {
             return Ok(Vec::new());
         }
         let url = format!("{}{}", self.base_url, self.path);
-        let body = json!({
+        let mut body = json!({
             "model": self.model,
             "query": query,
             "documents": documents,
             "top_n": documents.len(),
             "return_documents": false,
         });
+        if let Some(instruct) = &self.instruct {
+            body["instruct"] = json!(instruct);
+        }
         let timeout = timeout.max(std::time::Duration::from_millis(100));
         let mut req = shared_agent()
             .post(&url)
@@ -564,6 +577,32 @@ mod tests {
         // Every requested index is present, so the missing-index check cannot catch this.
         let err = embedder.embed_documents(&["first".into(), "second".into()]).unwrap_err();
         assert!(err.to_string().contains("duplicate embedding index 1"), "{err:#}");
+    }
+
+    #[test]
+    fn rerank_instruct_request_contract() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let url = crate::testutil::start_stub_response(move |req| {
+            tx.send(req).unwrap();
+            r#"{"results":[{"index":0,"relevance_score":0.8}]}"#.into()
+        });
+        for (model, setting, expected) in [
+            ("other", "", None),
+            ("vendor/QwEn3-reranker", "", Some("Rank passages by whether they directly answer the query or provide the requested evidence. Consider the title and section context. Prefer exact identifiers, versions, dates and constraints when specified. A topical mention alone is insufficient. Judge relevance across languages.")),
+            ("qwen3", "instruct = ''", None),
+            ("qwen3", "instruct = 'custom'", Some("custom")),
+            ("other", "instruct = 'custom'", Some("custom")),
+        ] {
+            let cfg: Config = toml::from_str(&format!(
+                "[reranker]\nenabled = true\nbase_url = '{url}'\nmodel = '{model}'\n{setting}\n"
+            )).unwrap();
+            let client = RerankerClient::from_config(&cfg).unwrap().unwrap();
+            client.rerank("query", &["doc".into()]).unwrap();
+            let req = rx.try_recv().unwrap();
+            assert_eq!(req["query"], "query");
+            assert_eq!(req["documents"], json!(["doc"]));
+            assert_eq!(req.get("instruct").cloned(), expected.map(|s| json!(s)), "{model} {setting}");
+        }
     }
 
     #[test]

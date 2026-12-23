@@ -1,4 +1,4 @@
-//! Bounded, lock-free-on-contention JSONL diagnostic log (`<index_dir>/keen.log`).
+//! Bounded, non-blocking JSONL diagnostic log (`<index_dir>/keen.log`).
 //!
 //! Records structured operational anomalies (`index_refresh_requested`,
 //! `index_refresh_running`, `index_refresh_error`, `slow_search`) and full-build
@@ -21,7 +21,7 @@ pub const LOG_FILE: &str = "keen.log";
 pub const BACKUP_FILE: &str = "keen.log.1";
 pub const MAX_LOG_BYTES: u64 = 1024 * 1024;
 pub const MAX_LINE_BYTES: usize = 4096;
-pub const TAIL_READ_BYTES: u64 = 64 * 1024;
+pub const TAIL_READ_BYTES: u64 = MAX_LOG_BYTES;
 pub const LARGE_WAL_BYTES: u64 = 32 * 1024 * 1024;
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 const RECENT_EVENT_LIMIT: usize = 5;
@@ -108,7 +108,7 @@ pub struct DiagSummary {
     #[serde(default)]
     pub tail_bytes_scanned: u64,
     /// True when `log_bytes > tail_bytes_scanned`, i.e. the combined log is
-    /// larger than the 64 KiB tail window, so `counts_24h` is only a lower bound.
+    /// larger than the tail window, so `counts_24h` is only a lower bound.
     #[serde(default)]
     pub counts_24h_truncated: bool,
 }
@@ -117,7 +117,7 @@ pub struct DiagSummary {
 /// `keen.log.1` when the file exceeds [`MAX_LOG_BYTES`].
 ///
 /// Best-effort: never panics, never returns an error, never writes to stdout or
-/// stderr, and never blocks if another writer holds the rotation lock.
+/// stderr, and never waits for another writer's lock.
 pub fn record(index_dir: &Path, event: LogEvent) {
     record_with_cap(index_dir, event, MAX_LOG_BYTES);
 }
@@ -133,53 +133,29 @@ fn record_inner(index_dir: &Path, event: LogEvent, max_bytes: u64) -> std::io::R
     let log_path = index_dir.join(LOG_FILE);
     let backup_path = index_dir.join(BACKUP_FILE);
 
-    if let Ok(meta) = fs::symlink_metadata(&log_path) {
-        if meta.file_type().is_symlink() {
-            return Ok(());
-        }
-    }
-
-    let mut file = open_log_append(&log_path)?;
-    let cur_len = file.metadata()?.len();
     let line_len = line.len() as u64;
-
-    if cur_len > 0 && cur_len.saturating_add(line_len) > max_bytes {
+    if line_len > max_bytes {
+        return Ok(());
+    }
+    // Lock before measuring, including on the fresh file. Reopen once if we
+    // rotated the log or another writer already moved our handle to the backup.
+    for can_rotate in [true, false] {
+        let mut file = open_log_append(&log_path)?;
         if file.try_lock().is_err() {
             return Ok(());
         }
-        let fmeta = file.metadata()?;
-        if same_file_identity(&fmeta, &log_path) {
-            if fmeta.len() > 0 && fmeta.len().saturating_add(line_len) > max_bytes {
-                if let Ok(bmeta) = fs::symlink_metadata(&backup_path) {
-                    if bmeta.file_type().is_symlink() {
-                        return Ok(());
-                    }
-                }
-                fs::rename(&log_path, &backup_path)?;
-                let mut fresh = open_log_append(&log_path)?;
-                let fresh_len = fresh.metadata()?.len();
-                if fresh_len > 0 && fresh_len.saturating_add(line_len) > max_bytes {
-                    return Ok(());
-                }
-                fresh.write_all(line.as_bytes())?;
-                return Ok(());
-            }
-        } else {
-            let mut fresh = open_log_append(&log_path)?;
-            let fresh_len = fresh.metadata()?.len();
-            if fresh_len > 0 && fresh_len.saturating_add(line_len) > max_bytes {
-                return Ok(());
-            }
-            fresh.write_all(line.as_bytes())?;
+        let meta = file.metadata()?;
+        if !same_file_identity(&meta, &log_path) {
+            continue;
+        }
+        if meta.len() <= max_bytes - line_len {
+            return file.write_all(line.as_bytes());
+        }
+        if !can_rotate || backup_path.is_symlink() {
             return Ok(());
         }
+        fs::rename(&log_path, &backup_path)?;
     }
-
-    let final_len = file.metadata()?.len();
-    if final_len > 0 && final_len.saturating_add(line_len) > max_bytes {
-        return Ok(());
-    }
-    file.write_all(line.as_bytes())?;
     Ok(())
 }
 
@@ -194,7 +170,7 @@ fn open_log_append(path: &Path) -> std::io::Result<File> {
     }
     let mut opts = OpenOptions::new();
     opts.create(true).append(true);
-    // Windows refuses to lock an append-only handle during rotation.
+    // Windows refuses to lock an append-only handle.
     #[cfg(windows)]
     opts.read(true);
     #[cfg(unix)]
@@ -381,12 +357,10 @@ pub fn summarize(index_dir: &Path, collections: &[String]) -> DiagSummary {
             let sync_stamp_path = crate::autosync::lock_path(index_dir, c);
             // Only a clean stamp resolves the lag: `running:`, `spawning:` and
             // `backoff:` all say the collection is still not caught up.
-            let resolved_by_sync = fs::read_to_string(&sync_stamp_path)
-                .ok()
-                .and_then(|s| crate::autosync::parse_stamp(&s))
-                .is_some_and(|stamp| {
-                    matches!(stamp, crate::autosync::SyncStamp::Clean(ts) if ts > u128::from(issue.ts_ms))
-                });
+            let resolved_by_sync = matches!(
+                crate::autosync::stamp_on_disk(&sync_stamp_path),
+                Some(crate::autosync::SyncStamp::Clean(ts)) if ts > u128::from(issue.ts_ms)
+            );
             if !resolved_by_index && !resolved_by_sync {
                 lagging_collections.push(LaggingCollection {
                     name: c.clone(),
@@ -596,7 +570,7 @@ mod tests {
         let active_len = fs::metadata(dir.join(LOG_FILE)).unwrap().len();
         let backup_len = fs::metadata(dir.join(BACKUP_FILE)).unwrap().len();
         assert!(active_len <= cap, "active={active_len} cap={cap}");
-        assert!(backup_len <= cap + 256, "backup={backup_len} cap={cap}");
+        assert!(backup_len <= cap, "backup={backup_len} cap={cap}");
 
         let summary = summarize(&dir, &["wiki".into()]);
         assert_eq!(summary.log_bytes, active_len + backup_len);
@@ -608,7 +582,7 @@ mod tests {
     fn summarize_ignores_malformed_and_partial_head_lines() {
         let dir = tmpdir("malformed");
         let mut content = String::new();
-        // Fill > 64 KiB so summarize must seek to a non-zero offset and drop partial line.
+        // Fill past the tail budget so summarize must drop a partial line.
         let filler = serde_json::to_string(
             &LogEvent::new("warn", "slow_search").with_detail("a".repeat(300)),
         )
@@ -638,6 +612,20 @@ mod tests {
     }
 
     #[test]
+    fn a_132_kib_log_counts_every_event() {
+        let dir = tmpdir("tail-132k");
+        let event = serde_json::to_string(&LogEvent::new("warn", "slow_search")).unwrap();
+        let content = format!("{event:1023}\n").repeat(132);
+        assert_eq!(content.len(), 132 * 1024);
+        fs::write(dir.join(LOG_FILE), content).unwrap();
+        let summary = summarize(&dir, &[]);
+        assert_eq!(summary.tail_bytes_scanned, 132 * 1024);
+        assert_eq!(summary.counts_24h.slow_search, 132);
+        assert!(!summary.counts_24h_truncated);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn small_log_reports_full_tail_coverage_and_no_truncation() {
         let dir = tmpdir("tail-small");
         record(&dir, LogEvent::new("warn", "slow_search").with_detail("small"));
@@ -656,7 +644,7 @@ mod tests {
     #[test]
     fn oversized_log_reports_tail_cap_and_truncation_lower_bound() {
         let dir = tmpdir("tail-large");
-        // A rotation backup with > 64 KiB of valid events.
+        // A rotation backup with more valid events than the tail budget allows.
         let mut backup = String::new();
         let filler = serde_json::to_string(
             &LogEvent::new("error", "index_refresh_error").with_detail("b".repeat(300)),
@@ -745,6 +733,29 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_appends_and_rotations_stay_within_both_caps() {
+        let dir = tmpdir("concurrent");
+        let cap = 1024;
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..100 {
+                        record_with_cap(&dir, LogEvent::new("info", "index_complete"), cap);
+                    }
+                });
+            }
+        });
+        for name in [LOG_FILE, BACKUP_FILE] {
+            let text = fs::read_to_string(dir.join(name)).unwrap();
+            assert!(text.len() as u64 <= cap, "{name} exceeded {cap} bytes");
+            for line in text.lines() {
+                serde_json::from_str::<LogEvent>(line).unwrap();
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn contended_rotation_drops_event_symlinks_refused_and_perms_tightened() {
         let dir = tmpdir("hardening");
         let log_path = dir.join(LOG_FILE);
@@ -766,6 +777,8 @@ mod tests {
 
         let holder = OpenOptions::new().read(true).write(true).open(&log_path).unwrap();
         holder.try_lock().unwrap();
+        record(&dir, LogEvent::new("info", "index_complete"));
+        assert_eq!(fs::metadata(&log_path).unwrap().len(), pre_len, "contended ordinary append");
         for i in 0..5 {
             record_with_cap(
                 &dir,

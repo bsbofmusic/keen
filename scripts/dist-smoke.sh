@@ -61,7 +61,7 @@ printf '%s\n' \
     (.collection | type == "string" and length > 0)
     and .path == "经营 现金流.md"
     and .line_start == 4
-    and .line_end == 8
+    and .line_end == 7
     and (.snippet | contains("现金流"))
   )
 '

@@ -47,17 +47,20 @@ pub(crate) fn body_of_raw(raw: &str) -> &str {
 ///
 /// `path` must be the vault-relative path using forward slashes.
 pub fn parse_document(path: &str, raw: &str, mtime: i64, size: i64) -> Doc {
-    let doc_hash = doc_hash_of(raw);
-    let raw = strip_bom(raw);
+    let mut doc = parse_header(path, raw, mtime, size, doc_hash_of(raw));
+    doc.title = crate::chunk::first_heading(&doc.body).or(doc.title);
+    doc
+}
 
-    let (front, body, body_first_line) = split_frontmatter(raw);
+/// Reuse the hash from the change check. The title here is the YAML fallback;
+/// the writer obtains the overriding heading while chunking the body.
+pub(crate) fn parse_header(path: &str, raw: &str, mtime: i64, size: i64, doc_hash: String) -> Doc {
+    let (front, body, body_first_line) = split_frontmatter(strip_bom(raw));
     let (frontmatter, frontmatter_warning) = parse_frontmatter(front);
-    let title = first_heading(body).or_else(|| {
-        frontmatter
-            .get("title")
-            .map(|s| s.trim().trim_matches('"').to_string())
-            .filter(|s| !s.is_empty())
-    });
+    let title = frontmatter
+        .get("title")
+        .map(|s| s.trim().trim_matches('"').to_string())
+        .filter(|s| !s.is_empty());
 
     Doc {
         path: path.to_string(),
@@ -148,10 +151,6 @@ fn find_fence(rest: &str) -> Option<(usize, usize)> {
     None
 }
 
-fn first_heading(body: &str) -> Option<String> {
-    crate::chunk::first_heading(body)
-}
-
 /// Parse the text between the fences. Never fails: a header that is not valid
 /// YAML, or not a mapping, yields empty frontmatter and a warning.
 fn parse_frontmatter(front: &str) -> (Frontmatter, Option<String>) {
@@ -168,7 +167,7 @@ fn parse_frontmatter(front: &str) -> (Frontmatter, Option<String>) {
 }
 
 /// YAML 1.2 core schema, so `no`/`yes`/`on`/`off` stay text, and every spelling
-/// serde-saphyr 3.0 can preserve as text is kept verbatim (`007` via
+/// serde-saphyr can preserve as text is kept verbatim (`007` via
 /// `leading_zero_numbers_as_strings`, `1_000` via `allow_numeric_underscores = false`).
 /// Repeated keys are forwarded rather than rejected: both reach `extra`, and
 /// for a typed key the last one wins, as it always did.
@@ -888,300 +887,5 @@ mod tests {
             serde_json::json!({"tags": f.tags, "status": f.status, "extra": f.extra}),
             serde_json::json!({"tags": [], "status": null, "extra": []})
         );
-    }
-
-    /// The hand-rolled reader this module used before `serde-saphyr`, verbatim.
-    /// Only the corpus parity test uses it.
-    mod reference {
-        use crate::model::Frontmatter;
-
-    pub fn parse_frontmatter(front: &str) -> Frontmatter {
-        let mut fm = Frontmatter::default();
-        let mut current_list: Option<String> = None;
-
-        for line in front.lines() {
-            let line = line.trim_end();
-            if line.trim().is_empty() || line.trim_start().starts_with('#') {
-                continue;
-            }
-            // `- item` continues the previous key as a list.
-            if let Some(item) = line.trim_start().strip_prefix("- ") {
-                if let Some(key) = &current_list {
-                    let val = unquote(item.trim());
-                    match key.as_str() {
-                        "tags" => fm.tags.push(val),
-                        other => fm.extra.push((other.to_string(), val)),
-                    }
-                }
-                continue;
-            }
-            let Some((key, value)) = line.split_once(':') else {
-                continue;
-            };
-            let key = key.trim().to_string();
-            if key.is_empty() {
-                continue;
-            }
-            let value = value.trim();
-            current_list = None;
-
-            match key.as_str() {
-                "tags" => {
-                    fm.tags = parse_list_or_scalar(value);
-                    if fm.tags.is_empty() && value.is_empty() {
-                        current_list = Some(key);
-                    }
-                }
-                "status" => fm.status = non_empty(unquote(value)),
-                "confidence" => fm.confidence = non_empty(unquote(value)),
-                "source_type" => fm.source_type = non_empty(unquote(value)),
-                "date" => fm.date = non_empty(unquote(value)),
-                "updated" => fm.updated = non_empty(unquote(value)),
-                "valid_from" => fm.valid_from = non_empty(unquote(value)),
-                "valid_until" => fm.valid_until = non_empty(unquote(value)),
-                "type" | "title" | "created" | "stage" | "scope" | "summary" => {
-                    fm.extra.push((key, unquote(value)));
-                }
-                other => {
-                    if value.is_empty() {
-                        current_list = Some(other.to_string());
-                    } else {
-                        fm.extra.push((other.to_string(), unquote(value)));
-                    }
-                }
-            }
-        }
-        fm
-    }
-
-    fn non_empty(s: String) -> Option<String> {
-        let t = s.trim().to_string();
-        if t.is_empty() || t == "null" || t == "~" {
-            None
-        } else {
-            Some(t)
-        }
-    }
-
-    fn unquote(s: &str) -> String {
-        let t = s.trim();
-        let t = t
-            .strip_prefix('"')
-            .and_then(|x| x.strip_suffix('"'))
-            .or_else(|| t.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')))
-            .unwrap_or(t);
-        t.to_string()
-    }
-
-    /// `[a, b, c]`, `a, b`, or a single scalar.
-    fn parse_list_or_scalar(value: &str) -> Vec<String> {
-        let v = value.trim();
-        if v.is_empty() {
-            return Vec::new();
-        }
-        let inner = v
-            .strip_prefix('[')
-            .and_then(|x| x.strip_suffix(']'))
-            .unwrap_or(v);
-        inner
-            .split(',')
-            .map(|p| unquote(p.trim()))
-            .filter(|p| !p.is_empty())
-            .collect()
-    }
-    }
-
-    /// Parity of the new reader against the old one on the real vault.
-    ///
-    /// Read-only. Run with
-    /// `cargo test -p keen-core --lib -- --ignored --nocapture real_vault_frontmatter_parity`.
-    /// Prints counts, a classified tally of every difference, and a few examples
-    /// of each class (frontmatter keys and values only).
-    #[test]
-    #[ignore = "reads the real vault"]
-    fn real_vault_frontmatter_parity() {
-        use crate::scan::{scan, ScanOptions};
-        use std::collections::BTreeMap;
-
-        type Pairs = Vec<(String, String)>;
-        let typed = |f: &Frontmatter| -> Pairs {
-            let mut v: Pairs = vec![("@tags".into(), f.tags.join("\u{1f}"))];
-            for (k, x) in [
-                ("@status", &f.status),
-                ("@confidence", &f.confidence),
-                ("@source_type", &f.source_type),
-                ("@date", &f.date),
-                ("@updated", &f.updated),
-                ("@valid_from", &f.valid_from),
-                ("@valid_until", &f.valid_until),
-            ] {
-                v.push((k.into(), x.clone().unwrap_or_default()));
-            }
-            v
-        };
-        // Remove one occurrence of each pair of `b` from `a`.
-        let minus = |a: &Pairs, b: &Pairs| -> Pairs {
-            let mut rest = b.clone();
-            let mut out = Vec::new();
-            for p in a {
-                match rest.iter().position(|q| q == p) {
-                    Some(i) => {
-                        rest.swap_remove(i);
-                    }
-                    None => out.push(p.clone()),
-                }
-            }
-            out
-        };
-        let take = |v: &mut Pairs, pred: &dyn Fn(&(String, String)) -> bool| -> Option<(String, String)> {
-            v.iter().position(pred).map(|i| v.remove(i))
-        };
-
-        let mut classes: BTreeMap<&str, (usize, Vec<String>)> = BTreeMap::new();
-        let mut note = |class: &'static str, file: &str, detail: String| {
-            let e = classes.entry(class).or_default();
-            e.0 += 1;
-            if e.1.len() < 8 {
-                let d: String = detail.chars().take(150).collect();
-                e.1.push(format!("{file}: {d}"));
-            }
-        };
-
-        let (mut parsed, mut differing, mut warned) = (0usize, 0usize, 0usize);
-        let mut warning_kinds: BTreeMap<String, usize> = BTreeMap::new();
-        let mut residual_old: BTreeMap<String, usize> = BTreeMap::new();
-        let mut residual_new: BTreeMap<String, usize> = BTreeMap::new();
-        let vault = std::env::var_os("KEEN_VAULT").map(std::path::PathBuf::from).expect("set KEEN_VAULT to run this ignored benchmark");
-        let bench_dirs: Vec<String> = match std::env::var("KEEN_BENCH_DIRS") {
-            Ok(v) if !v.trim().is_empty() => v
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-                .collect(),
-            _ => vec!["notes".into(), "docs".into(), "archive".into()],
-        };
-        for dir in &bench_dirs {
-            let root = vault.join(dir);
-            let opts = ScanOptions { latest_release_only: false, ..ScanOptions::default() };
-            let (mut n, mut nd, mut nw) = (0usize, 0usize, 0usize);
-            for f in scan(&root, &opts) {
-                let Ok(bytes) = std::fs::read(&f.abs) else { continue };
-                let raw = String::from_utf8_lossy(&bytes);
-                let doc = parse_document(&f.rel, &raw, 0, 0);
-                let (front, _, _) = split_frontmatter(strip_bom(&raw));
-                let old = reference::parse_frontmatter(front);
-                let new = &doc.frontmatter;
-                n += 1;
-                if let Some(w) = &doc.frontmatter_warning {
-                    nw += 1;
-                    let kind: String = w.lines().next().unwrap_or("").chars().take(60).collect();
-                    *warning_kinds.entry(kind).or_default() += 1;
-                    note("warning", &format!("{dir}/{}", f.rel), w.replace('\n', " | "));
-                }
-                let mut old_only = minus(&typed(&old), &typed(new));
-                let mut new_only = minus(&typed(new), &typed(&old));
-                old_only.extend(minus(&old.extra, &new.extra));
-                new_only.extend(minus(&new.extra, &old.extra));
-                if old_only.is_empty() && new_only.is_empty() {
-                    continue;
-                }
-                nd += 1;
-                let file = format!("{dir}/{}", f.rel);
-                // Pair up the differences into known classes; whatever is left
-                // is reported as unclassified.
-                while let Some((k, v)) = take(&mut old_only, &|_| true) {
-                    // old read the child key of a nested mapping bare: `by`
-                    // where the new reader says `generated.by`.
-                    if let Some((k2, _)) = take(&mut new_only, &|(k2, v2)| {
-                        k2.rsplit_once('.').is_some_and(|(_, tail)| tail == k) && *v2 == v
-                    }) {
-                        note("nested-key", &file, format!("{k}={v} -> {k2}"));
-                        continue;
-                    }
-                    // old kept a flow list as one string; new repeats the key.
-                    if v.starts_with('[') && v.ends_with(']') && !k.starts_with('@') {
-                        let items: Vec<&str> = v[1..v.len() - 1].split(',').map(str::trim).collect();
-                        let mut hit = false;
-                        for it in items {
-                            let it = it.trim_matches(|c| c == '"' || c == '\'');
-                            if take(&mut new_only, &|(k2, v2)| *k2 == k && v2 == it).is_some() {
-                                hit = true;
-                            }
-                        }
-                        if hit {
-                            note("flow-list-split", &file, format!("{k}={v}"));
-                            continue;
-                        }
-                    }
-                    // old kept `value # comment`.
-                    if let Some((_, v2)) = take(&mut new_only, &|(k2, v2)| *k2 == k && v.starts_with(v2.as_str()) && v[v2.len()..].trim_start().starts_with('#')) {
-                        note("inline-comment", &file, format!("{k}={v} -> {v2}"));
-                        continue;
-                    }
-                    // old stored a list item's raw text (`resource: x`) under the parent key.
-                    if let Some((child, val)) = v.split_once(": ") {
-                        let val = val.trim();
-                        let bare = val.trim_matches(|c| c == '"' || c == '\'');
-                        let want = format!("{k}.{child}");
-                        if take(&mut new_only, &|(k2, v2)| *k2 == want && (v2 == val || v2 == bare)).is_some() {
-                            note("list-of-maps", &file, format!("{k}={v}"));
-                            continue;
-                        }
-                    }
-                    // old stored an empty flow collection as the text `[]` / `{}`.
-                    if v == "[]" || v == "{}" {
-                        note("empty-collection", &file, format!("{k}={v}"));
-                        continue;
-                    }
-                    // old stored the block-scalar indicator (`>`, `|-`) as the value
-                    // and dropped the text.
-                    if v.starts_with(['>', '|']) && v.len() <= 2 {
-                        if let Some((_, v2)) = take(&mut new_only, &|(k2, _)| *k2 == k) {
-                            note("block-scalar", &file, format!("{k}: {v} -> {v2:?}"));
-                            continue;
-                        }
-                    }
-                    // Same key, value differs.
-                    if let Some((_, v2)) = take(&mut new_only, &|(k2, _)| *k2 == k) {
-                        let class = if v.contains('\\') && !v2.contains("\\\\") {
-                            "escape-sequences"
-                        } else if v.parse::<f64>().is_ok() && v2.parse::<f64>().is_ok() {
-                            "number-spelling"
-                        } else {
-                            "same-key-value-differs"
-                        };
-                        note(class, &file, format!("{k}: old={v:?} new={v2:?}"));
-                        continue;
-                    }
-                    *residual_old.entry(k.clone()).or_default() += 1;
-                    note("old-only", &file, format!("{k}={v}"));
-                }
-                for (k, v) in new_only {
-                    *residual_new.entry(k.clone()).or_default() += 1;
-                    note("new-only", &file, format!("{k}={v}"));
-                }
-            }
-            println!("frontmatter-parity {dir}: files={n} differing={nd} warnings={nw}");
-            parsed += n;
-            differing += nd;
-            warned += nw;
-        }
-        println!("frontmatter-parity TOTAL: files={parsed} differing={differing} warnings={warned}");
-        for (kind, n) in &warning_kinds {
-            println!("  warning kind x{n}: {kind}");
-        }
-        for (label, hist) in [("old-only", &residual_old), ("new-only", &residual_new)] {
-            let mut top: Vec<_> = hist.iter().collect();
-            top.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
-            let top: Vec<String> = top.iter().take(25).map(|(k, n)| format!("{k} x{n}")).collect();
-            println!("residual {label} keys: {}", top.join(", "));
-        }
-        for (class, (n, examples)) in &classes {
-            println!("class {class}: {n}");
-            for e in examples {
-                println!("    {e}");
-            }
-        }
     }
 }

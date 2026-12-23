@@ -9,7 +9,7 @@
 
 use crate::chunk::{breadcrumb, chunk_body_with_links, ChunkOptions};
 use crate::model::{Chunk, Doc, Frontmatter};
-use crate::parse::{parse_document, sha256_hex};
+use crate::parse::{doc_hash_of, parse_header, sha256_hex};
 use crate::scan::ScanOptions;
 use crate::schema::{get_meta, open_rw, open_ro, profile_hash, upsert_meta};
 use crate::tokenize::index_text;
@@ -150,12 +150,6 @@ pub const FTS_META: &str = "fts_rev";
 /// `errors` and named in `first_error`, never dropped silently.
 pub const MAX_DOC_BYTES: u64 = 64 * 1024 * 1024;
 
-/// `meta` key holding the documents that failed last run, one JSON array.
-///
-/// A failed document must be retried even though its `(mtime, size)` and
-/// `doc_hash` make it look unchanged: without this, one unreadable or non-UTF-8
-/// file both blocks the format revision (because the pass "had errors") and then
-/// hides behind the unchanged shortcut forever.
 /// `meta` key holding the documents that failed last run, one JSON array.
 ///
 /// A failed document must be retried even though its `(mtime, size)` and
@@ -534,10 +528,10 @@ pub fn index_paths(
                 continue;
             }
         };
-        let doc = parse_document(rel, &raw, stamp.mtime, stamp.size);
+        let doc_hash = doc_hash_of(&raw);
 
         if let Some((hash, _)) = &known {
-            if !force && *hash == doc.doc_hash && !format_changed && !must_retry {
+            if !force && *hash == doc_hash && !format_changed && !must_retry {
                 if let Err(e) = conn.execute(
                     UPDATE_STAMP_SQL,
                     params![rel, stamp.mtime, stamp.size, stamp.subsec_ns],
@@ -556,12 +550,8 @@ pub fn index_paths(
         } else {
             report.indexed += 1;
         }
-        if let Some(w) = &doc.frontmatter_warning {
-            report.frontmatter_warnings += 1;
-            report.first_frontmatter_warning.get_or_insert(format!("{rel}: {w}"));
-        }
-
-        match write_document(&conn, &doc, stamp.subsec_ns, &plan.chunk, plan, format_changed || force, force) {
+        let doc = parse_header(rel, &raw, stamp.mtime, stamp.size, doc_hash);
+        match write_document(&conn, doc, stamp.subsec_ns, &mut report, plan, format_changed || force, force) {
             Ok((written, reused)) => {
                 report.chunks_written += written;
                 report.chunks_reused += reused;
@@ -912,9 +902,8 @@ fn run_prescan_plan(
     let mut touched_paths: Vec<String> = Vec::new();
     let mut mtime_batch = Vec::new();
 
-    // New and resized documents first, smallest first: a burst of edits must
-    // not sit behind an mtime storm.
-    for f in &prescan.priority_docs {
+    // Verify same-size mtime changes last so a stamp storm cannot delay edits.
+    for f in prescan.priority_docs.iter().chain(&prescan.mtime_only_docs) {
         if f.size as u64 > MAX_DOC_BYTES {
             report.errors += 1;
             let why = format!("{} bytes exceeds the {} byte limit; not indexed", f.size, MAX_DOC_BYTES);
@@ -935,7 +924,7 @@ fn run_prescan_plan(
             }
         };
 
-        let doc_hash = crate::parse::doc_hash_of(&raw);
+        let doc_hash = doc_hash_of(&raw);
         if let Some((known_hash, _)) = known_entry {
             if !must_retry && !prescan.format_changed && *known_hash == doc_hash {
                 mtime_batch.push((f.rel.clone(), stamp));
@@ -948,15 +937,9 @@ fn run_prescan_plan(
         }
 
         flush_mtime_batch(conn, &mut mtime_batch, &mut report.mtime_refreshed)?;
-        let doc = parse_document(&f.rel, &raw, stamp.mtime, stamp.size);
-        if let Some(w) = &doc.frontmatter_warning {
-            report.frontmatter_warnings += 1;
-            report
-                .first_frontmatter_warning
-                .get_or_insert(format!("{}: {w}", f.rel));
-        }
+        let doc = parse_header(&f.rel, &raw, stamp.mtime, stamp.size, doc_hash);
         let is_update = known_entry.is_some();
-        match write_document(conn, &doc, stamp.subsec_ns, &plan.chunk, plan, prescan.format_changed, false) {
+        match write_document(conn, doc, stamp.subsec_ns, &mut report, plan, prescan.format_changed, false) {
             Ok((written, reused)) => {
                 if is_update {
                     report.updated += 1;
@@ -976,59 +959,6 @@ fn run_prescan_plan(
         }
     }
 
-    // Same size, different mtime: read to confirm the bytes really are the
-    // same, and only then refresh the stamp in one transaction per batch.
-    for f in &prescan.mtime_only_docs {
-        if f.size as u64 > MAX_DOC_BYTES {
-            report.errors += 1;
-            let why = format!("{} bytes exceeds the {} byte limit; not indexed", f.size, MAX_DOC_BYTES);
-            report.first_error.get_or_insert(format!("{}: {why}", f.rel));
-            report.failed_paths.push((f.rel.clone(), why));
-            continue;
-        }
-        let (raw, stamp) = match read_doc_bounded(&f.abs, MAX_DOC_BYTES) {
-            Ok(v) => v,
-            Err(e) => {
-                report.errors += 1;
-                let why = format!("{e:#}");
-                report.first_error.get_or_insert(format!("{}: {why}", f.rel));
-                report.failed_paths.push((f.rel.clone(), why));
-                continue;
-            }
-        };
-        let doc_hash = crate::parse::doc_hash_of(&raw);
-        let known_hash = prescan.known.get(&f.rel).map(|(h, _)| h.as_str());
-        if known_hash == Some(doc_hash.as_str()) {
-            mtime_batch.push((f.rel.clone(), stamp));
-            report.unchanged += 1;
-            if mtime_batch.len() >= MTIME_BATCH_SIZE {
-                flush_mtime_batch(conn, &mut mtime_batch, &mut report.mtime_refreshed)?;
-            }
-        } else {
-            flush_mtime_batch(conn, &mut mtime_batch, &mut report.mtime_refreshed)?;
-            let doc = parse_document(&f.rel, &raw, stamp.mtime, stamp.size);
-            if let Some(w) = &doc.frontmatter_warning {
-                report.frontmatter_warnings += 1;
-                report
-                    .first_frontmatter_warning
-                    .get_or_insert(format!("{}: {w}", f.rel));
-            }
-            match write_document(conn, &doc, stamp.subsec_ns, &plan.chunk, plan, prescan.format_changed, false) {
-                Ok((written, reused)) => {
-                    report.updated += 1;
-                    report.chunks_written += written;
-                    report.chunks_reused += reused;
-                    touched_paths.push(f.rel.clone());
-                }
-                Err(e) => {
-                    report.errors += 1;
-                    let why = format!("{e:#}");
-                    report.first_error.get_or_insert(format!("{}: {why}", f.rel));
-                    report.failed_paths.push((f.rel.clone(), why));
-                }
-            }
-        }
-    }
     flush_mtime_batch(conn, &mut mtime_batch, &mut report.mtime_refreshed)?;
 
     // Soft-delete documents that vanished from the complete scan.
@@ -1169,14 +1099,19 @@ fn finalize_links(conn: &Connection, report: &mut IndexReport, vault_root: Optio
 /// tokenized.
 fn write_document(
     conn: &Connection,
-    doc: &Doc,
+    mut doc: Doc,
     mtime_subsec_ns: Option<u32>,
-    chunk_opts: &ChunkOptions,
+    report: &mut IndexReport,
     plan: &IndexPlan<'_>,
     rebuild_fts: bool,
     force: bool,
 ) -> Result<(usize, usize)> {
-    let (mut chunks, wikilinks) = chunk_body_with_links(&doc.path, &doc.body, *chunk_opts);
+    if let Some(w) = &doc.frontmatter_warning {
+        report.frontmatter_warnings += 1;
+        report.first_frontmatter_warning.get_or_insert_with(|| format!("{}: {w}", doc.path));
+    }
+    let (mut chunks, wikilinks, heading) = chunk_body_with_links(&doc.path, &doc.body, plan.chunk);
+    doc.title = heading.or(doc.title);
     // Chunk offsets are body-relative; shift them into file coordinates so a
     // reported `line_start` can actually be opened at that line.
     let shift = doc.body_first_line.saturating_sub(1);
@@ -1352,7 +1287,7 @@ fn write_document(
         }
 
         let vhash = vector_hash(plan, &chunk.text_hash);
-        let rowid = insert_chunk(&tx, doc, chunk, &meta_json)?;
+        let rowid = insert_chunk(&tx, &doc, chunk, &meta_json)?;
         fields.insert(&tx, rowid, &chunk.chunk_id, chunk.heading.as_deref(), &chunk.text)?;
         tx.execute(
             "INSERT OR REPLACE INTO vectors(rowid, chunk_id, vhash) VALUES(?1, ?2, ?3)",
@@ -2346,7 +2281,9 @@ mod strategy_and_links_tests {
         let vault = base.join("vault");
         fs::create_dir_all(&vault).unwrap();
         // `tgt.md` is a real document, so a genuine link to it would resolve.
-        fs::write(vault.join("tgt.md"), "# 目标\n\n真实存在的目标文档。\n").unwrap();
+        let title = format!("目标 ![img](data:image/png;base64,{})", "A".repeat(80));
+        let target = format!("\u{feff}---\ntitle: fallback\n---\n# {title}\n\n真实存在的目标文档。\n");
+        fs::write(vault.join("tgt.md"), &target).unwrap();
         let src = "\
 # 源文档\n\n\
 正文里真实的双链：[[tgt]]。\n\n\
@@ -2373,6 +2310,13 @@ mod strategy_and_links_tests {
         assert_eq!(r.errors, 0, "{:?}", r.first_error);
 
         let conn = crate::schema::open_ro(&db).unwrap();
+        let (stored_title, hash, text): (String, String, String) = conn.query_row(
+            "SELECT title, doc_hash, text FROM docs JOIN chunks USING(path) WHERE path = 'tgt.md'",
+            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!(stored_title, title, "the title must retain the original image payload");
+        assert_eq!(hash, sha256_hex(target.trim_start_matches('\u{feff}').as_bytes()));
+        assert!(text.contains("base64,[omitted]"));
         // Exactly one raw target for src.md: the real `[[tgt]]`, not the fenced or
         // inline-code impostors.
         let targets: Vec<String> = {

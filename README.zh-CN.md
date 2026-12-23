@@ -4,7 +4,7 @@
 
 # keen
 
-**一个 17 MB 静态二进制，零常驻进程。给 Markdown 知识库与 AI Agent 用的混合检索引擎。**
+**一个可执行文件，无需守护进程。给 Markdown 知识库与 AI Agent 用的混合检索引擎。**
 
 [![Release](https://img.shields.io/github/v/release/bsbofmusic/keen?style=flat-square&color=ea580c)](https://github.com/bsbofmusic/keen/releases/latest)
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg?style=flat-square)](LICENSE)
@@ -17,19 +17,21 @@
 
 把 `keen` 指向任意 `.md` 文件夹（Obsidian 笔记库、项目文档、导出聊天记录），命令行直接搜，AI Agent 通过 MCP 直接搜。
 
-- **只读与可丢弃：** 绝不修改 `.md` 源文件。索引全部存在本地单文件 SQLite 里，随时可删可重建。
-- **离线免费，接入即满血：** 断网免费跑词法、短语与 YAML 元数据检索（2.1 万篇 / 45.8 万切片实测：单次 **17 ms**，峰值内存 **16.1 MB**）。填上任意 OpenAI 兼容的 Embedding / Rerank 接口（云端或本地 Ollama/vLLM），立刻开启满血混合检索（4 并发 **556 ms p50**，闲置 **0 MB** 内存）。
-- **原生面向 Agent：** 所有 CLI 命令输出干净 JSON；内置基于官方 Rust SDK（`rmcp`）的纯只读 `stdio` MCP 服务。
+- **只读笔记。** 每个集合一份 SQLite 索引，随时可重建。[v0.6.0 的 Linux x86-64 静态程序](https://github.com/bsbofmusic/keen/releases/tag/v0.6.0)解压后实测约 17 MB。
+- **默认离线。** 不用密钥就能搜关键词、短语和 YAML 元数据。接入兼容 OpenAI 的嵌入接口即可混合检索，还可选配兼容 Cohere 的重排接口。延迟和内存占用见[实测记录](docs/ARCHITECTURE.md#measured-numbers)。
+- **方便 Agent 调用。** 命令行输出 JSON，MCP 通过官方 Rust SDK（`rmcp`）走 `stdio`。
 
-## 工程信条
+**从 v0.6.0 升到 v0.6.1**，保持原嵌入配置和默认 `window` 分块即可。下次 `keen index` 会跳过未改动的文档，原有向量全部复用。详见[更新日志](CHANGELOG.md#v061-2026-12-23)。
 
-`keen` 是按小钢炮标准造的，不是重型平台。所有特性与代码演进死守五条铁律：
+## 设计信条
 
-1. **极简极薄：** 只有一个约 17 MB 的静态可执行文件，覆盖 Linux、macOS 和 Windows。无 Docker、无守护进程、绝不内嵌本地小 LLM 跟上游主 Agent 抢思考。
-2. **公版造底盘：** 存储、解析、向量计算、HTTP/TLS 和 MCP 协议栈全部交给顶级稳定公版 crate；自研代码严格收束在最薄的一层检索大脑里。
-3. **高杠杆机制怪，不堆重基建：** 用纯 CPU 与 SQLite 的精巧机制（精确词法快路径、KNN 原生元数据前筛、BM25F + RRF + MMR + AutoCut、双链加权、业务日期衰减、严格字节预算续读）越级打出重型 RAG 集群的召回精度，而不是靠堆服务和内存。
-4. **先做减法，拒绝防御性膨胀：** 优先删除兼容垫片、死代码和冗余传递依赖，绝不为假想场景堆抽象层和配置地狱；上游公版一旦补齐能力，立刻退役本地实现。
-5. **存量零重嵌红线：** 跨版本原地升级不得破坏存量向量兼容性；除非用户显式更换 Embedding 模型，否则任何优化都不应强迫全量重算几十万条向量。
+`keen` 这门小钢炮，靠五条规矩保持轻巧。
+
+1. **极简极薄。** Linux、macOS 和 Windows 各用一个可执行文件，无需 Docker、守护进程或内置大模型。
+2. **公版造底盘。** 存储、解析、向量计算、HTTP/TLS 和 MCP 协议交给上游库。
+3. **用好 SQLite。** 把 FTS5 加权 BM25、KNN 前筛和轻量排序串起来，再按 Agent 的字节预算返回原文。
+4. **先做减法。** 上游补齐能力，就删掉本地补丁和重复实现。
+5. **保护存量向量。** 升级沿用兼容索引。换嵌入配置、换分块方式，由用户决定。
 
 ## 快速上手（3 步跑通）
 
@@ -56,19 +58,19 @@ keen init --path "$HOME/notes"
 keen search --query "现金流" --limit 3
 ```
 
-`keen init` 自动写好 `config.toml` 并建完离线关键词索引（重复执行安全且增量）。所有命令直接向 `stdout` 输出结构化 JSON：
+`keen init` 创建 `config.toml` 和离线关键词索引，对同一集合重复执行时只做增量更新。下面节选一篇示例笔记的检索结果。
 
 ```json
 {
   "hits": [
     {
       "collection": "notes",
-      "path": "concepts/现金流.md",
-      "heading": "现金流 > 经营现金流",
-      "line_start": 12,
-      "line_end": 28,
-      "score": 0.9118,
-      "snippet": "..."
+      "chunk_id": "ck_3212ddb12a080863e39f89ca",
+      "path": "cashflow.md",
+      "heading": "Cashflow",
+      "line_start": 1,
+      "line_end": 3,
+      "snippet": "Cashflow Operating cashflow. 现金流。"
     }
   ]
 }
@@ -76,7 +78,7 @@ keen search --query "现金流" --limit 3
 
 ### 3. 接入 AI Agent（MCP）
 
-将 `keen mcp`（纯 `stdio`，零 stderr 杂音）加入 Claude Code、Cursor、Codex 或任意 MCP 宿主：
+把 `keen mcp` 加入 Cursor、Codex 等支持 `stdio` 的 MCP 宿主。
 
 ```json
 {
@@ -93,73 +95,85 @@ keen search --query "现金流" --limit 3
 
 | MCP 工具 | 用途 |
 | :--- | :--- |
-| `keen_search` | 跨集合混合或词法检索，返回排序片段、路径与行号，并在返回后按需触发后台静默刷新。传 `view="files"` 返回按文件去重的轻量列表。 |
+| `keen_search` | 跨集合检索，返回片段、路径与行号。结果就绪后按需触发后台刷新。传 `view="files"` 每个文件只返回一条。 |
 | `keen_get` | 按 ID/路径取切片或直读磁盘行范围（`from_line` / `max_lines`，文件变更标 `stale: true`）。`max_bytes` 限制紧凑 JSON 负载字节数（不含 MCP 外层）。 |
 | `keen_metadata` | 探查集合中实际的 YAML 文件头字段与取值分布，避免 Agent 盲猜过滤条件。 |
-| `keen_status` | 查看各集合的文档数、切片数、向量数与配置指纹。 |
-| `keen_doctor` | 校验凭证可读性、模型接口连通性与索引完整性。 |
+| `keen_status` | 查看生效开关、各集合的文档数、切片数、向量数与嵌入配置指纹。 |
+| `keen_doctor` | 检查密钥文件、模型配置、索引健康和近期诊断。实际发起查询用命令行 `keen doctor --smoke-query <词>`。 |
 
 ## 配置
 
-默认路径：Linux / macOS 位于 `~/.config/keen/config.toml` 与 `~/.local/state/keen`；Windows 位于 `%APPDATA%\keen` 与 `%LOCALAPPDATA%\keen`。可用 `KEEN_CONFIG` 和 `KEEN_INDEX_DIR` 覆盖。
+Linux 和 macOS 默认使用 `~/.config/keen/config.toml` 与 `~/.local/state/keen`，Windows 使用 `%APPDATA%\keen\config.toml` 与 `%LOCALAPPDATA%\keen`。可用 `KEEN_CONFIG` 和 `KEEN_INDEX_DIR` 覆盖。
 
-离线使用保持 `kind = "none"`；开启语义检索和重排只需填写 `[provider]` 与 `[reranker]`：
+离线使用时，保持 `[provider]` 下的 `kind = "none"`，省略 `[reranker]`。混合检索可参考下面的配置。只需要嵌入时，省略 `[reranker]` 即可。Unix 上请将密钥文件权限设为 `0600`。
 
 ```toml
 [provider]
-# 纯离线填 "none"；开语义检索填 "openai-compatible"
 kind = "openai-compatible"
 base_url = "https://api.openai.com/v1"     # 本地 Ollama：http://127.0.0.1:11434/v1
 model = "text-embedding-3-large"           # 或 bge-m3 / Qwen3-Embedding
 native_dims = 3072                         # 须与所选模型维度一致
-api_key_file = "~/.config/keen/api.key"    # 本地无鉴权服务可省略
+api_key_file = "~/.config/keen/openai.key" # 本地无鉴权服务可省略
 
 [reranker]
-enabled = false                            # 设为 true 接入任意兼容 /rerank 接口
+enabled = true
 base_url = "https://api.siliconflow.cn/v1"
 model = "Qwen/Qwen3-Reranker-4B"
 endpoint_path = "/rerank"                  # 阿里云百炼 DashScope 填 "/reranks"
-api_key_file = "~/.config/keen/api.key"
+api_key_file = "~/.config/keen/siliconflow.key"
+# instruct = ""                            # 关闭 Qwen3 自动附带的检索指令
 
 [search]
-full_blood = true   # true = 开启全部已接线机制；false = 独立微调 18 项开关
+full_blood = true   # 启用可用机制，例外见下表
 limit = 10
-context_chunks = 0  # 设为 1 或 2 带出命中块的相邻上下文
+context_chunks = 1  # 前后各带 0 至 3 个相邻切片
 auto_sync = true    # 检索后按需触发无窗口后台增量刷新，不阻塞本次查询
 
 [[collections]]
 name = "notes"
 path = "/path/to/your/markdown-vault"
 include_by_default = true
-quantization = "int8"                      # "int8"（省 4 倍体积，默认）或 "f32"
+embed = true
+quantization = "int8"                      # 默认每维 1 字节，"f32" 每维 4 字节
 description = "个人知识库"                  # 可选：集合一句话说明（纯展示，不参与索引）
 dir_descriptions = { policy = "当前有效决策" }  # 可选：按目录一句话说明（纯展示）
 ```
 
-启用 Embedding 后跑一次 `keen index` 即可补齐向量，未改动段落自动复用兼容向量。集合与目录说明在结果的 `contexts` 中返回（更具体的子目录优先），修改说明不影响索引或排序。
+离线初始化会写入 `embed = false`。切到混合检索时，配置嵌入服务，把目标集合改为 `embed = true`。旧索引的嵌入配置指纹不同，请将 `KEEN_INDEX_DIR` 指向新目录，建库和检索都用这个目录。这个设置影响所有集合。`keen index` 只建默认集合，建全部集合用 `keen index --collection all`。
+
+指纹兼容时，增量索引自动复用未变动的向量。集合与目录说明只在 `contexts` 中展示，具体子目录优先。
+
+**重排指令。** 省略 `[reranker]` 下的 `instruct` 时，只有模型名含 `qwen3`（忽略大小写）才自动带检索指令。任意模型都可填自定义指令。设 `instruct = ""` 就不发送该字段，适用于不接受此参数的接口。
 
 <details>
-<summary>展开查看 <code>full_blood = true</code> 开启的 18 项检索机制</summary>
+<summary>展开查看 <code>full_blood</code> 如何决定 <code>keen status</code> 的 18 个开关状态</summary>
 
-自动激活所有已接线能力（不伪造缺失凭证）：BM25F 字段加权、CJK 与代码标识符分词、原文短语与排除校验、`sqlite-vec` 原生元数据前筛、`[[双向链接]]` 加权、业务日期衰减、RRF 融合、MMR 多样性去重、单文档配额、邻接切片去重、AutoCut 截断、偏题预警信号、查询缓存、有界多核并发搜索与后台静默刷新。
+`[search].full_blood` 默认 `true`。只要配了重排地址和模型，即使 `enabled = false`，也可能启用重排。单次关闭用 `--rerank off`，长期按各项配置执行用 `full_blood = false`。`--mode lexical` 跳过嵌入和重排。
 
-将 `full_blood` 设为 `false` 可独立开关每一项。各厂商端点示例（OpenAI、DashScope、SiliconFlow、Ollama）与内部不变量见 **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**。
+| 状态名 | `full_blood = true` 时的行为 |
+| :--- | :--- |
+| `vectors`、`rerank`、`margin_bypass`、`off_topic_signal`、`synonyms` | 分别需要已配置的嵌入服务、重排服务或同义词组。 |
+| `identifier_split`、`cjk_long_query_fallback`、`query_operators`、`proximity_boost`、`backlink_boost` | 启用词法处理与排序加权。 |
+| `autocut`、`per_document_quota`、`mmr`、`adjacent_dedup`、`neighbour_readback` | 启用结果筛选和相邻上下文。`max_per_path = 0` 取消单篇配额。 |
+| `auto_sync`、`query_cache`、`off_topic_lexical_grounding` | 保留 `[search]` 中 `auto_sync`、`query_cache_enabled`、`off_topic_lexical_grounding` 显式设置的 `false`。 |
+
+`[search].parallel` 默认 `true`，独立于这 18 个状态。对应的配置键见[开关参考](docs/ARCHITECTURE.md#two-layers-of-switches)。
 
 </details>
 
 ## 命令速查
 
-退出码：`0` 正常、`1` 运行错误、`2` 参数错误。错误信息以 `{"ok":false,"error":"..."}` 输出到 `stderr`。
+退出码 `0` 表示成功，`1` 表示运行错误，`2` 表示参数解析错误。JSON 错误信息看 `stderr`，`doctor` 和部分失败的索引报告看 `stdout`。
 
 | 命令 | 用途 |
 | :--- | :--- |
 | `keen init --path <目录>` | 生成配置并建好首次离线关键词索引（幂等）。 |
 | `keen search --query <词>` | 检索集合（`--mode`、`--filter`、`--lex`、`--collections`、`--context-chunks`、`--explain`、`--files`）。 |
 | `keen get` | 按 ID/路径取切片或按行直读原文（`--from-line`、`--max-lines`、`--max-bytes`）。 |
-| `keen index` | 全量或增量刷新索引（`--collection all`，或单文件 `--path <文件> --force`）。 |
+| `keen index` | 建立或刷新索引（`--collection all`，单文件重建用 `--collection notes --path <文件> --force`）。 |
 | `keen miss` | 解释某篇笔记为何未命中（被过滤、被排除、未入索引或分数低于截断线）。 |
 | `keen status` | 查看各集合文档数、切片数、向量数与配置指纹。 |
-| `keen doctor` | 体检配置、凭证、接口连通性与索引完整性（支持 `--smoke-query`）。 |
+| `keen doctor` | 检查配置、凭证、索引和日志。加 `--smoke-query <词>` 实测查询。 |
 | `keen prune` | 列出（加 `--apply` 清理）已删除集合遗留的孤儿 SQLite 文件。 |
 | `keen mcp` | 启动纯只读 `stdio` MCP 服务。 |
 
@@ -177,15 +191,27 @@ keen search --query '"C++" -草稿' --mode lexical
 keen search --query "cashflow" --lex "现金流" --lex "营运资金"
 
 # 严格 UTF-8 字节封顶读取，超限时带续读游标
-keen get --collection notes --path concepts/现金流.md --from-line 1 --max-bytes 8192
+keen get --collection notes --path cashflow.md --from-line 1 --max-bytes 8192
 
 # 排查漏召原因，或做一次端到端实测体检
-keen miss --collection notes --path concepts/现金流.md --query "毛利率"
+keen miss --collection notes --path cashflow.md --query "毛利率"
 keen doctor --smoke-query "现金流"
 ```
 
-- **精确快路径：** 查 `E0425` 或引号短语时自动走纯词法，跳过向量化与重排（需混合检索时显式传 `--mode hybrid`）。
-- **断点续读：** `get --max-bytes` 返回 `truncated: true` 时，用 `--from-line <next_line>` 或从 `next_id` 续读。若单行或单块超出预算，按 `next_chunk_bytes` 调高上限。
+返回内容被截断时，用 `--from-line <next_line>` 或从 `next_id` 开始的剩余 ID 续读。单行已超预算时，把 `--max-bytes` 调到 `next_chunk_bytes`，或改用 `keen get --ids <chunk_id>`。`keen doctor` 最多读取最近 1 MiB 日志。若 `counts_24h_truncated` 为真，24 小时统计只是下限。
+
+## 一次查询怎样得到结果
+
+| 环节 | 检索规则 |
+| :--- | :--- |
+| 精确查找 | 省略模式时，`E0425`、`/mcp/keen` 和引号短语可跳过嵌入与重排。显式传 `--mode hybrid` 可绕过快路径。词法检索会对照原文核验裸写的 `a/b/c` 和 `C++`。裸写 `C++` 仍可召回向量结果，两路都要字面匹配时请加引号。 |
+| 词法与排除 | SQLite FTS5 加权 BM25 排序。引号查询每轮只排一次，按顺序逐条核验。词法、向量和邻近检索统一检查路径、标题、章节、正文和标签五个原始字段，`-path`、`-status`、`-source` 不会因系统生成的字段名误删结果。 |
+| 中日韩文本 | `Keen语义搜索` 未命中时可按 `Keen 语义搜索` 重试。无空格长句从首尾共取最多 32 个不同的二元组，先试少见的组合。 |
+| 元数据过滤 | 纯文档条件下，向量检索每篇只检查一次元数据，按命中路径展开切片再做 KNN。涉及 `heading`、`text` 或下推排除条件时仍逐块检查。 |
+| 相关性验证 | 默认开启词面校验。词法零命中时，余弦相似度太低就停止，否则最多取 16 条向量候选交给重排验证。跨语种、换说法也有机会命中，未验证通过的结果会被拦下。`keen miss` 可区分原因。 |
+| 重排 | 预算允许时优先保留每个集合的第一名。从 SQLite 取标题、章节和正文，拼好后相同的输入只打一次分。只有第一名有直接词法证据，`margin_bypass` 才能按分差跳过重排。`--rerank on` 可绕过这项规则。 |
+| 排序 | RRF 合并候选，按初始位置和词法证据调整重排权重。重排分极低时取消加分，业务日期加分放在重排后。重排成功后只返回已评分候选。 |
+| 多样性 | 启用 MMR 时先按 `text_hash` 去掉完全相同的正文。按 `seq` 判断相邻切片，应用单篇配额后，MMR 用字符三元组的 Jaccard 相似度比较正文。AutoCut 在分数陡降处截尾。`--files` 保留正文相同的不同文件。 |
 
 ## 公版底盘与未来科技树
 
@@ -194,38 +220,36 @@ keen doctor --smoke-query "现金流"
 | 底层模块 | 公版 Crate | 职责 |
 | :--- | :--- | :--- |
 | 命令行与扫盘 | `clap` · `ignore` | 参数校验与兼容 `.gitignore` 的并发扫盘 |
-| YAML 与 Markdown | `serde-saphyr` · `pulldown-cmark` · `text-splitter` | 安全文件头解析、代码围栏防误判、可选结构切块 |
-| 存储、全文与向量 | `rusqlite` · SQLite FTS5 · `sqlite-vec` | 单文件 ACID 索引、原生前筛 KNN、闲置 0 MB 内存 |
-| MCP 与网络 | `rmcp` · `ureq` · `rustls` | 官方 MCP `stdio` 服务与极简同步 HTTP/TLS |
+| YAML 与 Markdown | `serde-saphyr 3.1` · `pulldown-cmark` · `text-splitter` | 文件头解析、识别代码围栏、可选结构分块 |
+| 存储、全文与向量 | `rusqlite 0.44` · SQLite FTS5 · `sqlite-vec 0.1.9` | 每个集合一份索引、加权 BM25 与 KNN 前筛 |
+| MCP 与网络 | `rmcp 3.17` · `tokio 1.55` · `ureq` · `rustls` | 官方 MCP `stdio` 服务与同步 HTTP/TLS |
 
-### 1. 等待公版进化（上游到位即切换、顺手删本地代码）
+### 1. 跟踪上游与本地代码退役条件
 
-跟进以下上游变化，采用前均需验证存量索引兼容性与三端发行包：
+`sqlite-vec` 锁定 `=0.1.9`。`0.1.10-alpha.4` 的合并源码包缺少编译时引用的 C 源文件（[#387](https://github.com/asg017/sqlite-vec/issues/387)）。升级前先用稳定版验证存量索引和五个发行目标。
 
-1. **退役 `scripts/musl-compat.h` 垫片**（[`asg017/sqlite-vec#314`](https://github.com/asg017/sqlite-vec/issues/314)）：待上游修复内嵌 SQLite 在 musl 下缺失 BSD `u_int*_t` 的问题后，直接删除垫片与构建期 force-include。
-2. **切换上游 `f64` 余弦/归一化精度**（[`asg017/sqlite-vec#376`](https://github.com/asg017/sqlite-vec/pull/376)）：待我们提交的 `float32` 标量余弦距离与 `vec_normalize` 精度修复合入稳定版后直接升级。
-3. **评估高速近似向量检索：** 对比 [`sqlite-vec` 稳定版](https://github.com/asg017/sqlite-vec/releases) 与当前精确扫描的召回率、延迟、[过滤正确性](https://github.com/asg017/sqlite-vec/issues/308)与迁移成本，再决定是否采用 `rescore` 或 `DiskANN`（触发门槛：库容逼近百万级向量）。
-4. **退役默认自研滑窗分块器（`chunk.rs`）**（[`benbrandt/text-splitter#1434`](https://github.com/benbrandt/text-splitter/issues/1434)）：待上游提供行/偏移友好切分与更轻量的 CJK 打包后，将默认分块收敛到 `text-splitter`。
-5. **维持轻量 CJK 分词：** 静态 musl 实测内嵌 Jieba（[`lindera-sqlite#91`](https://github.com/lindera/lindera-sqlite/issues/91)）会使体积从 17.1 MB 暴涨至 69.6 MB 且需重建 FTS；仅当出现极小体积、单配置覆盖中日韩的方案时再重评。
+| 跟踪项 | 何时采用或退役本地代码 |
+| :--- | :--- |
+| 精确向量扫描 | 实测 x86 AVX2 int8 [#379](https://github.com/asg017/sqlite-vec/pull/379)、ARM NEON int8 [#377](https://github.com/asg017/sqlite-vec/pull/377)、跳过筛空的块 [#330](https://github.com/asg017/sqlite-vec/pull/330)、堆选优 [#378](https://github.com/asg017/sqlite-vec/pull/378) 和运行时 CPU 分派 [#307](https://github.com/asg017/sqlite-vec/pull/307)。核验 float32 余弦与归一化的 f64 累加精度 [#376](https://github.com/asg017/sqlite-vec/pull/376)。 |
+| 近似检索 | 沿用精确 KNN。等 DiskANN [#348](https://github.com/asg017/sqlite-vec/pull/348) 和 IVF [#350](https://github.com/asg017/sqlite-vec/pull/350) 修复忽略 `rowid IN` 的问题，且距离约束通过验证 [#308](https://github.com/asg017/sqlite-vec/issues/308) / [#316](https://github.com/asg017/sqlite-vec/pull/316)，再比较召回、延迟与迁移成本。 |
+| Linux musl | 两个 musl 目标都能脱离 BSD 类型别名编译后，删掉 `scripts/musl-compat.h` 和强制引入参数（[#314](https://github.com/asg017/sqlite-vec/issues/314)）。 |
+| Markdown 与中日韩分词 | [text-splitter#1434](https://github.com/benbrandt/text-splitter/issues/1434) 跟踪内联 `data:image` 的 base64 折叠与偏移保持。默认继续用 `window`。词典分词的收益能抵消体积和 FTS 重建成本时再评估。 |
+| 构建与诊断 | 等项目采用的 `cargo-dist` 默认生成 `actions/checkout@v7` 后，删除 `actions/checkout = "v7"` 覆盖（[#2508](https://github.com/axodotdev/cargo-dist/pull/2508)）。最低 Rust 版本升至 1.91 后，用 [`str::floor_char_boundary`](https://doc.rust-lang.org/std/primitive.str.html#method.floor_char_boundary) 替换 `diaglog::floor_char_slice`。 |
 
-### 2. 候选机制怪（高杠杆、零常驻，按触发条件纳入）
+### 2. 演进路线
 
-符合单二进制预算，但等到真实触发条件成熟再动手：
+下面是候选方向。
 
-- **黄金查询回归基准（下一阶段首选低风险步）：** 沉淀真实高频查询与期望命中笔记的离线评测集（nDCG/MRR），让后续调权、升级 `sqlite-vec` 与新机制全部用数据验收，告别靠体感调参。
-- **1-hop `[[wikilink]]` 局部图谱扩展（`--expand-links`）：** 纯 SQLite 查表拉出 Top-K 命中笔记的一跳相邻节点；零新依赖、零向量重建，拿到局部知识图谱绝大部分召回红利。
-- **上下文前缀注入（触发条件：下次更换 Embedding 模型）：** 仅在换代模型本就必须全量重嵌时，顺手把文件路径与标题面包屑注入待嵌入文本。
-- **可选推理型二线 Reranker（触发条件：正式版稳定且低误杀）：** 专用 Reranker 继续做默认主力；仅在推理决策模型解决安全过滤误杀与正式版稳定性后，考虑增加可选档位处理跨笔记因果推理查询。
-- **可选端内查询扩展：** 默认通过 `--lex` 把同义词与跨语言扩词留在调用侧；仅当人工 CLI 直搜频繁落入低分/偏题兜底时再考虑按需接入。
+- 用真实查询和预期笔记路径建立评测集，以 nDCG、MRR 检验排序变化。
+- 用 SQLite 试验沿 `[[wikilink]]` 多走一步，验证能否改善召回。
+- 等下次更换模型、确实需要重嵌时，再评估给**嵌入文本**加路径和标题。
+- 等接口稳定且误拦率可接受后，再评估为跨笔记问题选配推理型重排。
+- 扩词继续交给调用方的 `--lex`。如果命令行直搜经常置信度过低，再评估本地扩词。
 
-### 3. 保持小钢炮自研（核心护城河，绝不外包）
+### 3. 小钢炮自己做什么
 
-通用检索引擎给不了的极薄 Markdown 原生层：
+把 Markdown 排序、原文核验、字节预算和诊断留在一起。只改行号时复用向量，`links` 为空时跳过逐条入度查询，检索结束后按集合加锁刷新索引。
 
-- **Agent 预算与可解释诊断：** `search --files`、带续读游标的严格 UTF-8 `get --max-bytes`、`--explain` 与 `keen miss`。
-- **混合排序与退火管线：** 严格精确词法快路径（保护 `CI/CD` 等符号）、BM25F + RRF 融合、MMR 多样性、单文档配额、邻接块去重、AutoCut 截断、业务日期衰减、`[[wikilink]]` 加权与单请求 Rerank 文本去重。
-- **零重嵌增量同步与自诊断：** 行号平移跳过 FTS 重写、`embed = false` 跳过向量化、检索后低优先级后台刷新（`nice +10`）、跨平台文件锁、原文短语/排除核验以及 2 MiB 硬顶轮转日志（`diaglog.rs`）。
+## 更新日志与许可
 
-## 更新日志与开源协议
-
-完整版本记录（`v0.1.0` 至 `v0.6.0`）见 **[CHANGELOG.md](CHANGELOG.md)**。本项目采用 **[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)**（`SPDX-License-Identifier: LicenseRef-MITNC-1.0`）发布。
+完整记录见[截至 v0.6.1 的更新日志](CHANGELOG.md)。本项目采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)（`SPDX-License-Identifier: LicenseRef-MITNC-1.0`）。第 2 条列明排除对象与独立用户的使用条件。

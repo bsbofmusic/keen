@@ -77,6 +77,9 @@ pub struct Chunk {
 #[derive(Debug, Clone, Serialize)]
 pub struct Hit {
     pub chunk_id: String,
+    /// Internal chunk ordinal. Several windows can occupy one long source line.
+    #[serde(skip)]
+    pub seq: usize,
     /// The collection this hit was read from. A path is only unique inside one
     /// collection (`index.md` exists in many), so anything that groups hits by
     /// file, or fetches one back with `keen_get`, needs both.
@@ -130,6 +133,9 @@ pub struct ScoreBreakdown {
     pub proximity_boost: f32,
     pub rerank: f32,
     pub rerank_applied: bool,
+    /// Fraction of the score supplied by reranking, before bonuses.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rerank_weight: Option<f32>,
     pub fused: f32,
     pub final_score: f32,
     /// Rank in the BM25F candidate list of this chunk's collection, if any.
@@ -418,6 +424,7 @@ mod view_tests {
     fn one_hit() -> Hit {
         Hit {
             chunk_id: "ck_1".into(),
+            seq: 0,
             collection: "vault".into(),
             path: "policy/a.md".into(),
             title: None,

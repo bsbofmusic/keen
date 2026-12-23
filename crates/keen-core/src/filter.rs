@@ -33,9 +33,15 @@ pub struct CompiledFilter {
     /// into a statement that binds its own parameters first; use [`Self::sql_at`].
     pub sql: String,
     pub args: Vec<Value>,
+    doc_level: bool,
 }
 
 impl CompiledFilter {
+    /// Whether every chunk of a document has the same filter result.
+    pub fn is_doc_level(&self) -> bool {
+        self.doc_level
+    }
+
     /// The fragment with every `?N` shifted by `offset`, for a statement whose
     /// own parameters occupy `?1..=?offset`.
     ///
@@ -73,6 +79,7 @@ pub fn compile(input: &str, alias: &str) -> Result<Option<CompiledFilter>> {
         significant_end: start + trimmed.len(),
         alias: alias.to_string(),
         args: Vec::new(),
+        doc_level: true,
         depth: 0,
     };
     let sql = p.parse_expr()?;
@@ -80,7 +87,11 @@ pub fn compile(input: &str, alias: &str) -> Result<Option<CompiledFilter>> {
     if p.pos < p.src.len() {
         bail!("unexpected trailing input at byte {}", p.pos);
     }
-    Ok(Some(CompiledFilter { sql, args: p.args }))
+    Ok(Some(CompiledFilter {
+        sql,
+        args: p.args,
+        doc_level: p.doc_level,
+    }))
 }
 
 /// Deepest parenthesis nesting a filter may use. Each level recurses through
@@ -94,6 +105,7 @@ struct Parser<'a> {
     significant_end: usize,
     alias: String,
     args: Vec<Value>,
+    doc_level: bool,
     depth: usize,
 }
 
@@ -295,6 +307,7 @@ impl<'a> Parser<'a> {
     fn target(&mut self, raw: &str) -> Target {
         let field = raw.to_ascii_lowercase();
         if COLUMN_FIELDS.contains(&field.as_str()) {
+            self.doc_level &= field == "path";
             return Target::Expr(format!("{}.{}", self.alias, field));
         }
         if field == "title" {

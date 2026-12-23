@@ -8,11 +8,10 @@
 //! dedup, metadata prefilter, breadcrumbs, BM25F, convex combination, MMR) because
 //! they are pure engineering and always help.
 //!
-//! **`full_blood` overrides both.** When it is on, every mechanism that *can* run
-//! on this box runs, ignoring the individual sub-switch's off state. What it
-//! cannot do is invent a credential: a provider with no key still degrades
-//! visibly (`vector_unavailable`, `degraded` in `doctor`) rather than failing the
-//! query. See [`crate::switches`] for the resolution rule.
+//! **`full_blood` enables available mechanisms.** Explicit opt-outs for
+//! `query_cache_enabled`, `off_topic_lexical_grounding` and `auto_sync` still
+//! apply. Missing credentials still cause visible degradation (`vector_unavailable`,
+//! `degraded` in `doctor`). See [`crate::switches`] for the resolution rule.
 //!
 //! Every switch accepts `true`/`false` and the integers `1`/`0`, and so does
 //! `full_blood` — a config file written by a shell script should not need to
@@ -203,6 +202,10 @@ pub struct Reranker {
     pub base_url: String,
     #[serde(default)]
     pub model: String,
+    /// Top-level rerank instruction. Omission selects the default for Qwen3
+    /// models only. A blank string disables the instruction for any model.
+    #[serde(default)]
+    pub instruct: Option<String>,
     #[serde(default)]
     pub api_key_file: Option<String>,
     #[serde(default = "d_timeout")]
@@ -225,6 +228,7 @@ impl Default for Reranker {
             enabled: false,
             base_url: String::new(),
             model: String::new(),
+            instruct: None,
             api_key_file: None,
             timeout_secs: 30,
             candidates: 40,
