@@ -22,11 +22,11 @@ use crate::filter;
 use crate::fuse;
 use crate::lexical;
 use crate::model::{Hit, Routing, SearchResponse};
-use crate::prune::{prune, PruneOptions};
+use crate::prune::{prune_with_content, PruneOptions};
 use crate::schema;
 use crate::vector;
 use anyhow::{Context, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -347,15 +347,60 @@ impl<'a> Engine<'a> {
             PrepareOutcome::Empty(resp) => return Ok(resp),
         };
 
-        let recalled = self.recall_candidates(&prep, req.explain, &mut trace);
-        let Some(mut scored) = self.fuse_and_score(&recalled, &prep, req.explain, &mut trace)
+        let mut recalled = self.recall_candidates(&prep, req.explain, &mut trace);
+        let Some(mut scored) = self.fuse_and_score(&recalled, &prep, &mut trace)
         else {
             drop(recalled.open_conns);
             return Ok(self.finalize_response(req, prep, Vec::new(), trace, allow_auto_sync));
         };
 
-        self.maybe_rerank(req, &prep, &recalled, &mut scored, live_probe, &mut trace);
-        let hits = self.hydrate_and_prune(req, &prep, &recalled, scored, keep_all, &mut trace);
+        let best = self.maybe_rerank(req, &prep, &mut recalled, &mut scored, live_probe, &mut trace)
+            .unwrap_or_else(|err| {
+                trace.notes.push(format!("rerank_unavailable: {err:#}"));
+                None
+            });
+        if recalled.verify_vector_only {
+            if let Some(rs) = best {
+                trace.notes.push(format!("vector_only_rerank_max:{rs:.4}"));
+            }
+            match best {
+                Some(rs) if rs >= 0.55 => {
+                    trace.routing.off_topic = Some(if rs >= 0.70 { "high" } else { "medium" }.into());
+                    trace.notes.push("vector_only_rerank_verified".into());
+                }
+                _ => {
+                    trace.notes.push("suppressed:low_confidence_vector_only".into());
+                    scored.clear();
+                }
+            }
+        } else if best.is_some_and(|rs| rs < 0.35) && !recalled.cands.combined.keyword.is_empty()
+            && !recalled.cands.chunk_identity.values().any(|id| id.direct) {
+            // An OR-only match can be as accidental as a vector neighbour.
+            trace.notes.push("suppressed:low_confidence_fallback".into());
+            trace.routing.off_topic = Some("low".into());
+            if !keep_all { scored.clear(); }
+        }
+        // A successful rerank pool covers the request. Never let its unjudged
+        // tail back in through the score floor, quotas, MMR or AutoCut.
+        scored.retain_mut(|h| {
+            let bd = h.score_breakdown.as_mut().unwrap();
+            if recalled.verify_vector_only {
+                if bd.rerank < 0.35 { return false; }
+            } else if best.is_some() && !keep_all && !bd.rerank_applied {
+                return false;
+            }
+            let bonus = fuse::clamp_bonus(bd.recency_boost + bd.proximity_boost + bd.backlink_boost);
+            h.score = (h.score + bonus).clamp(0.0, 1.0);
+            bd.final_score = h.score;
+            true
+        });
+        scored.sort_by(|a, b| b.score_breakdown.as_ref().unwrap().rerank_applied
+            .cmp(&a.score_breakdown.as_ref().unwrap().rerank_applied)
+            .then_with(|| b.score.total_cmp(&a.score)));
+        let mut hits = self.hydrate_and_prune(req, &prep, &mut recalled, scored, keep_all, &mut trace);
+        if !req.explain {
+            for h in &mut hits { h.score_breakdown = None; }
+        }
 
         // Release the read-only collection handles before the gate spawns a
         // writer: the child opens the same databases read-write immediately, and
@@ -841,11 +886,13 @@ impl<'a> Engine<'a> {
                 any_vector_evidence = true;
             }
             for (rank, row) in slot.vec_rows.into_iter().enumerate() {
-                let VectorRow { chunk_id: cid, path, line_start, line_end, distance } = row;
+                let VectorRow { text_hash, chunk_id: cid, path, line_start, line_end, distance } = row;
                 let key = (name.clone(), cid);
                 cands.chunk_vec_capable.insert(key.clone(), slot.has_vectors);
                 cands.chunk_identity.entry(key.clone()).or_insert_with(|| ChunkIdentity {
                     key: (name.clone(), path),
+                    direct: false,
+                    text_hash,
                     line_start,
                     line_end,
                 });
@@ -898,37 +945,22 @@ impl<'a> Engine<'a> {
         }
         trace.routing.alpha = alpha;
 
-        RecalledCandidates { cands, open_conns, alpha }
+        let verify_vector_only = prep.sw.off_topic_lexical_grounding && cands.combined.keyword.is_empty();
+        RecalledCandidates { cands, open_conns, alpha, verify_vector_only, passages: HashMap::new() }
     }
 
-    /// Stage 3: classify off-topic coverage (suppressing low-confidence
-    /// vector-only results), merge arms via RRF, compute final convex scores
-    /// with bounded bonuses, and sort descending.
+    /// Stage 3: rank on pure relevance. Bonuses only affect the final order.
     fn fuse_and_score(
         &self,
         recalled: &RecalledCandidates,
         prep: &PreparedSearch,
-        explain: bool,
         trace: &mut SearchTrace,
     ) -> Option<Vec<Hit>> {
         let cands = &recalled.cands;
         let alpha = recalled.alpha;
 
-        // Decide the off-topic band from the candidate arms, before pruning:
-        // `low` answers "did the corpus actually contain this", and pruning can
-        // only remove evidence, never add it. A vector arm that returned
-        // neighbours is not evidence of coverage — every query gets k of them —
-        // so a set with no lexical support at all is labelled `low`.
-        let top_vec_sim = cands
-            .combined
-            .vector
-            .iter()
-            .filter_map(|(key, _)| cands.vec_sim.get(key).copied())
-            .fold(None::<f32>, |acc, v| match acc {
-                Some(prev) if prev >= v => Some(prev),
-                _ => Some(v),
-            })
-            .filter(|v| *v > 0.0);
+        // Without lexical support this verdict stays low until rerank verifies it.
+        let top_vec_sim = cands.vec_sim.values().copied().reduce(f32::max);
         let off_topic = if prep.sw.off_topic_signal {
             crate::autocut::off_topic_verdict_with(
                 top_vec_sim,
@@ -941,21 +973,15 @@ impl<'a> Engine<'a> {
         };
         trace.routing.off_topic = off_topic.map(|b| b.as_str().to_string());
 
-        // No lexical support at all: the vector arm is returning the k nearest
-        // chunks whether or not the corpus covers the topic. Combined with a
-        // `low` band that is "we have nothing", and padding the answer with
-        // near-neighbours is worse than saying so. An exact lexical hit on the
-        // same query is untouched, because that set does have support.
-        if cands.combined.keyword.is_empty()
-            && !cands.combined.vector.is_empty()
-            && off_topic == Some(crate::autocut::Band::Low)
-        {
-            trace.notes.push("vector_only_no_lexical_support".into());
-            trace.notes.push("suppressed:low_confidence_vector_only".into());
-            return None;
-        }
+        let fused = fuse::rrf_keyed(&cands.combined);
+        trace.routing.candidates = fused.len();
         if cands.combined.keyword.is_empty() && !cands.combined.vector.is_empty() {
             trace.notes.push("vector_only_no_lexical_support".into());
+            if prep.sw.off_topic_signal && top_vec_sim.is_some_and(|v| v < self.cfg.provider.off_topic.low) {
+                trace.notes.push("vector_only_low_cosine".into());
+                trace.notes.push("suppressed:low_confidence_vector_only".into());
+                return None;
+            }
         }
 
         if !cands.combined.vector.is_empty() && cands.combined.vector.len() < 3 {
@@ -963,8 +989,6 @@ impl<'a> Engine<'a> {
             // was built without embeddings, not that nothing is relevant.
             trace.notes.push(format!("vector_sparse:{} hits", cands.combined.vector.len()));
         }
-        let fused = fuse::rrf_keyed(&cands.combined);
-        trace.routing.candidates = fused.len();
         if fused.is_empty() {
             trace.notes.push("no_candidates".into());
             return None;
@@ -992,26 +1016,25 @@ impl<'a> Engine<'a> {
                 now_secs,
                 *cands.chunk_half_life.get(&cand.key).unwrap_or(&None),
             );
-            // Total bonus ceiling (`MAX_BONUS = 0.25`) accommodates recency
-            // (0.05) + proximity (0.06) + backlink (0.05) = 0.16, so folding
-            // all three into `clamp_bonus` keeps `fuse::finalize` as the single
-            // source of truth for `final_score`.
             let backlink = cands
                 .chunk_backlink
                 .get(&id.key)
                 .copied()
                 .unwrap_or(0.0);
-            let bonus = fuse::clamp_bonus(recency + prox + backlink);
             let cand_alpha =
-                if alpha > 0.0 && *cands.chunk_vec_capable.get(&cand.key).unwrap_or(&false) {
+                if recalled.verify_vector_only {
+                    1.0
+                } else if alpha > 0.0 && *cands.chunk_vec_capable.get(&cand.key).unwrap_or(&false) {
                     alpha
                 } else {
                     0.0
                 };
-            let (score, mut bd) = fuse::finalize(cand_alpha, raw, bm, vs, bonus, cand.rrf);
-            bd.backlink_boost = backlink;
-            bd.recency_boost = recency;
-            bd.proximity_boost = prox;
+            let (score, mut bd) = fuse::finalize(cand_alpha, raw, bm, vs, 0.0, cand.rrf);
+            if !recalled.verify_vector_only {
+                bd.backlink_boost = backlink;
+                bd.recency_boost = recency;
+                bd.proximity_boost = prox;
+            }
             bd.keyword_rank = cand.keyword_rank;
             bd.vector_rank = cand.vector_rank;
             // Which input produced the recency figure. Without this an
@@ -1029,125 +1052,101 @@ impl<'a> Engine<'a> {
                 line_end: id.line_end,
                 score,
                 snippet: String::new(),
-                score_breakdown: if explain { Some(bd) } else { None },
+                score_breakdown: Some(bd),
                 neighbors: Vec::new(),
             });
         }
-        scored.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        scored.sort_by(|a, b| b.score.total_cmp(&a.score));
         Some(scored)
     }
 
-    /// Stage 4: evaluate margin bypass and, when eligible, hydrate top candidate
-    /// texts, call the bounded reranker, blend scores, and re-sort in place.
+    /// Stage 4: keep the original relevance ranks when reserving one seat per
+    /// collection. Only a successful call marks a hit as judged.
     fn maybe_rerank(
         &self,
         req: &SearchRequest<'_>,
         prep: &PreparedSearch,
-        recalled: &RecalledCandidates,
+        recalled: &mut RecalledCandidates,
         scored: &mut [Hit],
         live_probe: bool,
         trace: &mut SearchTrace,
-    ) {
-        // Margin bypass before spending an API call.
-        let mb = &self.cfg.reranker.margin_bypass;
-        let bypass = if prep.sw.margin_bypass && scored.len() >= 2 {
-            fuse::margin_bypass(&[scored[0].score, scored[1].score], true, mb.margin, mb.floor)
-        } else {
-            None
-        };
-        if let Some(reason) = &bypass {
-            trace.routing.rerank_skipped = true;
-            trace.routing.rerank_skip_reason = Some(reason.clone());
+    ) -> Result<Option<f32>> {
+        if !req.rerank.unwrap_or(prep.sw.rerank) {
+            if prep.sw.rerank { trace.notes.push("rerank_disabled_by_request".into()); }
+            return Ok(None);
         }
-
-        // A per-request `rerank: false` still wins over `full_blood`: turning a
-        // paid call back on because a master switch is set would be exactly the
-        // kind of override a caller cannot work around.
-        let want_rerank = req.rerank.unwrap_or(prep.sw.rerank);
-        if want_rerank && bypass.is_none() {
-            match crate::provider::RerankerClient::from_config_forced(self.cfg, true) {
-                Ok(Some(client)) => {
-                    if scored.len() <= 1 && req.min_score <= 0.0 && !live_probe {
-                        trace.routing.rerank_skipped = true;
-                        trace.routing.rerank_skip_reason = Some("single_candidate".into());
-                    } else {
-                        let pool = self.cfg.reranker.candidates.min(scored.len());
-                        // Decide the rerank budget *before* reading any body
-                        // text: hydrating candidates costs real work, and an
-                        // optional rerank with no wall-clock left must skip that
-                        // work too, not just the HTTP call. An explicit
-                        // `rerank = true` or a `live_probe` still gets its
-                        // attempt; only the optional path is abandoned.
-                        let query_cap = std::time::Duration::from_secs(
-                            self.cfg.provider.query_timeout_secs.max(1),
-                        );
-                        let optional = !live_probe && req.rerank != Some(true);
-                        let Some(rerank_timeout) = rerank_timeout_budget(
-                            trace.started.elapsed(),
-                            SOFT_RERANK_WALL,
-                            client.timeout().min(query_cap),
-                            optional,
-                        ) else {
-                            // Soft budget exhausted for an optional rerank: keep
-                            // the fusion order, skip body readback and the call.
-                            trace.routing.rerank_skipped = true;
-                            trace.routing.rerank_skip_reason =
-                                Some("soft_budget_exhausted".into());
-                            return;
-                        };
-                        // Hydrate text for the reranker only.
-                        let t_h = Instant::now();
-                        let mut hydrated_text =
-                            Self::hydrate_text(&prep.names, &recalled.open_conns, &scored[..pool]);
-                        trace.hydrate_elapsed += t_h.elapsed();
-                        let docs: Vec<String> = scored[..pool]
-                            .iter()
-                            .map(|h| {
-                                hydrated_text
-                                    .remove(&(h.collection.clone(), h.chunk_id.clone()))
-                                    .unwrap_or_default()
-                            })
-                            .collect();
-                        // Collapse identical bodies within this one request so
-                        // the reranker sees distinct texts only; each source's
-                        // score is fanned back by `index_map` below.
-                        let (unique_docs, index_map) = dedup_rerank_docs(docs);
-                        let t_r = Instant::now();
-                        let rerank_res =
-                            client.rerank_bounded(&prep.clean_query, &unique_docs, rerank_timeout);
-                        trace.routing.rerank_ms = t_r.elapsed().as_millis();
-                        match rerank_res {
-                            Ok(unique_scores) => {
-                                for (h, uidx) in scored[..pool].iter_mut().zip(index_map.iter()) {
-                                    let rs = unique_scores[*uidx];
-                                    let blended = 0.4 * h.score + 0.6 * rs;
-                                    h.score = blended.clamp(0.0, 1.0);
-                                    if let Some(bd) = h.score_breakdown.as_mut() {
-                                        bd.rerank = rs;
-                                        bd.rerank_applied = true;
-                                        bd.final_score = h.score;
-                                    }
-                                }
-                                scored.sort_by(|a, b| {
-                                    b.score
-                                        .partial_cmp(&a.score)
-                                        .unwrap_or(std::cmp::Ordering::Equal)
-                                });
-                            }
-                            Err(err) => trace.notes.push(format!("rerank_unavailable: {err:#}")),
-                        }
-                    }
-                }
-                Ok(None) => {}
-                Err(err) => trace.notes.push(format!("rerank_unavailable: {err:#}")),
+        let gate = recalled.verify_vector_only;
+        let optional = !live_probe && req.rerank != Some(true);
+        if optional && recalled.cands.chunk_identity.values().any(|id| id.direct) {
+            let mb = &self.cfg.reranker.margin_bypass;
+            let reason = if scored.len() == 1 && req.min_score <= 0.0 {
+                Some("single_candidate".into())
+            } else if scored.len() >= 2 {
+                fuse::margin_bypass(&[scored[0].score, scored[1].score], prep.sw.margin_bypass, mb.margin, mb.floor)
+            } else { None };
+            if reason.is_some() {
+                trace.routing.rerank_skipped = true;
+                trace.routing.rerank_skip_reason = reason;
+                return Ok(None);
             }
-        } else if prep.sw.rerank && !want_rerank {
-            trace.notes.push("rerank_disabled_by_request".into());
         }
+        let Some(client) = crate::provider::RerankerClient::from_config_forced(self.cfg, true)? else {
+            return Ok(None);
+        };
+        let cap = client.timeout().min(Duration::from_secs(self.cfg.provider.query_timeout_secs.max(1)));
+        let Some(timeout) = rerank_timeout_budget(trace.started.elapsed(), SOFT_RERANK_WALL, cap, optional) else {
+            trace.routing.rerank_skipped = true;
+            trace.routing.rerank_skip_reason = Some("soft_budget_exhausted".into());
+            return Ok(None);
+        };
+
+        let capacity = if gate {
+            16
+        } else {
+            self.cfg.reranker.candidates.max(req.limit.max(prep.names.len()).min(100))
+        };
+        let mut seen = HashSet::new();
+        let mut pool: Vec<_> = scored.iter().enumerate()
+            .filter_map(|(i, h)| seen.insert(&h.collection).then_some(i))
+            .take(capacity).collect();
+        let reserved = pool.len();
+        for i in 0..scored.len() {
+            if pool.len() == capacity { break; }
+            if !pool[..reserved].contains(&i) { pool.push(i); }
+        }
+        pool.sort_unstable();
+        let t = Instant::now();
+        recalled.passages = Self::hydrate_text(&prep.names, &recalled.open_conns, pool.iter().map(|&i| &scored[i]));
+        trace.hydrate_elapsed += t.elapsed();
+        let docs = pool.iter().map(|&i| {
+            let h = &scored[i];
+            let p = recalled.passages.get(&(h.collection.clone(), h.chunk_id.clone()))
+                .context("missing rerank passage")?;
+            Ok(p.rerank_text())
+        }).collect::<Result<Vec<_>>>()?;
+        let (docs, index_map) = dedup_rerank_docs(docs);
+        let t = Instant::now();
+        let result = client.rerank_bounded(&prep.clean_query, &docs, timeout);
+        trace.routing.rerank_ms = t.elapsed().as_millis();
+        let scores = result?;
+        for (i, uidx) in pool.into_iter().zip(index_map) {
+            let h = &mut scored[i];
+            let rs = scores[uidx];
+            let direct = recalled.cands.chunk_identity[&(h.collection.clone(), h.chunk_id.clone())].direct;
+            let weight = match i + 1 {
+                _ if gate => 1.0,
+                _ if !direct || rs < 0.20 => 0.75,
+                1..=3 => 0.25,
+                4..=10 => 0.40,
+                _ => 0.60,
+            };
+            h.score = ((1.0 - weight) * h.score + weight * rs).clamp(0.0, 1.0);
+            let bd = h.score_breakdown.as_mut().unwrap();
+            bd.rerank = rs;
+            bd.rerank_applied = true;
+            bd.rerank_weight = Some(weight);
+        }
+        Ok(scores.into_iter().reduce(f32::max))
     }
 
     /// Stage 5: prune the candidates (floor / adjacent dedup / per-document
@@ -1160,25 +1159,15 @@ impl<'a> Engine<'a> {
         &self,
         req: &SearchRequest<'_>,
         prep: &PreparedSearch,
-        recalled: &RecalledCandidates,
-        scored: Vec<Hit>,
+        recalled: &mut RecalledCandidates,
+        mut scored: Vec<Hit>,
         keep_all: bool,
         trace: &mut SearchTrace,
     ) -> Vec<Hit> {
-        // The files view keeps one entry per `(collection, path)`, so the
-        // per-document quota would only cost slots: a second chunk of a
-        // high-scoring file would crowd a distinct file out of `limit` and the
-        // merged list would come back shorter than the caller asked for. So the
-        // files view *is* a quota of one, applied in `prune` itself.
-        //
-        // Once that quota holds, neither of the two remaining same-file
-        // mechanisms can change the answer: `dedup_adjacent` only drops a chunk
-        // whose range touches an already-kept chunk of the same file, and MMR's
-        // similarity term only penalises a candidate that shares a file with a
-        // survivor. With at most one chunk per file both conditions are always
-        // false, so both are turned off here rather than re-scanning the list to
-        // prove it. `lambda = 1.0` is then exactly the relevance order.
-        let files_view = req.view == crate::model::SearchView::Files && !keep_all;
+        if keep_all { return scored; }
+        // The files projection only needs a quota of one. It never reads
+        // bodies for diversity or deduplicates different files by content.
+        let files_view = req.view == crate::model::SearchView::Files;
         let opts = if files_view {
             PruneOptions {
                 min_score: req.min_score,
@@ -1201,11 +1190,21 @@ impl<'a> Engine<'a> {
                 dedup_adjacent: prep.sw.dedup_adjacent,
             }
         };
-        // A pool run (miss analysis) asks for the whole fused order, so the
-        // request limit must not cap it: every fused candidate survives to be
-        // returned in one pass.
-        let limit = if keep_all { scored.len() } else { req.limit };
-        let mut pruned = prune(scored, limit, &opts);
+        // Read stored hashes during recall so copies past the 40-body MMR
+        // window cannot fill vacancies left by quota or adjacency pruning.
+        if opts.mmr_lambda < 1.0 && req.limit > 1 {
+            let mut seen = HashSet::new();
+            scored.retain(|h| {
+                let id = &recalled.cands.chunk_identity[&(h.collection.clone(), h.chunk_id.clone())];
+                seen.insert(&id.text_hash)
+            });
+        }
+        if opts.mmr_lambda < 1.0 && recalled.passages.is_empty() && req.limit > 1 {
+            let t = Instant::now();
+            recalled.passages = Self::hydrate_text(&prep.names, &recalled.open_conns, scored.iter().take(40));
+            trace.hydrate_elapsed += t.elapsed();
+        }
+        let mut pruned = prune_with_content(scored, req.limit, &opts, &recalled.passages);
 
         // AutoCut: drop the tail when the score curve falls off a cliff.
         let autocut = crate::autocut::AutoCutOptions {
@@ -1457,7 +1456,7 @@ impl<'a> Engine<'a> {
     }
 
     /// Group each hit's chunk id by the collection it already carries.
-    fn group_ids_by_collection(names: &[String], hits: &[Hit]) -> Vec<Vec<String>> {
+    fn group_ids_by_collection<'h>(names: &[String], hits: impl IntoIterator<Item = &'h Hit>) -> Vec<Vec<String>> {
         let name_idx: HashMap<&str, usize> = names
             .iter()
             .enumerate()
@@ -1472,12 +1471,11 @@ impl<'a> Engine<'a> {
         by_coll
     }
 
-    /// Plain text for the hits' chunk ids, read from each hit's collection.
-    fn hydrate_text(
+    fn hydrate_text<'h>(
         names: &[String],
         open_conns: &[Option<rusqlite::Connection>],
-        hits: &[Hit],
-    ) -> HashMap<ChunkKey, String> {
+        hits: impl IntoIterator<Item = &'h Hit>,
+    ) -> HashMap<ChunkKey, Passage> {
         let mut out = HashMap::new();
         for (idx, coll_ids) in Self::group_ids_by_collection(names, hits).into_iter().enumerate() {
             if coll_ids.is_empty() {
@@ -1486,12 +1484,17 @@ impl<'a> Engine<'a> {
             let Some(conn) = open_conns.get(idx).and_then(|c| c.as_ref()) else {
                 continue;
             };
-            let Ok(mut stmt) = conn.prepare_cached("SELECT text FROM chunks WHERE chunk_id = ?1")
+            let Ok(mut stmt) = conn.prepare_cached(
+                "SELECT c.text, d.title, c.heading FROM chunks c
+                 LEFT JOIN docs d ON d.path = c.path WHERE c.chunk_id = ?1",
+            )
             else {
                 continue;
             };
             for id in coll_ids {
-                if let Ok(t) = stmt.query_row([id.as_str()], |r| r.get::<_, String>(0)) {
+                if let Ok(t) = stmt.query_row([id.as_str()], |r| Ok(Passage {
+                    text: r.get(0)?, title: r.get(1)?, heading: r.get(2)?,
+                })) {
                     out.insert((names[idx].clone(), id), t);
                 }
             }
@@ -1902,6 +1905,8 @@ struct RecalledCandidates {
     cands: CandidatePool,
     open_conns: Vec<Option<rusqlite::Connection>>,
     alpha: f32,
+    verify_vector_only: bool,
+    passages: HashMap<ChunkKey, Passage>,
 }
 
 /// Shared read-only inputs for Phase 1 & Phase 2 collection tasks.
@@ -1977,7 +1982,9 @@ fn populate_slot_backlinks(conn: &rusqlite::Connection, slot: &mut CollectionSlo
 /// the real chunk. First writer wins, because two collections can hold the same
 /// chunk id.
 struct ChunkIdentity {
+    text_hash: String,
     key: (String, String),
+    direct: bool,
     line_start: usize,
     line_end: usize,
 }
@@ -1985,7 +1992,27 @@ struct ChunkIdentity {
 /// A chunk's identity across collections: `(collection, chunk_id)`. The same
 /// `chunk_id` exists in two collections whenever two vaults hold an identical
 /// file, so every accumulator is keyed by the pair, never by `chunk_id` alone.
-type ChunkKey = (String, String);
+pub(crate) type ChunkKey = (String, String);
+
+pub(crate) struct Passage {
+    pub text: String,
+    title: Option<String>,
+    heading: Option<String>,
+}
+
+impl Passage {
+    fn rerank_text(&self) -> String {
+        let mut doc = String::new();
+        for (label, value) in [("Title", &self.title), ("Section", &self.heading)] {
+            if let Some(s) = value.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                doc.push_str(&format!("{label}: {s}\n"));
+            }
+        }
+        if !doc.is_empty() { doc.push('\n'); }
+        doc.push_str(&self.text);
+        doc
+    }
+}
 
 /// Per-search candidate accumulators shared across the lexical, hint, and
 /// vector arms of [`Engine::search_inner`].
@@ -2046,6 +2073,8 @@ impl CandidatePool {
                 .entry(key.clone())
                 .or_insert_with(|| ChunkIdentity {
                     key: (collection.name.clone(), h.path),
+                    direct: !h.fallback && damping.is_none(),
+                    text_hash: h.text_hash,
                     line_start: h.line_start,
                     line_end: h.line_end,
                 });
@@ -2113,6 +2142,7 @@ fn apply_autocut(hits: &mut Vec<Hit>, opts: &crate::autocut::AutoCutOptions) -> 
 /// One resolved vector-arm row: chunk identity plus the raw KNN distance from
 /// sqlite-vec. The collection is filled by the caller that owns the slot.
 struct VectorRow {
+    text_hash: String,
     chunk_id: String,
     path: String,
     line_start: usize,
@@ -2135,13 +2165,13 @@ fn resolve_vector_rows(
     let check_ops = !ops.is_plain();
     let quoted = crate::query::QuotedClauses::new(ops);
     let sql = if check_ops {
-        "SELECT c.chunk_id, c.path, c.line_start, c.line_end, COALESCE(d.title, ''), COALESCE(c.heading, ''), c.text, c.meta_json
+        "SELECT c.chunk_id, c.path, c.line_start, c.line_end, COALESCE(d.title, ''), COALESCE(c.heading, ''), c.text, c.meta_json, c.text_hash
          FROM vectors v
          JOIN chunks c ON c.chunk_id = v.chunk_id
          LEFT JOIN docs d ON d.path = c.path
          WHERE v.rowid = ?1"
     } else {
-        "SELECT c.chunk_id, c.path, c.line_start, c.line_end FROM vectors v
+        "SELECT c.chunk_id, c.path, c.line_start, c.line_end, c.text_hash FROM vectors v
          JOIN chunks c ON c.chunk_id = v.chunk_id WHERE v.rowid = ?1"
     };
     let mut stmt = conn.prepare_cached(sql)?;
@@ -2164,7 +2194,7 @@ fn resolve_vector_rows(
         }
         let line_start = r.get::<_, u32>(2)? as usize;
         let line_end = r.get::<_, u32>(3)? as usize;
-        out.push(VectorRow { chunk_id: cid, path, line_start, line_end, distance });
+        out.push(VectorRow { text_hash: r.get("text_hash")?, chunk_id: cid, path, line_start, line_end, distance });
         if out.len() >= want {
             break;
         }
@@ -2639,7 +2669,10 @@ recency_half_life_days = 365
 
     #[test]
     fn a_restamped_old_document_does_not_earn_fresh_recency() {
-        let (idx, cfg) = build_restamped("restamp");
+        let (idx, mut cfg) = build_restamped("restamp");
+        // Inspect both copies before exact-body deduplication.
+        cfg.search.full_blood = false;
+        cfg.search.mmr = false;
         let r = search(&cfg, idx);
         assert!(!r.hits.is_empty(), "notes={:?}", r.notes);
         let old_doc = r.hits.iter().find(|h| h.path.contains("2022-12")).expect("2022 hit");
@@ -2663,6 +2696,7 @@ recency_half_life_days = 365
     fn the_newer_conversation_outranks_the_restamped_older_one() {
         let (idx, cfg) = build_restamped("order");
         let r = search(&cfg, idx);
+        assert_eq!(r.hits.len(), 1, "exact copies keep the highest final score");
         let first = &r.hits[0];
         assert!(
             first.path.contains("2026-11"),
@@ -3919,7 +3953,7 @@ include_by_default = true
     }
 
     #[test]
-    fn single_candidate_rerank_skip_honors_min_score() {
+    fn only_optional_single_candidate_reranking_can_skip_the_call() {
         let (rerank_url, calls) = start_rerank_stub();
         let root = std::env::temp_dir().join(format!("keen-rerank-skip-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -3976,7 +4010,7 @@ include_by_default = true
                 min_score: 0.0,
                 filter: None,
                 context_chunks: 0,
-                rerank: Some(true),
+                rerank: None,
                 explain: true,
                 lex_hints: Vec::new(),
                 mode: crate::switches::Mode::Hybrid,
@@ -3995,7 +4029,7 @@ include_by_default = true
                 query: "现金流",
                 collections: vec!["wiki".into()],
                 limit: 10,
-                min_score: 0.1,
+                min_score: 0.0,
                 filter: None,
                 context_chunks: 0,
                 rerank: Some(true),
@@ -4191,6 +4225,7 @@ include_by_default = true
         .unwrap();
         // The test compares exact scores, so nothing may silently trim the tail.
         cfg.search.full_blood = false;
+        cfg.search.mmr = false;
         cfg.search.autocut_enabled = false;
         (idx, cfg)
     }
@@ -4885,6 +4920,8 @@ mod wave2_tests {
                 let e = crate::provider::Embedder::from_config(&ecfg).unwrap().unwrap();
                 index_collection(
                     &IndexPlan {
+                        provider_id: e.provider_id(),
+                        model_id: e.model_id(),
                         embed: Some(EmbedPass { embedder: &e, concurrency: 1, max_pending: 0 }),
                         ..plan
                     },
@@ -5358,6 +5395,8 @@ enabled = false
 
 [search]
 auto_sync = false
+full_blood = false
+autocut_enabled = false
 
 [[collections]]
 name = "wiki"
@@ -5429,14 +5468,13 @@ dir_descriptions = {{ api = "DESC_API 接口层", policy = "DESC_POLICY 政策�
     // ---- Item 4: rerank dedup ----------------------------------------------
 
     #[test]
-    fn rerank_deduplicates_identical_texts_and_fans_scores_back_to_all_sources() {
+    fn rerank_uses_title_and_section_then_mmr_deduplicates_bodies() {
         let root = fresh_root("rerank-dedup");
         let va = root.join("va");
         let vb = root.join("vb");
         fs::create_dir_all(&va).unwrap();
         fs::create_dir_all(&vb).unwrap();
-        // Two distinct bodies, each duplicated across the two collections: four
-        // files -> four candidates -> two distinct rerank documents.
+        // Four files, three distinct rerank inputs, two distinct bodies.
         let body_x = "# 现金流\n\n现金流是资金流入与流出的时间序列。\n";
         let body_y = "# 现金流\n\n现金流用于按月复盘记录。\n";
         fs::write(va.join("one.md"), body_x).unwrap();
@@ -5461,6 +5499,8 @@ enabled = false
 
 [search]
 auto_sync = false
+full_blood = false
+autocut_enabled = false
 
 [[collections]]
 name = "a"
@@ -5479,6 +5519,9 @@ include_by_default = true
         let idx = root.join("state");
         index_coll("a", &va, &idx, None);
         index_coll("b", &vb, &idx, None);
+        let db = rusqlite::Connection::open(idx.join("collections/b.sqlite")).unwrap();
+        db.execute("UPDATE docs SET title = 'Budget' WHERE path = 'one.md'", []).unwrap();
+        db.execute("UPDATE chunks SET heading = '2026' WHERE path = 'one.md'", []).unwrap();
         let engine = Engine::new(&cfg, idx.clone());
 
         let mut req = request("现金流", &["a", "b"], 10);
@@ -5486,31 +5529,98 @@ include_by_default = true
         let resp = engine.search(&req).unwrap();
         assert!(rerank_calls.load(Ordering::SeqCst) >= 1, "rerank must run");
         let last = seen_docs.lock().unwrap().last().cloned().unwrap_or_default();
-        assert_eq!(
-            last.len(),
-            2,
-            "identical bodies must collapse to two rerank documents: {last:?}"
-        );
+        assert_eq!(last.len(), 3, "only identical payloads share a score");
+        assert!(last.iter().any(|s| s.starts_with("Title: Budget\nSection: 2026\n\n")));
+        assert_eq!(resp.hits.len(), 2, "only distinct bodies reach MMR");
+        assert_ne!(resp.hits[0].path, resp.hits[1].path);
+        assert!(resp.hits.iter().all(|h| h.score_breakdown.as_ref().unwrap().rerank == 0.9));
 
-        let hits = &resp.hits;
-        assert_eq!(hits.len(), 4, "every source survives: {:?}", hits.iter().map(|h| (&h.collection, &h.path)).collect::<Vec<_>>());
-        let mut seen_pairs: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
-        for h in hits {
-            let bd = h.score_breakdown.as_ref().expect("explain=true");
-            assert!(bd.rerank_applied, "every source must receive its fanned-back score");
-            assert!((bd.rerank - 0.9).abs() < 1e-6, "rerank score fanned back: {}", bd.rerank);
-            seen_pairs.insert((h.collection.clone(), h.path.clone()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn forced_rerank_reserves_each_collection_and_never_backfills_from_the_tail() {
+        let root = fresh_root("pool");
+        let idx = root.join("state");
+        let rr = crate::testutil::start_stub_response(|req| {
+            let results: Vec<_> = req["documents"].as_array().unwrap().iter().enumerate()
+                .map(|(i, text)| serde_json::json!({"index":i, "relevance_score":
+                    if text.as_str().unwrap().contains("wiki") { 0.95 } else { 0.01 }})).collect();
+            serde_json::json!({"results":results}).to_string()
+        });
+        let mut cfg = Config::default();
+        cfg.reranker.base_url = rr;
+        cfg.reranker.model = "mock-rerank".into();
+        cfg.reranker.candidates = 2;
+        cfg.reranker.margin_bypass.floor = 0.0;
+        cfg.reranker.margin_bypass.margin = 0.0;
+        for (coll, n) in [("sessions", 5), ("wiki", 1)] {
+            let vault = root.join(coll);
+            fs::create_dir_all(&vault).unwrap();
+            for i in 0..n {
+                let body = if coll == "wiki" { "# wiki\n\nevidence".into() } else { format!("# evidence\n\nevidence {i}") };
+                fs::write(vault.join(format!("{i}.md")), body).unwrap();
+            }
+            index_coll(coll, &vault, &idx, None);
+            cfg.collections.push(toml::from_str(&format!("name = '{coll}'\npath = '{}'", vault.display())).unwrap());
         }
-        let expected: std::collections::HashSet<(String, String)> = [
-            ("a".to_string(), "one.md".to_string()),
-            ("a".to_string(), "two.md".to_string()),
-            ("b".to_string(), "one.md".to_string()),
-            ("b".to_string(), "two.md".to_string()),
-        ]
-        .into_iter()
-        .collect();
-        assert_eq!(seen_pairs, expected, "collection/path pairs must be preserved");
+        let engine = Engine::new(&cfg, idx);
+        let mut req = request("evidence", &["sessions", "wiki"], 2);
+        req.rerank = Some(true);
+        let r = engine.search(&req).unwrap();
+        assert!(!r.routing.unwrap().rerank_skipped);
+        assert_eq!(r.hits[0].collection, "wiki");
+        assert!(r.hits.iter().all(|h| h.score_breakdown.as_ref().unwrap().rerank_applied));
+        let _ = fs::remove_dir_all(&root);
+    }
 
+    #[test]
+    fn vector_only_needs_a_verified_small_pool_even_with_a_high_cosine() {
+        let root = fresh_root("verify");
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        for i in 0..20 {
+            fs::write(vault.join(format!("{i}.md")), format!("# evidence {i}\n\npassage {i}")).unwrap();
+        }
+        let embed = crate::testutil::start_stub_response(|req| {
+            let data: Vec<_> = (0..req["input"].as_array().unwrap().len())
+                .map(|i| serde_json::json!({"index":i,"embedding":[1,0,0,0,0,0,0,0]})).collect();
+            serde_json::json!({"data":data}).to_string()
+        });
+        let rr = crate::testutil::start_stub_response(|req| {
+            let n = req["documents"].as_array().unwrap().len();
+            let best = if req["query"] == "paraphrase" && n == 16 { 0.71 } else { 0.54 };
+            let results: Vec<_> = (0..n)
+                .map(|i| serde_json::json!({"index":i,"relevance_score":if i == 15 { best } else { 0.25 }})).collect();
+            serde_json::json!({"results": results}).to_string()
+        });
+        let cfg: Config = toml::from_str(&format!(r#"
+[provider]
+kind = "openai-compatible"
+base_url = "{embed}"
+model = "mock-embed"
+native_dims = 8
+[reranker]
+base_url = "{rr}"
+model = "mock-rerank"
+[[collections]]
+name = "wiki"
+path = {}
+"#, serde_json::json!(vault))).unwrap();
+        let idx = root.join("state");
+        index_coll("wiki", &vault, &idx, Some(&embed));
+        let engine = Engine::new(&cfg, idx);
+        for (query, rerank, count) in [("paraphrase", None, 1), ("unrelated", None, 0), ("paraphrase", Some(false), 0)] {
+            let r = engine.search(&SearchRequest {rerank, ..request(query, &["wiki"], 10)}).unwrap();
+            assert_eq!(r.routing.as_ref().unwrap().candidates, 20, "{:?}", r.notes);
+            assert_eq!(r.hits.len(), count, "{:?}", r.notes);
+            if count == 1 {
+                assert!(has_note(&r, "vector_only_rerank_verified"));
+                assert_eq!(r.hits[0].score, 0.71);
+            } else {
+                assert!(has_note(&r, "suppressed:low_confidence_vector_only"));
+            }
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

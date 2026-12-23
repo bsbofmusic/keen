@@ -13,9 +13,8 @@
 //!    answer with no embedding call, no rerank call and no provider latency. If it
 //!    silently still embedded the query, `--mode lexical` would be a ranking
 //!    preference that costs money, which is the opposite of its purpose.
-//! 2. **`full_blood = true`** turns on every mechanism that *can* run, ignoring
-//!    the sub-switch. This is the "null config" answer: a fresh install with no
-//!    tuning should use everything the box is wired for.
+//! 2. **`full_blood = true`** enables available mechanisms while respecting
+//!    opt-outs for query caching, off-topic lexical grounding and auto-sync.
 //! 3. Otherwise each mechanism follows its own switch.
 //!
 //! The one thing `full_blood` cannot do is conjure a credential. A vector arm with
@@ -150,7 +149,7 @@ impl Switches {
             "query_cache",
             vec_configured && s.query_cache_enabled,
             vec_available,
-            lexical || live_probe,
+            lexical || live_probe || !s.query_cache_enabled,
         );
         let proximity_boost = push("proximity_boost", s.proximity_boost, true, false);
         let autocut = push("autocut", s.autocut_enabled, true, false);
@@ -187,7 +186,7 @@ impl Switches {
                 && s.off_topic_lexical_grounding
                 && cfg.provider.off_topic.enabled,
             off_topic_grounding_available,
-            lexical,
+            lexical || !s.off_topic_lexical_grounding,
         );
         let neighbour_readback = push("neighbour_readback", s.neighbour_readback, true, false);
         let backlink_boost = push("backlink_boost", s.backlink_boost, true, false);
@@ -279,6 +278,22 @@ model = "r"
         assert!(sw.rerank && sw.vectors);
         let names = sw.overridden_names();
         assert!(names.contains(&"autocut") && names.contains(&"mmr"), "{names:?}");
+    }
+
+    #[test]
+    fn full_blood_respects_cache_and_grounding_opt_outs() {
+        let c = cfg(&format!(
+            "{WIRED}\n[search]\nfull_blood = true\nquery_cache_enabled = false\noff_topic_lexical_grounding = false\nmmr = false\n"
+        ));
+        let sw = Switches::resolve(&c, None, Mode::Hybrid);
+        assert!(sw.vectors && sw.off_topic_signal && sw.mmr);
+        assert_eq!((sw.query_cache, sw.off_topic_lexical_grounding), (false, false));
+        for name in ["query_cache", "off_topic_lexical_grounding"] {
+            let state = sw.states.iter().find(|s| s.name == name).unwrap();
+            assert!(state.available && !state.effective && !state.overridden);
+        }
+        let defaults = Switches::resolve(&cfg(WIRED), None, Mode::Hybrid);
+        assert!(defaults.query_cache && defaults.off_topic_lexical_grounding);
     }
 
     #[test]

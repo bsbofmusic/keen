@@ -44,14 +44,7 @@ pub fn off_topic_band(top_sim: Option<f32>, cfg: &OffTopic) -> Option<Band> {
     if !cfg.enabled {
         return None;
     }
-    let sim = top_sim?;
-    if sim >= cfg.high {
-        Some(Band::High)
-    } else if sim >= cfg.low {
-        Some(Band::Medium)
-    } else {
-        Some(Band::Low)
-    }
+    off_topic_verdict_with(top_sim, true, false, cfg)
 }
 
 /// The evidence a result set is actually grounded in the corpus.
@@ -61,9 +54,8 @@ pub fn off_topic_band(top_sim: Option<f32>, cfg: &OffTopic) -> Option<Band> {
 /// seen. `sim >= 0.5` therefore cannot by itself distinguish "the best passage
 /// on this subject" from "the least unrelated passage in the vault".
 ///
-/// Lexical evidence can: FTS5 only returns rows whose tokens actually occur. So
-/// a set with **no** lexical support at all is vector padding, and calling that
-/// `low` is a statement of fact rather than a heuristic.
+/// Without lexical support the initial verdict is low. A reranker can still
+/// verify paraphrases and translations in a small pool above the cosine floor.
 pub fn off_topic_verdict(
     top_sim: Option<f32>,
     has_lexical_evidence: bool,
@@ -94,18 +86,13 @@ pub fn off_topic_verdict_with(
     // switch (including `full_blood`), so honour the thresholds even when the
     // raw `cfg.enabled` sub-switch was false.
     let sim = top_sim?;
-    let band = if sim >= cfg.high {
-        Band::High
-    } else if sim >= cfg.low {
-        Band::Medium
-    } else {
+    Some(if (grounded && !has_lexical_evidence) || sim < cfg.low {
         Band::Low
-    };
-    if grounded && !has_lexical_evidence && band != Band::Low {
-        // No token of the query occurs anywhere in the searched collections.
-        return Some(Band::Low);
-    }
-    Some(band)
+    } else if sim >= cfg.high {
+        Band::High
+    } else {
+        Band::Medium
+    })
 }
 
 #[derive(Debug, Clone, Copy)]

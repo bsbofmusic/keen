@@ -130,6 +130,9 @@ pub struct ScoreBreakdown {
     pub proximity_boost: f32,
     pub rerank: f32,
     pub rerank_applied: bool,
+    /// Fraction of the score supplied by reranking, before bonuses.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rerank_weight: Option<f32>,
     pub fused: f32,
     pub final_score: f32,
     /// Rank in the BM25F candidate list of this chunk's collection, if any.

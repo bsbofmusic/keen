@@ -239,6 +239,49 @@ fn narrow_filter_recalls_a_vector_behind_405_closer_drafts() {
 }
 
 #[test]
+fn document_filters_include_later_chunks_but_mixed_filters_match_each_chunk() {
+    for quant in ["int8", "f32"] {
+        let fixture = Fixture::with_corpus("multi-chunk", quant, 2, 8);
+        let engine = Engine::new(&fixture.cfg, fixture.root.clone());
+        let conn = schema::open_rw(&engine.db_path("wiki"), 8, quant).unwrap();
+        conn.execute(
+            "INSERT INTO chunks(chunk_id, path, seq, line_start, line_end, heading, meta_json, text, text_hash)
+             SELECT 'later', path, 1, 20, 21, 'Details', meta_json, 'Appendix', 'later'
+             FROM chunks WHERE chunk_id = 'chunk-1'",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO vectors(rowid, chunk_id, vhash) VALUES(99, 'later', '')",
+            [],
+        )
+        .unwrap();
+        vector::put(
+            &conn,
+            99,
+            &vector::f32_blob(&[1., 0., 0., 0., 0., 0., 0., 0.]),
+            8,
+            quant,
+        )
+        .unwrap();
+        for (filter, expected) in [
+            (
+                "status == 'stable' && scope == 'allowed'",
+                vec!["later", "chunk-1"],
+            ),
+            ("status == 'stable' && heading == 'Details'", vec!["later"]),
+            (
+                "text contains 'Appendix' || status == 'missing'",
+                vec!["later"],
+            ),
+        ] {
+            let response = fixture.search(QUERY, Some(filter));
+            let ids: Vec<_> = response.hits.iter().map(|h| h.chunk_id.as_str()).collect();
+            assert_eq!(ids, expected, "{quant}: {filter}");
+        }
+    }
+}
+
+#[test]
 fn wide_filter_preserves_the_arm_limit_and_zero_matches_are_valid() {
     for quant in ["int8", "f32"] {
         let fixture = Fixture::new("wide-zero", quant);

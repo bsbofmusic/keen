@@ -189,7 +189,7 @@ pub fn analyze(cfg: &Config, index_dir: &Path, req: &MissRequest<'_>) -> Result<
         // One pool search keeps every fused candidate (`search_pool_no_sync`),
         // so a large candidate count is answered in a single pass instead of a
         // second run with a raised limit.
-        let request = search_request(req, &names, 1, 0.0);
+        let request = search_request(req, &names, cfg.search.limit, 0.0);
         pool_engine.search_pool_no_sync(&request, ops)
     };
     let pool = search_pool(ops.as_ref())?;
@@ -264,7 +264,7 @@ pub fn analyze(cfg: &Config, index_dir: &Path, req: &MissRequest<'_>) -> Result<
         .any(|h| h.score_breakdown.as_ref().is_some_and(|bd| bd.vector_rank.is_some()));
     let suppressed = pool.notes.iter().any(|n| n == SUPPRESSED_NOTE);
 
-    // BM25F arm. Suppression only happens when this arm returned nothing.
+    // A fallback-only pool may still have keyword candidates.
     match keyword_best {
         Some((rank, norm)) => t.push(
             "bm25_candidates",
@@ -294,17 +294,24 @@ pub fn analyze(cfg: &Config, index_dir: &Path, req: &MissRequest<'_>) -> Result<
         ),
     }
 
+    if pool.notes.iter().any(|n| n == "suppressed:low_confidence_fallback") {
+        t.push("off_topic_suppression", false, None, None,
+            "Only weak lexical matches were found and reranking rejected the pool.".into());
+        return Ok(t.conclude(Some("off_topic_suppression"), returned, real_len));
+    }
     if suppressed {
-        // The suppressed response carries no hits, so the vector arm's view of
-        // the file cannot be observed and is not reported.
+        let count = pool.routing.as_ref().map_or(0, |r| r.candidates);
+        let reason = if pool.notes.iter().any(|n| n == "vector_only_low_cosine") {
+            "the best raw cosine was in the low band"
+        } else {
+            "raw cosine was medium or high, but there was no lexical support and reranking did not verify relevance"
+        };
         t.push(
             "off_topic_suppression",
             false,
             None,
             None,
-            "Only the vector arm answered and its best similarity fell in the `low` off-topic band, \
-             so search returned nothing instead of nearest neighbours."
-                .into(),
+            format!("Only the vector arm answered ({count} candidates). Search suppressed them because {reason}."),
         );
         return Ok(t.conclude(Some("off_topic_suppression"), returned, real_len));
     }

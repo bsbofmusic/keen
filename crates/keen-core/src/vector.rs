@@ -211,8 +211,19 @@ fn build_knn_sql(
     if filter.is_some() || excl.is_some() {
         let mut clauses: Vec<String> = Vec::new();
         if let Some(filter) = filter {
-            clauses.push(format!("({})", filter.sql_at(args.len())));
+            let predicate = filter.sql_at(args.len());
             args.extend(filter.args.iter().cloned());
+            if filter.is_doc_level() && excl.is_none() {
+                // The writer repeats identical frontmatter on every chunk. Probe one
+                // per document, then use idx_chunks_path to expand only matched paths.
+                clauses.push(format!(
+                    "c.path IN (SELECT c.path FROM docs d JOIN chunks c ON c.id = \
+                     (SELECT x.id FROM chunks x WHERE x.path = d.path LIMIT 1) \
+                     WHERE {predicate})"
+                ));
+            } else {
+                clauses.push(format!("({predicate})"));
+            }
         }
         if let Some(excl) = excl {
             // Each exclusion runs its guards inside a `c.id NOT IN (SELECT c2.id ...)`
@@ -777,6 +788,34 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, vec!["c.md", "b.md"]);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn document_filter_probes_one_chunk_then_expands_matching_paths() {
+        let p = tmpdb("doc-filter-plan");
+        let conn = open_rw(&p, 8, "int8").unwrap();
+        let excl = pushdown_bare_exclusions(
+            &["blocked".to_string()],
+            crate::tokenize::TokenizeOptions::default(),
+        );
+        for (input, exclusions, expand) in [
+            ("status == 'stable' && has:tags && scope != 'private'", None, true),
+            ("has:status", Some(&excl), false),
+            ("has:Heading || has:status", None, false),
+            ("has:title && Text between 'a'..'z'", None, false),
+        ] {
+            let filter = crate::filter::compile(input, "c").unwrap();
+            let (sql, args) = build_knn_sql(&[1.; 8], 8, "int8", 10, filter.as_ref(), exclusions);
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let plan = stmt
+                .query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            let probes = plan.iter().filter(|s| s.starts_with("SEARCH ") && s.contains("idx_chunks_path")).count();
+            assert_eq!(probes, if expand { 2 } else { 0 }, "{input}: {plan:?}");
+        }
         let _ = std::fs::remove_file(&p);
     }
 

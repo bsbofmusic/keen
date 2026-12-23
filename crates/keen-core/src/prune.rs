@@ -1,11 +1,11 @@
 //! Diversity pruning: relevance floor, per-document quota, adjacent-chunk
 //! collapse, and MMR.
 //!
-//! All four run after fusion and before hydration, because a single long
-//! transcript otherwise fills every slot: a 1.2 MiB session note yields
-//! hundreds of similarly-scored chunks.
+//! Content diversity uses stored passage bodies before snippet generation.
 
 use crate::model::Hit;
+use crate::search::{ChunkKey, Passage};
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy)]
 pub struct PruneOptions {
@@ -35,20 +35,20 @@ impl Default for PruneOptions {
 ///   2. adjacent collapse (removes near-duplicates before they distort MMR),
 ///   3. per-document quota,
 ///   4. MMR re-ordering over the survivors.
-pub fn prune(hits: Vec<Hit>, limit: usize, opts: &PruneOptions) -> Vec<Hit> {
+pub fn prune(mut hits: Vec<Hit>, limit: usize, opts: &PruneOptions) -> Vec<Hit> {
+    hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+    prune_with_content(hits, limit, opts, &HashMap::new())
+}
+
+/// The engine supplies the final relevance order and raw passage text. Standalone
+/// callers of `prune` have only the text in their snippets.
+pub(crate) fn prune_with_content(
+    mut kept: Vec<Hit>, limit: usize, opts: &PruneOptions, passages: &HashMap<ChunkKey, Passage>,
+) -> Vec<Hit> {
     if limit == 0 {
         return Vec::new();
     }
-    let mut kept: Vec<Hit> = hits
-        .into_iter()
-        .filter(|h| h.score >= opts.min_score)
-        .collect();
-
-    kept.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    kept.retain(|h| h.score >= opts.min_score);
 
     if opts.dedup_adjacent {
         kept = collapse_adjacent(kept);
@@ -58,7 +58,7 @@ pub fn prune(hits: Vec<Hit>, limit: usize, opts: &PruneOptions) -> Vec<Hit> {
         kept = apply_quota(kept, opts.max_per_path);
     }
 
-    mmr(kept, limit, opts.mmr_lambda)
+    mmr(kept, limit, opts.mmr_lambda, passages)
 }
 
 /// A path is only unique inside one collection (`index.md` exists in many), so
@@ -89,7 +89,6 @@ fn collapse_adjacent(hits: Vec<Hit>) -> Vec<Hit> {
 }
 
 fn apply_quota(hits: Vec<Hit>, cap: usize) -> Vec<Hit> {
-    use std::collections::HashMap;
     let mut per: HashMap<String, usize> = HashMap::new();
     let mut out = Vec::with_capacity(hits.len());
     for h in hits {
@@ -103,45 +102,45 @@ fn apply_quota(hits: Vec<Hit>, cap: usize) -> Vec<Hit> {
     out
 }
 
-/// Maximal Marginal Relevance over the already-relevance-sorted list.
-///
-/// Similarity here is binary: two chunks are "similar" when they come from the
-/// same file. That is coarse but honest — computing true text similarity for
-/// every pair costs O(n²) and buys very little once the quota is in place.
-///
-/// Selection stops as soon as `limit` survivors exist, instead of re-ordering
-/// the whole list and truncating: the tail costs O(n²) and is thrown away.
-fn mmr(mut remaining: Vec<Hit>, limit: usize, lambda: f32) -> Vec<Hit> {
-    if limit == 0 || remaining.is_empty() {
-        return Vec::new();
-    }
-    let lambda = lambda.clamp(0.0, 1.0);
-    // Pure relevance, or nothing to choose between: the sorted order *is* the
-    // answer, and running the O(n²) loop would only reproduce it.
-    if lambda >= 1.0 || remaining.len() <= 1 || limit == 1 {
-        remaining.truncate(limit);
-        return remaining;
-    }
-    let mut out: Vec<Hit> = Vec::with_capacity(limit);
-    out.push(remaining.remove(0));
+fn trigrams(text: &str) -> HashSet<[char; 3]> {
+    let chars: Vec<_> = text.chars().collect();
+    chars.windows(3).map(|w| [w[0], w[1], w[2]]).collect()
+}
 
-    while out.len() < limit && !remaining.is_empty() {
-        // Pick the candidate maximizing lambda*rel - (1-lambda)*same_file.
-        // Strict `>` keeps the first maximum, so equal-scoring candidates keep
-        // their relative order.
-        let mut chosen: Option<usize> = None;
-        let mut chosen_val = f32::NEG_INFINITY;
-        for (i, h) in remaining.iter().enumerate() {
-            let same = if out.iter().any(|p| same_file(p, h)) { 1.0 } else { 0.0 };
-            let val = lambda * h.score - (1.0 - lambda) * same;
-            if val > chosen_val {
-                chosen_val = val;
-                chosen = Some(i);
+/// Only compare each remaining passage to the newest selection. Its maximum
+/// similarity to earlier selections is already known.
+fn mmr(mut hits: Vec<Hit>, limit: usize, lambda: f32, passages: &HashMap<ChunkKey, Passage>) -> Vec<Hit> {
+    let lambda = lambda.clamp(0.0, 1.0);
+    if lambda < 1.0 && limit > 1 && hits.len() > 1 {
+        let mut grams: Vec<_> = hits.iter().map_while(|h| {
+            let text = if passages.is_empty() {
+                &h.snippet
+            } else {
+                &passages.get(&(h.collection.clone(), h.chunk_id.clone()))?.text
+            };
+            Some((trigrams(text), 0.0_f32))
+        }).collect();
+        for i in 1..limit.min(grams.len()) {
+            let (selected, rest) = grams.split_at_mut(i);
+            let last = &selected[i - 1].0;
+            let mut best = f32::NEG_INFINITY;
+            let mut chosen = i;
+            for (j, (set, max_sim)) in rest.iter_mut().enumerate() {
+                let common = set.intersection(last).count();
+                let union = set.len() + last.len() - common;
+                *max_sim = max_sim.max(common as f32 / union.max(1) as f32);
+                let value = lambda * hits[i + j].score - (1.0 - lambda) * *max_sim;
+                if value > best {
+                    best = value;
+                    chosen = i + j;
+                }
             }
+            hits[i..=chosen].rotate_right(1);
+            grams[i..=chosen].rotate_right(1);
         }
-        out.push(remaining.remove(chosen.expect("remaining is non-empty")));
     }
-    out
+    hits.truncate(limit);
+    hits
 }
 
 #[cfg(test)]
@@ -221,12 +220,15 @@ mod tests {
     }
 
     #[test]
-    fn mmr_spreads_across_files() {
-        let hits = vec![
+    fn mmr_penalizes_copied_content_not_distinct_sections_of_one_file() {
+        let mut hits = vec![
             hit("a1", "a.md", 1.0, 1, 40),
-            hit("a2", "a.md", 0.99, 100, 140),
-            hit("b1", "b.md", 0.90, 1, 40),
+            hit("a2", "a.md", 0.90, 100, 140),
+            hit("b1", "b.md", 0.99, 1, 40),
         ];
+        hits[0].snippet = "每周讨论现金流的变化趋势，一月".into();
+        hits[1].snippet = "仓库本季度缺货数量".into();
+        hits[2].snippet = "每周讨论现金流的变化趋势，二月".into();
         let out = prune(
             hits,
             2,
@@ -237,9 +239,7 @@ mod tests {
                 dedup_adjacent: false,
             },
         );
-        assert_eq!(out.len(), 2);
-        let files: std::collections::HashSet<&str> = out.iter().map(|h| h.path.as_str()).collect();
-        assert_eq!(files.len(), 2, "MMR must prefer a second file over a same-file chunk: {out:?}");
+        assert_eq!(ids(&out), ["a1", "a2"]);
     }
 
     #[test]
@@ -249,48 +249,6 @@ mod tests {
             .collect();
         let out = prune(hits, 5, &PruneOptions::default());
         assert_eq!(out.len(), 5);
-    }
-
-    /// The pre-optimisation shape, kept as an oracle: full MMR over everything,
-    /// then truncate. Selection is greedy over a prefix, so the two must agree
-    /// item by item, not merely in length.
-    fn legacy_prune(hits: Vec<Hit>, limit: usize, opts: &PruneOptions) -> Vec<Hit> {
-        let mut kept: Vec<Hit> = hits
-            .into_iter()
-            .filter(|h| h.score >= opts.min_score)
-            .collect();
-        kept.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        if opts.dedup_adjacent {
-            kept = collapse_adjacent(kept);
-        }
-        if opts.max_per_path > 0 {
-            kept = apply_quota(kept, opts.max_per_path);
-        }
-        if kept.len() > 1 {
-            let lambda = opts.mmr_lambda.clamp(0.0, 1.0);
-            let mut remaining = kept;
-            let mut full = vec![remaining.remove(0)];
-            while !remaining.is_empty() {
-                let mut chosen = 0usize;
-                let mut chosen_val = f32::NEG_INFINITY;
-                for (i, h) in remaining.iter().enumerate() {
-                    let same = if full.iter().any(|p| same_file(p, h)) { 1.0 } else { 0.0 };
-                    let val = lambda * h.score - (1.0 - lambda) * same;
-                    if val > chosen_val {
-                        chosen_val = val;
-                        chosen = i;
-                    }
-                }
-                full.push(remaining.remove(chosen));
-            }
-            kept = full;
-        }
-        kept.truncate(limit);
-        kept
     }
 
     fn ids(out: &[Hit]) -> Vec<String> {
@@ -318,16 +276,16 @@ mod tests {
 
     #[test]
     fn lambda_zero_is_pure_diversity() {
-        let hits = vec![
+        let mut hits = vec![
             hit("a1", "a.md", 1.0, 1, 40),
             hit("a2", "a.md", 0.99, 100, 140),
             hit("b1", "b.md", 0.10, 1, 40),
             hit("b2", "b.md", 0.09, 100, 140),
         ];
+        for h in &mut hits { h.snippet = h.path.clone(); }
         let opts = PruneOptions { mmr_lambda: 0.0, max_per_path: 0, dedup_adjacent: false, min_score: 0.0 };
         let out = prune(hits, 4, &opts);
-        // Every un-seen file beats every repeat of an already-chosen file,
-        // whatever the scores say.
+        // An unseen body beats an exact repeat regardless of relevance.
         assert_eq!(ids(&out), vec!["a1", "b1", "a2", "b2"], "{:?}", ids(&out));
     }
 
@@ -340,41 +298,6 @@ mod tests {
         ];
         let opts = PruneOptions { mmr_lambda: 0.3, max_per_path: 0, dedup_adjacent: false, min_score: 0.0 };
         assert_eq!(ids(&prune(hits, 3, &opts)), vec!["a", "b", "c"]);
-    }
-
-    #[test]
-    fn bounded_mmr_matches_the_full_mmr_prefix() {
-        let mk = |n: usize| -> Vec<Hit> {
-            let files = ["a.md", "b.md", "c.md", "d.md", "e.md"];
-            (0..n)
-                .map(|i| {
-                    hit(
-                        &format!("id{i:03}"),
-                        files[i % files.len()],
-                        1.0 - (i % 7) as f32 * 0.013,
-                        (i / files.len()) * 100 + 1,
-                        (i / files.len()) * 100 + 50,
-                    )
-                })
-                .collect()
-        };
-        for (n, limit, lambda) in [
-            (100usize, 10usize, 0.72f32),
-            (100, 1, 0.72),
-            (100, 100, 0.5),
-            (13, 4, 0.0),
-            (2, 2, 0.72),
-        ] {
-            let opts = PruneOptions {
-                mmr_lambda: lambda,
-                max_per_path: 2,
-                min_score: 0.0,
-                dedup_adjacent: true,
-            };
-            let want = ids(&legacy_prune(mk(n), limit, &opts));
-            let got = ids(&prune(mk(n), limit, &opts));
-            assert_eq!(got, want, "n={n} limit={limit} lambda={lambda}");
-        }
     }
 
     /// Two collections holding the same path are two files at every stage.
