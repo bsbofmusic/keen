@@ -37,17 +37,11 @@ impl Default for PruneOptions {
 ///   4. MMR re-ordering over the survivors.
 pub fn prune(mut hits: Vec<Hit>, limit: usize, opts: &PruneOptions) -> Vec<Hit> {
     hits.sort_by(|a, b| b.score.total_cmp(&a.score));
-    prune_with_content(hits, limit, opts, &HashMap::new())
+    mmr(filter_hits(hits, opts), limit, opts.mmr_lambda, &HashMap::new())
 }
 
-/// The engine supplies the final relevance order and raw passage text. Standalone
-/// callers of `prune` have only the text in their snippets.
-pub(crate) fn prune_with_content(
-    mut kept: Vec<Hit>, limit: usize, opts: &PruneOptions, passages: &HashMap<ChunkKey, Passage>,
-) -> Vec<Hit> {
-    if limit == 0 {
-        return Vec::new();
-    }
+/// Apply cheap filters before the engine reads any additional bodies for MMR.
+pub(crate) fn filter_hits(mut kept: Vec<Hit>, opts: &PruneOptions) -> Vec<Hit> {
     kept.retain(|h| h.score >= opts.min_score);
 
     if opts.dedup_adjacent {
@@ -58,7 +52,7 @@ pub(crate) fn prune_with_content(
         kept = apply_quota(kept, opts.max_per_path);
     }
 
-    mmr(kept, limit, opts.mmr_lambda, passages)
+    kept
 }
 
 /// A path is only unique inside one collection (`index.md` exists in many), so
@@ -104,16 +98,13 @@ fn trigrams(text: &str) -> HashSet<[char; 3]> {
 
 /// Only compare each remaining passage to the newest selection. Its maximum
 /// similarity to earlier selections is already known.
-fn mmr(mut hits: Vec<Hit>, limit: usize, lambda: f32, passages: &HashMap<ChunkKey, Passage>) -> Vec<Hit> {
+pub(crate) fn mmr(mut hits: Vec<Hit>, limit: usize, lambda: f32, passages: &HashMap<ChunkKey, Passage>) -> Vec<Hit> {
     let lambda = lambda.clamp(0.0, 1.0);
     if lambda < 1.0 && limit > 1 && hits.len() > 1 {
-        let mut grams: Vec<_> = hits.iter().map_while(|h| {
-            let text = if passages.is_empty() {
-                &h.snippet
-            } else {
-                &passages.get(&(h.collection.clone(), h.chunk_id.clone()))?.text
-            };
-            Some((trigrams(text), 0.0_f32))
+        let mut grams: Vec<_> = hits.iter().map(|h| {
+            let text = passages.get(&(h.collection.clone(), h.chunk_id.clone()))
+                .map_or(&h.snippet, |p| &p.text);
+            (trigrams(text), 0.0_f32)
         }).collect();
         for i in 1..limit.min(grams.len()) {
             let (selected, rest) = grams.split_at_mut(i);

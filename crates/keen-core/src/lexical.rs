@@ -114,7 +114,6 @@ const BREADCRUMB_RESERVED: &[&str] = &[
     "status",
     "confidence",
     "source_type",
-    "source",
 ];
 
 /// SQLite `GLOB` pattern matching any character that FTS5 `unicode61
@@ -253,9 +252,9 @@ impl PushdownExclusions {
                      AND INSTR(lower(COALESCE(json_extract(c2.meta_json, '$.date'), '')), ?{p_low}) = 0 \
                      AND INSTR(lower(COALESCE(json_extract(c2.meta_json, '$.status'), '')), ?{p_low}) = 0 \
                      AND INSTR(lower(COALESCE(json_extract(c2.meta_json, '$.confidence'), '')), ?{p_low}) = 0 \
-                      AND INSTR(lower(COALESCE(json_extract(c2.meta_json, '$.source_type'), '')), ?{p_low}) = 0 \
-                      AND {fields} NOT GLOB ('*[-_]' || ?{p_low} || '*') \
-                      AND {fields} NOT GLOB ('*' || ?{p_low} || '[-_]*') \
+                     AND INSTR(COALESCE('source_type=' || lower(json_extract(c2.meta_json, '$.source_type')), ''), ?{p_low}) = 0 \
+                     AND {fields} NOT GLOB ('*[-_]' || ?{p_low} || '*') \
+                     AND {fields} NOT GLOB ('*' || ?{p_low} || '[-_]*') \
                      AND NOT EXISTS (SELECT 1 FROM json_each(c2.meta_json, '$.extra') e \
                          WHERE json_extract(e.value, '$[0]') = 'type' \
                            AND INSTR(lower(COALESCE(json_extract(e.value, '$[1]'), '')), ?{p_low}) > 0) \
@@ -602,7 +601,7 @@ fn run_quoted_match(
     let join = if q.filter.is_some() { " JOIN chunks c ON c.id = fts.rowid" } else { "" };
     let sql = format!(
         "SELECT fts.rowid, bm25(fts, {WEIGHTS}) AS score FROM fts{join}
-         {conditions} ORDER BY score ASC, fts.rowid ASC LIMIT ? OFFSET ?"
+         {conditions} ORDER BY score ASC, fts.rowid ASC"
     );
     let mut ranked = conn.prepare_cached(&sql)?;
     let mut fields = conn.prepare_cached(
@@ -610,54 +609,38 @@ fn run_quoted_match(
          FROM chunks c LEFT JOIN docs d ON d.path = c.path WHERE c.id = ?1",
     )?;
     let mut out = Vec::new();
-    // Grow geometrically when many normalized aliases precede a real hit.
-    // Bound each page, not total recall: a valid row may follow many pages.
-    const MAX_BATCH: i64 = 4096;
-    let mut batch = limit.clamp(64, MAX_BATCH as usize) as i64;
-    let mut offset = 0i64;
+    let mut rows = ranked.query(rusqlite::params_from_iter(args))?;
     while out.len() < limit {
-        let page = [Value::Integer(batch), Value::Integer(offset)];
-        let mut rows = ranked.query(rusqlite::params_from_iter(args.iter().chain(&page)))?;
-        let start = offset;
-        while let Some(row) = rows.next()? {
-            offset += 1;
-            let mut raw_rows = fields.query([row.get::<_, i64>(0)?])?;
-            let Some(raw_row) = raw_rows.next()? else { continue };
-            let path: String = raw_row.get(1)?;
-            let title: String = raw_row.get(2)?;
-            let heading: String = raw_row.get(3)?;
-            let text: String = raw_row.get(4)?;
-            let meta: String = raw_row.get(5)?;
-            // `u32` rejects a negative line number outright; a plain `as usize`
-            // would wrap it into a huge span.
-            let line_start: u32 = raw_row.get(6)?;
-            let line_end: u32 = raw_row.get(7)?;
-            let tags = crate::search::extract_tags_text(&meta);
-            let original: [&str; 5] = [&path, &title, &heading, &text, &tags];
-            if !quoted.accepts_fields(&original) || !q.ops.accepts_bare(&original, opts) {
-                continue;
-            }
-            let raw = row.get(1)?;
-            out.push(LexicalCandidate {
-                chunk_id: raw_row.get(0)?,
-                text_hash: raw_row.get("text_hash")?,
-                path,
-                seq: raw_row.get::<_, u32>(8)? as usize,
-                line_start: line_start as usize,
-                line_end: line_end as usize,
-                rank: out.len() + 1,
-                bm25_raw: raw,
-                bm25_norm: bm25_to_score(raw),
-                fallback: false,
-            });
-            if out.len() == limit {
-                return Ok(out);
-            }
+        let Some(row) = rows.next()? else { break };
+        let mut raw_rows = fields.query([row.get::<_, i64>(0)?])?;
+        let Some(raw_row) = raw_rows.next()? else { continue };
+        let path: String = raw_row.get(1)?;
+        let title: String = raw_row.get(2)?;
+        let heading: String = raw_row.get(3)?;
+        let text: String = raw_row.get(4)?;
+        let meta: String = raw_row.get(5)?;
+        // `u32` rejects a negative line number outright; a plain `as usize`
+        // would wrap it into a huge span.
+        let line_start: u32 = raw_row.get(6)?;
+        let line_end: u32 = raw_row.get(7)?;
+        let tags = crate::search::extract_tags_text(&meta);
+        let original: [&str; 5] = [&path, &title, &heading, &text, &tags];
+        if !quoted.accepts_fields(&original) || !q.ops.accepts_bare(&original, opts) {
+            continue;
         }
-        if offset - start < batch {
-            break;
-        }
-        batch = (batch * 2).min(MAX_BATCH);
+        let raw = row.get(1)?;
+        out.push(LexicalCandidate {
+            chunk_id: raw_row.get(0)?,
+            text_hash: raw_row.get("text_hash")?,
+            path,
+            seq: raw_row.get::<_, u32>(8)? as usize,
+            line_start: line_start as usize,
+            line_end: line_end as usize,
+            rank: out.len() + 1,
+            bm25_raw: raw,
+            bm25_norm: bm25_to_score(raw),
+            fallback: false,
+        });
     }
     Ok(out)
 }
@@ -1551,14 +1534,17 @@ mod selective_bigram_tests {
             let near = crate::proximity::near_hits_ops(&conn, "沉没 成本", &LexQuery::new(&ops, 10)).unwrap();
             assert_eq!(near, HashMap::from([("c1".into(), 1)]), "{ex}");
         }
-        let conn = conn_with(&["token fooBar-baz", "token foobar"]);
-        let ops = crate::query::Operators::parse("token -foobar").unwrap();
-        let hits = search_ops(&conn, &LexQuery::new(&ops, 10)).unwrap().0;
-        assert_eq!(hits.iter().map(|h| h.chunk_id.as_str()).collect::<Vec<_>>(), ["c1"]);
+        let conn = conn_with(&["source_type=book token fooBar-baz", "token foobar source"]);
+        conn.execute("UPDATE chunks SET text = 'token fooBar-baz', meta_json = ?1 WHERE id = 1", [r#"{"source_type":"book"}"#]).unwrap();
+        for ex in ["-foobar", "-source"] {
+            let ops = crate::query::Operators::parse(&format!("token {ex}")).unwrap();
+            let hits = search_ops(&conn, &LexQuery::new(&ops, 10)).unwrap().0;
+            assert_eq!(hits.iter().map(|h| h.chunk_id.as_str()).collect::<Vec<_>>(), ["c1"], "{ex}");
+        }
     }
 
     #[test]
-    fn strict_path_skips_normalized_aliases_across_ranked_batches() {
+    fn strict_path_skips_normalized_aliases_in_rank_order() {
         let mut rows = vec!["a b c"; 300];
         rows.push("a/b/c");
         let conn = conn_with(&rows);

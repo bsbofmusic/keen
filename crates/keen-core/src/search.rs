@@ -22,7 +22,7 @@ use crate::filter;
 use crate::fuse;
 use crate::lexical;
 use crate::model::{Hit, Routing, SearchResponse};
-use crate::prune::{prune_with_content, PruneOptions};
+use crate::prune::{self, PruneOptions};
 use crate::schema;
 use crate::vector;
 use anyhow::{Context, Result};
@@ -370,10 +370,11 @@ impl<'a> Engine<'a> {
                 }
                 _ => {
                     trace.notes.push("suppressed:low_confidence_vector_only".into());
-                    scored.clear();
+                    if !keep_all { scored.clear(); }
                 }
             }
-        } else if best.is_some_and(|rs| rs < 0.35) && !recalled.cands.combined.keyword.is_empty()
+        } else if prep.sw.off_topic_signal && prep.sw.off_topic_lexical_grounding
+            && best.is_some_and(|rs| rs < 0.35) && !recalled.cands.combined.keyword.is_empty()
             && !recalled.cands.chunk_identity.values().any(|id| id.direct) {
             // An OR-only match can be as accidental as a vector neighbour.
             trace.notes.push("suppressed:low_confidence_fallback".into());
@@ -384,13 +385,14 @@ impl<'a> Engine<'a> {
         // tail back in through the score floor, quotas, MMR or AutoCut.
         scored.retain_mut(|h| {
             let bd = h.score_breakdown.as_mut().unwrap();
-            if recalled.verify_vector_only {
-                if bd.rerank < 0.35 { return false; }
-            } else if best.is_some() && !keep_all && !bd.rerank_applied {
+            if !keep_all && ((recalled.verify_vector_only && bd.rerank < 0.35)
+                || (best.is_some() && !bd.rerank_applied)) {
                 return false;
             }
-            let bonus = fuse::clamp_bonus(bd.recency_boost + bd.proximity_boost + bd.backlink_boost);
-            h.score = (h.score + bonus).clamp(0.0, 1.0);
+            if !bd.rerank_applied || bd.rerank >= 0.20 {
+                let bonus = fuse::clamp_bonus(bd.recency_boost + bd.proximity_boost + bd.backlink_boost);
+                h.score = (h.score + bonus).clamp(0.0, 1.0);
+            }
             bd.final_score = h.score;
             true
         });
@@ -1079,7 +1081,9 @@ impl<'a> Engine<'a> {
         }
         let gate = recalled.verify_vector_only;
         let optional = !live_probe && req.rerank != Some(true);
-        if optional && recalled.cands.chunk_identity.values().any(|id| id.direct) {
+        if optional && scored.first().is_some_and(|h| {
+            recalled.cands.chunk_identity[&(h.collection.clone(), h.chunk_id.clone())].direct
+        }) {
             let mb = &self.cfg.reranker.margin_bypass;
             let reason = if scored.len() == 1 && req.min_score <= 0.0 {
                 Some("single_candidate".into())
@@ -1201,12 +1205,18 @@ impl<'a> Engine<'a> {
                 seen.insert(&id.text_hash)
             });
         }
-        if opts.mmr_lambda < 1.0 && recalled.passages.is_empty() && req.limit > 1 {
+        let mut kept = prune::filter_hits(scored, &opts);
+        if opts.mmr_lambda < 1.0 && req.limit > 1 && kept.len() > 1 {
+            kept.truncate(req.limit.max(40));
             let t = Instant::now();
-            recalled.passages = Self::hydrate_text(&prep.names, &recalled.open_conns, scored.iter().take(40));
+            let missing = kept.iter().filter(|h| {
+                !recalled.passages.contains_key(&(h.collection.clone(), h.chunk_id.clone()))
+            });
+            let extra = Self::hydrate_text(&prep.names, &recalled.open_conns, missing);
+            recalled.passages.extend(extra);
             trace.hydrate_elapsed += t.elapsed();
         }
-        let mut pruned = prune_with_content(scored, req.limit, &opts, &recalled.passages);
+        let mut pruned = prune::mmr(kept, req.limit, opts.mmr_lambda, &recalled.passages);
 
         // AutoCut: drop the tail when the score curve falls off a cliff.
         let autocut = crate::autocut::AutoCutOptions {
@@ -1996,10 +2006,12 @@ pub(crate) struct Passage {
 impl Passage {
     fn rerank_text(&self) -> String {
         let mut doc = String::new();
-        for (label, value) in [("Title", &self.title), ("Section", &self.heading)] {
-            if let Some(s) = value.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                doc.push_str(&format!("{label}: {s}\n"));
-            }
+        let [title, heading] = [&self.title, &self.heading].map(|s| {
+            s.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(crate::chunk::fold_inline_base64_images)
+        });
+        if let Some(s) = &title { doc.push_str(&format!("Title: {s}\n")); }
+        if let Some(s) = heading.filter(|h| Some(h) != title.as_ref()) {
+            doc.push_str(&format!("Section: {s}\n"));
         }
         if !doc.is_empty() { doc.push('\n'); }
         doc.push_str(&self.text);
@@ -2546,6 +2558,23 @@ include_by_default = true
         let r = run(&cfg, idx, "现金流", 5);
         assert!(!r.hits.is_empty(), "notes={:?}", r.notes);
         assert_eq!(r.hits[0].path, "a.md");
+    }
+
+    #[test]
+    fn mmr_reads_the_survivors_after_a_long_document_hits_its_quota() {
+        let long: String = (0..2000).map(|i| format!("needle needle needle needle {i} ")).collect();
+        let (idx, mut cfg) = build("mmr-quota", &[
+            ("long.md", &long),
+            ("copy.md", "needle needle needle needle 456"),
+            ("distinct.md", "needle unrelated characters and a completely different topic"),
+        ]);
+        cfg.search.max_per_path = 1;
+        cfg.search.mmr_lambda = 0.0;
+        cfg.search.autocut_min_keep = 2;
+        let r = run(&cfg, idx, "needle", 2);
+        assert_eq!(r.hits[0].path, "long.md");
+        assert_eq!(r.hits[1].path, "distinct.md");
+        assert!(r.hits[1].score_breakdown.as_ref().unwrap().keyword_rank.unwrap() > 40);
     }
 
     /// One long note fills the ranking, so the two weak documents behind it rank
@@ -5528,6 +5557,10 @@ include_by_default = true
         let last = seen_docs.lock().unwrap().last().cloned().unwrap_or_default();
         assert_eq!(last.len(), 3, "only identical payloads share a score");
         assert!(last.iter().any(|s| s.starts_with("Title: Budget\nSection: 2026\n\n")));
+        assert!(!last.iter().any(|s| s.contains("Title: 现金流\nSection: 现金流")));
+        let title = format!("data:image/png;base64,{}", "A".repeat(64));
+        let doc = Passage { title: Some(title.clone()), heading: Some(title), text: "body".into() };
+        assert_eq!(doc.rerank_text(), "Title: data:image/png;base64,[omitted]\n\nbody");
         assert_eq!(resp.hits.len(), 2, "only distinct bodies reach MMR");
         assert_ne!(resp.hits[0].path, resp.hits[1].path);
         assert!(resp.hits.iter().all(|h| h.score_breakdown.as_ref().unwrap().rerank == 0.9));
@@ -5571,9 +5604,8 @@ include_by_default = true
         let _ = fs::remove_dir_all(&root);
     }
 
-    #[test]
-    fn vector_only_needs_a_verified_small_pool_even_with_a_high_cosine() {
-        let root = fresh_root("verify");
+    fn verification_fixture(name: &str) -> (PathBuf, Config) {
+        let root = fresh_root(name);
         let vault = root.join("vault");
         fs::create_dir_all(&vault).unwrap();
         for i in 0..20 {
@@ -5586,7 +5618,11 @@ include_by_default = true
         });
         let rr = crate::testutil::start_stub_response(|req| {
             let n = req["documents"].as_array().unwrap().len();
-            let best = if req["query"] == "paraphrase" && n == 16 { 0.71 } else { 0.54 };
+            let best = match req["query"].as_str() {
+                Some("paraphrase") if n == 16 => 0.71,
+                Some("unrelated") => 0.54,
+                _ => 0.25,
+            };
             let results: Vec<_> = (0..n)
                 .map(|i| serde_json::json!({"index":i,"relevance_score":if i == 15 { best } else { 0.25 }})).collect();
             serde_json::json!({"results": results}).to_string()
@@ -5606,7 +5642,13 @@ path = {}
 "#, serde_json::json!(vault))).unwrap();
         let idx = root.join("state");
         index_coll("wiki", &vault, &idx, Some(&embed));
-        let engine = Engine::new(&cfg, idx);
+        (root, cfg)
+    }
+
+    #[test]
+    fn vector_only_needs_a_verified_small_pool_even_with_a_high_cosine() {
+        let (root, cfg) = verification_fixture("verify");
+        let engine = Engine::new(&cfg, root.join("state"));
         for (query, rerank, count) in [("paraphrase", None, 1), ("unrelated", None, 0), ("paraphrase", Some(false), 0)] {
             let r = engine.search(&SearchRequest {rerank, ..request(query, &["wiki"], 10)}).unwrap();
             assert_eq!(r.routing.as_ref().unwrap().candidates, 20, "{:?}", r.notes);
@@ -5617,6 +5659,26 @@ path = {}
             } else {
                 assert!(has_note(&r, "suppressed:low_confidence_vector_only"));
             }
+        }
+        for query in ["unrelated", "paraphrase"] {
+            let req = SearchRequest { rerank: None, ..request(query, &["wiki"], 10) };
+            let pool = engine.search_pool_no_sync(&req, None).unwrap();
+            assert_eq!(pool.hits.len(), 20, "miss needs every candidate for {query}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fallback_suppression_respects_grounding_and_signal_opt_outs() {
+        let (root, mut cfg) = verification_fixture("or-gate");
+        let req = SearchRequest { rerank: Some(true), ..request("evidence absent", &["wiki"], 10) };
+        for (signal, grounding) in [(true, true), (true, false), (false, true)] {
+            cfg.search.full_blood = signal;
+            cfg.provider.off_topic.enabled = signal;
+            cfg.search.off_topic_lexical_grounding = grounding;
+            let r = Engine::new(&cfg, root.join("state")).search(&req).unwrap();
+            assert_eq!(has_note(&r, "suppressed:low_confidence_fallback"), signal && grounding);
+            assert_eq!(r.hits.is_empty(), signal && grounding);
         }
         let _ = fs::remove_dir_all(&root);
     }

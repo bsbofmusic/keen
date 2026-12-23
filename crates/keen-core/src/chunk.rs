@@ -406,7 +406,7 @@ pub(crate) fn chunk_body_with_links(
 
 /// Replace single-line image payloads before building the chunk index. Every
 /// newline and every byte outside the payload keeps its original line number.
-fn fold_inline_base64_images(body: &str) -> Cow<'_, str> {
+pub(crate) fn fold_inline_base64_images(body: &str) -> Cow<'_, str> {
     const PREFIX: &[u8] = b"data:image/";
     const BASE64: &[u8] = b";base64";
     let bytes = body.as_bytes();
