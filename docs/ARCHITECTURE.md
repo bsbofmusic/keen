@@ -1,919 +1,332 @@
-# keen — Architecture & Reference Guide
+# keen architecture and reference
 
-A pure-Rust, single-binary, **read-only** hybrid retrieval blade over a local
-Markdown vault: SQLite FTS5 BM25F for exact wording, sqlite-vec for meaning, an
-optional reranker, fused into one comparable score. There is no server or daemon.
-Each collection has one SQLite file for its derived index.
+`keen` reads Markdown and keeps a derived SQLite index for each collection. The CLI and the five read-only MCP tools share the same Rust search engine. SQLite FTS5 weighted BM25 works offline. An embedding provider adds exact vector search through `sqlite-vec`. A reranker can score passages from either source.
 
-## Why the Chinese fix matters
-
-FTS5's `unicode61` tokenizer treats a whole run of Han characters as **one**
-token, because every ideograph is a Unicode letter. Measured here: indexing
-`现金流是资金流入与流出的时间序列` produced a single term, so querying `现金流`
-matched **0 rows**. `trigram` fixes only needles of ≥ 3 characters, so the most
-common Chinese query length — two characters — still failed. The fix, on the
-index and the query side: (1) every CJK character becomes **its own token**;
-(2) each whitespace-delimited query segment is wrapped in an FTS5 **phrase**
-(`"现 金 流"`), so adjacency is still required; (3) segments are **AND**ed,
-falling back to **OR** only when AND returns zero. Measured on 11,829 real
-chunks: this costs **1.62 B/char** of contentless inverted index, against
-**5.31 B/char** for character bigrams — phrase queries recover the adjacency
-bigrams would have provided, for less disk.
-
-An unspaced sentence still has no phrase to match (`小钢炮架构设计原则`), so the
-last tier falls back to character bigrams. OR-ing *every* bigram at once matched
-~9k rows on the 144k-chunk sessions collection, and FTS5 had to BM25-score all of
-them (~2.3–2.6 s, and similar on the 209k-chunk wechat collection). The bigrams
-are now ordered by document frequency read from the FTS index itself and added
-rarest-first, stopping as soon as enough candidates exist; if nothing is found
-the full OR still runs, so recall does not regress. Measured on that query: BM25
-time on `sessions` fell from ~2.5 s to roughly 0.15–0.6 s.
-
-## Recency uses a business date, not mtime
-
-`docs.mtime` answers "when was this file last written", which is not the same
-question as "when does this conversation belong". A bulk re-clean — a WeChat
-export rewritten by a newer cleaner, say — restamps years-old files with today's
-mtime, and decay then treats a 2022 conversation and a 2026 one identically.
-Recency therefore resolves a **business date** per candidate chunk, first match
-wins:
-
-1. frontmatter `date`
-2. frontmatter `started_at` (session notes; `2026-10-28T09:03:21Z` reads as its date, no timezone shift)
-3. frontmatter `created`
-4. `YYYY-MM-DD` or `YYYY-MM` in the file path or filename, or a whole `YYYY/`
-   (or `YYYY.md`) segment; a year must be followed by a non-digit and lie in
-   1900–2100, so `2026-W45/`, `0001-adr.md` and a `20261102` run are not dates
-5. frontmatter `updated`
-6. `mtime` — last resort only
-
-Resolution costs one metadata string and one path, so it happens at query time:
-correcting recency needs no re-index and no re-embedding. Under `--explain` each
-hit reports `recency_date`, `recency_date_source` (`frontmatter.date` /
-`frontmatter.started_at` / `frontmatter.created` / `path` / `frontmatter.updated`
-/ `mtime`) and `recency_boost`, so a suspicious ordering
-can be traced to its input instead of guessed at.
+**Upgrading from v0.6.0 to v0.6.1.** Keep the same embedding profile and default `window` strategy. `FORMAT_REV` stays at `3`, and the FTS and link revisions are unchanged. The upgrade preserves `profile_hash`, `text_hash` and `chunk_id`. All existing vectors remain reusable. A normal `keen index` skips unchanged documents, including their stored line ranges. No migration or re-embedding is required. See the [changelog](../CHANGELOG.md) for release history.
 
 ## Install
 
-See the [Quick Start](../README.md#quick-start-3-steps) for the cargo-dist
-installers. Linux release binaries are static musl builds on x86‑64 and ARM64.
+The [Quick Start](../README.md#quick-start-3-steps) covers the shell and PowerShell installers. Linux builds use static musl on x86-64 and ARM64. macOS supports Intel and Apple Silicon. Windows uses x86-64 MSVC.
 
-From source (Rust >= 1.90, a C compiler for the bundled SQLite; no C++ runtime):
+Building from source requires Rust 1.90+ and a C toolchain for bundled SQLite and `sqlite-vec`.
 
 ```bash
-cargo build --release
+cargo build --release --locked
 install -m 0755 target/release/keen ~/.local/bin/keen
-# portable static build, as the release does (needs musl-tools):
+# With the x86_64 musl Rust target and a musl toolchain installed
 CFLAGS_x86_64_unknown_linux_musl="-include $PWD/scripts/musl-compat.h" \
-  cargo build --release --target x86_64-unknown-linux-musl
+  cargo build --release --locked --target x86_64-unknown-linux-musl
 ```
-
-`scripts/musl-compat.h` only supplies the BSD `u_int*_t` aliases that sqlite-vec
-0.1.9 expects and musl does not define; it goes away when upstream fixes
-[asg017/sqlite-vec#314](https://github.com/asg017/sqlite-vec/issues/314).
 
 ## Config
 
-On Linux and macOS the default config is `~/.config/keen/config.toml` and the
-index directory is `~/.local/state/keen`. Windows uses `%APPDATA%\keen\config.toml`
-and `%LOCALAPPDATA%\keen`. The collection databases are under `collections/`
-in the index directory. Set `--config` / `KEEN_CONFIG` and `--index-dir` /
-`KEEN_INDEX_DIR` to use other locations.
-Defaults are "offline, nothing enabled": every model-dependent knob is opt-in.
+| Location | Linux and macOS | Windows | Override |
+|---|---|---|---|
+| Config | `~/.config/keen/config.toml` | `%APPDATA%\keen\config.toml` | `--config` or `KEEN_CONFIG` |
+| Index directory | `~/.local/state/keen` | `%LOCALAPPDATA%\keen` | `--index-dir` or `KEEN_INDEX_DIR` |
+
+`keen init --path ~/notes` creates an offline config (`kind = "none"`, `embed = false`) and builds the keyword index. To start a new hybrid collection, supply `--base-url`, `--model`, `--dims` and, if needed, `--api-key-file` at initialization. `init` still skips embedding. Run `keen index` to fill the vectors.
+
+Here is a hybrid example. Omit `[reranker]` and its subtable to run without a reranker. Use a separate key file for each service. On Unix, group or other permissions on a key file are rejected. Use mode `0600`. Omit the key for local services that need no authentication.
 
 ```toml
-# ---- vendor-neutral template: fill in your own provider -------------------
 [provider]
-kind = "openai-compatible"            # "none" = offline, pure BM25F
-base_url = "https://<your-openai-compatible-provider>/v1"
-model = "<your-embedding-model>"
-native_dims = <model output dims>     # validated; never guessed from a response
-api_key_file = "~/.config/keen/secrets/<provider>.key"  # 0600 file, never inline
-timeout_secs = 30                     # indexing batches, retried 3x
-query_timeout_secs = 10               # query embedding: one attempt, then pure BM25F
-[provider.query_instruction]          # query side only, never documents
-enabled = false                       # enable only if the model card says so
-template = "Instruct: {task}\nQuery: {q}"
+kind = "openai-compatible"
+base_url = "https://api.openai.com/v1"
+model = "text-embedding-3-large"
+native_dims = 3072
+api_key_file = "~/.config/keen/openai.key"
+endpoint_path = "/embeddings"
+timeout_secs = 30
+query_timeout_secs = 10
+batch_size = 64
+concurrency = 4
+
+[provider.query_instruction]
+enabled = false
+template = "Instruct: Retrieve relevant passages\nQuery: {q}"
+
+[provider.off_topic]
+enabled = true
+low = 0.35
+high = 0.62
+
 [reranker]
-enabled = false                       # opt in; omit for pure BM25F + vectors
-base_url = "https://<your-rerank-provider>/v1"
-model = "<your-rerank-model>"
-api_key_file = "~/.config/keen/secrets/<provider>.key"
-endpoint_path = "/rerank"             # singular is the common case
+enabled = true
+base_url = "https://api.siliconflow.cn/v1"
+model = "Qwen/Qwen3-Reranker-4B"
+endpoint_path = "/rerank"
+api_key_file = "~/.config/keen/siliconflow.key"
 candidates = 40
-[reranker.margin_bypass]              # skip the remote call when top1 already wins
-enabled = true                        # margin = 0.15, floor = 0.60
-[search]                              # limit = 10, min_score = 0.0
-full_blood = true                     # master switch: forces every wired mechanism on (override per-call with --full-blood off)
-context_chunks = 1                    # neighbouring chunks attached per hit
-mmr_lambda = 0.72                     # 1.0 = relevance, 0.0 = diversity
-max_per_path = 2                      # per-document quota; 0 disables
-dedup_adjacent = true                 # collapse touching chunks from one file
-backlink_boost = true                 # bounded in-degree tiebreaker (+0.05 max) from [[wikilinks]] and sources:
-query_operators = true                # "exact phrase" and -exclusion across both arms
-auto_sync = true                      # O(1) gate after the answer + one detached `keen index --background`
-auto_sync_cooldown_secs = 60          # per-collection cooldown after a clean stamp (0 = check every search)
-parallel = true                       # bounded zero-dep parallel search + embed/BM25F overlap
+timeout_secs = 30
+# instruct = ""  # Omit this key for automatic Qwen3 instructions
+
+[reranker.margin_bypass]
+enabled = true
+margin = 0.15
+floor = 0.60
+
+[search]
+full_blood = true
+limit = 10
+min_score = 0.0
+context_chunks = 1
+mmr_lambda = 0.72
+max_per_path = 2
+dedup_adjacent = true
+autocut_ratio = 0.25
+autocut_min_keep = 1
+query_cache_enabled = true
+query_cache_max_entries = 512
+off_topic_lexical_grounding = true
+auto_sync = true
+auto_sync_cooldown_secs = 60
+parallel = true
+
 [index]
-embed_limit = 0                       # 0 = unlimited (protected by vhash idempotency + 3-failure breaker); set >0 to cap
+embed_limit = 0
+
 [synonyms]
 enabled = true
-groups = [["K8s", "Kubernetes"]]      # optional bidirectional synonym groups -> lex hints
-[[collections]]
-name = "wiki"
-path = "~/notes/wiki"
-include_by_default = true
-# mrl_dimensions = 1024               # omit = native dims; MRL models only
-quantization = "int8"                 # or "f32" (float column); anything else is rejected
-chunking = "window"                   # or "markdown": structure-aware cuts (see below)
-respect_ignore = true                 # honour .gitignore/.ignore/.keenignore inside the collection root
-exclude_globs = ["drafts/**", "*.tmp.md"]  # gitignore-style, relative to the collection root
-recency_half_life_days = 0            # null/0 = off; correct for books
-embed = true                          # latest_release_only = true by default
-include_prefixes = []                 # exclude_prefixes = []
+groups = [["K8s", "Kubernetes"]]
 
-# ---- multi-vendor examples: only these values change ---------------------
-#
-# OpenAI
-#   base_url = "https://api.openai.com/v1", model = "text-embedding-3-large"
-#   native_dims = 3072, rerank: none
-#
-# Alibaba DashScope (note the PLURAL rerank path)
-#   embed  base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
-#          model = "qwen3.7-text-embedding"   native_dims = 1024
-#   rerank base_url = "https://dashscope.aliyuncs.com/compatible-api/v1"
-#          model = "qwen3.7-text-rerank"      endpoint_path = "/reranks"
-#
-# SiliconFlow
-#   base_url = "https://api.siliconflow.cn/v1"
-#   model = "Qwen/Qwen3-Embedding-4B"         native_dims = 2560 (MRL-capable)
-#   rerank = "Qwen/Qwen3-Reranker-4B"         endpoint_path = "/rerank"
-#
-# Local ollama / llama-server / vLLM / TEI — same code path, no key file
-#   base_url = "http://127.0.0.1:11434/v1"    model = "bge-m3"
-#
-# Offline
-#   [provider] kind = "none"                  (no vectors, no rerank, pure BM25F)
+[[collections]]
+name = "notes"
+path = "~/notes"
+include_by_default = true
+embed = true
+quantization = "int8"
+chunking = "window"
+respect_ignore = true
+latest_release_only = true
+exclude_globs = ["drafts/**", "*.tmp.md"]
+include_prefixes = []
+exclude_prefixes = []
+recency_half_life_days = 0
+description = "Project notes"
+dir_descriptions = { policy = "Current decisions" }
 ```
 
-`api_key_file` must be mode `0600`; the code refuses a key file readable by
-group or other, and there is no way to pass a key inline. The config is
-validated on load: an unknown `provider.kind`, a duplicate collection name or an
-unsupported `quantization` is an error naming the setting. Connecting to any
-endpoint is bounded at 5 s, so a black-holed host costs one connect timeout,
-not the whole read budget; a query never waits longer than
-`query_timeout_secs` for its embedding before answering from BM25F with a
-`vector_unavailable` note.
+### Offline and local
+
+- For offline use, keep only `kind = "none"` under `[provider]` and leave the reranker unconfigured. For a single offline search use `--mode lexical`.
+- Local OpenAI-compatible servers use the same `/embeddings` request. For example, an Ollama endpoint can use `base_url = "http://127.0.0.1:11434/v1"` and `model = "bge-m3"`. Set `native_dims` to the actual model output. Specify `mrl_dimensions` per collection only for models trained for truncation.
+- Rerank requests use Cohere-style JSON. SiliconFlow uses `/rerank`. DashScope’s compatible rerank base is `https://dashscope.aliyuncs.com/compatible-api/v1` with `endpoint_path = "/reranks"`. Its embedding base is `https://dashscope.aliyuncs.com/compatible-mode/v1`.
+- `[provider.query_instruction]` substitutes `{q}` in the query embedding template only when enabled. `[reranker].instruct` is a separate, top-level request field. If omitted, keen sends a retrieval instruction for model names containing `qwen3` (ASCII case-insensitive) and leaves it out for all others. A nonblank value overrides the instruction for any model. An empty or whitespace-only string omits the field.
+- Indexing makes up to three attempts for transient transport errors, HTTP 408, 429 or 5xx. Query embedding makes one attempt with a default 10-second timeout. Connection setup is bounded at 5 seconds. The shared `ureq` agent uses environment proxy settings, `rustls` and `webpki-roots`.
+
+### Two layers of switches
+
+Model settings determine which capabilities are available. `[search].full_blood` defaults to `true` and enables available mechanisms, subject to the exceptions below. A configured reranker URL and model can activate reranking even with `[reranker].enabled = false`. Use `full_blood = false` to follow individual settings, or override the master switch for one call with `--full-blood on|off` or MCP `full_blood`.
+
+`keen status` shows 18 `switches` with `configured`, `effective`, `overridden` and `available` values. `search --explain` reports the request’s states under `routing.switches`. Unqualified keys below belong to `[search]`.
+
+| State | Setting or prerequisite |
+|---|---|
+| `vectors` | `[provider]` with an embedding model. Only collections with `embed = true` can use it. |
+| `rerank` | `[reranker].enabled` defaults to `false`. Requires `base_url` and `model`. |
+| `margin_bypass` | `[reranker.margin_bypass].enabled` defaults to `true`. Requires the reranker. |
+| `query_cache` | `query_cache_enabled` requires vectors. Explicit `false` wins. |
+| `proximity_boost` | `proximity_boost` enables FTS5 NEAR evidence. |
+| `autocut` | `autocut_enabled` trims results at a score cliff. |
+| `per_document_quota` | `per_document_quota` caps chunks per collection and path. `max_per_path = 0` disables it. |
+| `mmr` | `mmr` enables diversity ranking. `mmr_lambda = 1.0` preserves relevance order. |
+| `adjacent_dedup` | `dedup_adjacent` collapses adjacent chunk sequence numbers. |
+| `identifier_split` | `identifier_split` adds identifier parts alongside the original token. |
+| `cjk_long_query_fallback` | `cjk_long_query_fallback` enables selective bigrams. |
+| `off_topic_signal` | `off_topic_signal` and `[provider.off_topic].enabled` control confidence reporting with vectors. |
+| `off_topic_lexical_grounding` | `off_topic_lexical_grounding` requires the confidence signal. Explicit `false` wins. |
+| `neighbour_readback` | `neighbour_readback` attaches up to `context_chunks` on each side. |
+| `backlink_boost` | `backlink_boost` uses document in-degree. |
+| `query_operators` | `query_operators` enables quoted phrases and exclusions. |
+| `synonyms` | `[synonyms].enabled` defaults to `true` and requires nonempty `groups`. |
+| `auto_sync` | `auto_sync` controls detached refreshes. Explicit `false` wins. |
+
+These `[search]` booleans default to `true`. `parallel` also defaults to `true` and is independent of the 18 states. It overlaps query embedding with lexical retrieval and distributes collection work across bounded standard-library threads. The shared helper budget is capped at the smaller of the available CPU count and four. Results merge in collection order.
 
 ## CLI
 
-Nine verbs, all JSON on stdout, all flags `--kebab-case`.
-
 ```bash
-keen init   --path ~/notes                # configure and build the keyword index
-keen index  --collection wiki            # full incremental pass
-keen index  --collection wiki --path concepts/现金流.md [--force]  # targeted single-file refresh / forced rebuild
-keen search --query "现金流 时间序列" --limit 5 --explain
-keen search --query '"现金流入与流出" -draft' --mode lexical  # exact phrase + exclusion, pure BM25F (0 provider calls)
-keen search --query "rust borrow" --filter "status == 'stable' && tag contains 'lang'"
-keen search --query "内存 对齐" --collections wiki,brain     # one flag, comma-separated
-keen search --query "内存 对齐" --collection wiki --collection brain   # repeats accumulate
-keen search --query "现金流" --lex "cash flow" --lex "资金周转"     # caller-supplied expansions
-keen search --query "现金流" --full-blood off --explain             # per-call override of full_blood master switch
-keen get    --ids 8f2c…,41ab…            # or --path concepts/现金流.md (relative to collection root)
-keen get    --path concepts/现金流.md --from-line 30 --max-lines 40   # exact file lines
-keen status                              # effective switches + per-collection counts
-keen doctor --smoke-query "已知短语"
-keen miss   --query "…" --path concepts/现金流.md   # why did this note not come back?
-keen prune                               # list orphaned index files
-keen mcp                                 # stdio MCP server
+keen init --path ~/notes --name notes
+keen index --collection notes
+keen index --collection notes --path cashflow.md --force
+keen search --query '"C++" -draft' --mode lexical
+keen search --query '/mcp/keen' --explain
+keen search --query 'cashflow' --filter "status == 'stable' && has:tags" --files
+keen search --query 'cashflow' --lex '现金流' --lex 'working capital' --rerank on
+keen get --collection notes --path cashflow.md --from-line 1 --max-lines 40 --max-bytes 8192
+keen status
+keen doctor --smoke-query 'cashflow'
+keen miss --collection notes --query 'cashflow' --path cashflow.md
+keen prune
+keen mcp
 ```
 
-`--collection` and `--collections` are the same flag on `search`, `miss`, `get`
-and `index`; it may be repeated, values may be comma-separated, and duplicates
-collapse, so `--collections wiki,brain` and `--collections wiki --collections
-brain` mean the same thing. Nothing is guessed beyond that; every one of these
-exits 1 with a JSON error on stderr:
+`--collection` and `--collections` are aliases for `search`, `miss`, `get` and `index`. Repeat the flag or pass comma-separated names. By default `search`, `miss` and `index` use collections with `include_by_default = true`. `get` searches all configured collections by default. `index --collection all` includes every configured collection.
 
-- an unrecognised flag (the message lists the flags that verb accepts);
-- an unknown collection name, on every verb (it used to be an `ok: true` empty
-  answer with a note, indistinguishable from "searched and found nothing");
-- a value that does not parse (`--limit abc`, `--min-score x`, `--rerank maybe`)
-  or is out of range (`limit` 1–50, `context-chunks` 0–3, `min-score` 0–1,
-  `from-line` ≥ 1, `max-lines` 1–2000, at most 8 `--lex`, at most 50 ids);
-- a malformed `--filter` (an unterminated quote used to abort the process);
-- `get` on a path that is not an indexed document (`nope.md`,
-  `../../etc/passwd`): only exact indexed paths are ever read;
-- `doctor` when any check fails (the JSON report is still printed on stdout,
-  with `failed` and `degraded` counted separately — a degraded collection is
-  reported, not treated as a breakage, see below);
-- `index` when any document could not be read: `ok: false`, `partial: true`, a
-  non-zero exit, and the documents named in `reports[].failed_documents` — a
-  partial pass is reported, never dressed up as a clean one.
+CLI data goes to stdout as JSON. Top-level argument parsing errors exit 2. Runtime errors exit 1 and normally emit JSON on stderr. `doctor` and partial `index` runs still print reports on stdout. The MCP command uses stdout for JSON-RPC.
 
-Search defaults (`limit`, `min_score`, `context_chunks`) come from `[search]`.
-`get --path` returns the indexed chunks; with `--from-line` / `--max-lines` it
-returns exactly those lines of the source file (one block, no overlap repeats,
-`max-lines` defaults to 400), plus `stale: true` when the file changed after it
-was indexed.
+| Input | Bound |
+|---|---|
+| Query and `--lex` | 2,048 UTF-8 bytes per query, up to 8 hints of 512 bytes each |
+| Search | `limit` 1–50, `min_score` 0–1, `context_chunks` 0–3 |
+| Operators and filters | Up to 16 exclusions, filter nesting depth 64 |
+| Get | At most 50 IDs, `from_line` ≥ 1, `max_lines` 1–2,000 (default 400), `max_bytes` ≥ 1 when supplied |
 
-Filters (`--filter`, MCP `filter`) see `path`, `heading`, `text`, `title`, the
-typed frontmatter keys (`status`, `confidence`, `source_type`, `date`, `updated`,
-`valid_from`, `valid_until`), `tag`/`tags`, and **any other frontmatter key**
-(`type`, `created`, `started_at`, …) — exactly the fields `keen_metadata`
-reports. The compiled fragment is bound after each statement's own parameters
-and applied to both arms. The vector arm passes eligible rowids to sqlite-vec
-before it selects the nearest 80. Queries with phrases or exclusions fetch up
-to 400 eligible neighbours and check the original fields before keeping 80.
+### Reading under a byte budget
 
-`keen status` lists every mechanism it can see — **34** — as `name` /
-`layer` (`default-on` for pure mechanics, `configured` when a model or corpus
-setting decides it) / `enabled` / `value`, plus `version`, `full_blood`,
-`switches`, `capabilities`, `orphans`, and one row per collection. `business_date_recency` and
-`off_topic_lexical_grounding` are the two newest; `cjk_long_query_fallback` and
-`query_embedding_cache` describe the CJK widening and the instruction-aware
-cache key documented here. Each collection row also carries `vectors_pending`:
-every chunk owns one stored vector (identical text is embedded once and copied,
-never shared), so `chunks - vectors` is the number of chunks still waiting for
-an embedding — fresh text or an interrupted embed pass — and `keen index
---collection <name>` closes it. A collection whose file exists but cannot be
-read shows `error` instead of disappearing from `status` and `doctor`.
+`keen get --ids <chunk_id>` returns indexed text. `--path` alone returns overlapping indexed chunks. Add `--from-line` or `--max-lines` to read a window from the current Markdown file. Only indexed paths are eligible. `stale: true` indicates a change since indexing.
 
-`--explain` adds `score_breakdown` (bm25_raw, bm25_norm, vec_sim, rrf, bonuses)
-and `routing` (per-arm timings incl. `embed_ms` and `hydrate_ms`, `alpha`, candidates, rerank skip reason); `keen
-miss --query … --path <rel>` replays the pipeline and names the first stage
-that dropped that file.
+`--max-bytes` bounds the compact UTF-8 JSON response, including the CLI newline and excluding the MCP envelope. A partial response keeps whole lines or chunks and supplies `truncated: true` with `next_line` or `next_id`. Resume with `--from-line` or the remaining IDs. If a single line cannot fit, raise the budget to `next_chunk_bytes` or use the search hit’s `chunk_id` with `--ids`. Reducing `max_lines` cannot split a line. A budget too small even for the minimal response produces an error. The reader reuses open connections and avoids repeatedly serializing the entire response to size it.
 
-## Off-topic radar and honest alpha
+## Retrieval pipeline
 
-`off_topic` (`high` / `medium` / `low`) is a top-level field on **every** search
-response, not something that only exists inside `--explain`. A caller who asked
-for no diagnostics still has to know whether the vault answered the question or
-merely returned its nearest neighbours.
+### Exact lookup and lexical recall
 
-Cosine alone cannot tell those apart: a vector arm always returns its k nearest
-chunks, so a positive similarity is not evidence that the corpus covers the
-topic. The band is therefore evidence-gated. If **no** lexical (FTS5) arm matched
-anything, it is forced to `low` whatever the cosine says. When the whole result
-set is vector-only and `low`, the hits are suppressed rather than padded, and the
-notes say `vector_only_no_lexical_support` and
-`suppressed:low_confidence_vector_only`. A nonsense query comes back as
-`off_topic: low` with zero hits — not ten nearest-neighbour rows wearing a score.
+With mode omitted, pure quoted phrases, error codes like `E0425`, paths like `a/b/c` and rooted routes like `/mcp/keen` qualify for the strict exact shortcut. It skips query embedding, cache, KNN and reranking while preserving the configured background refresh. `--mode hybrid`, `--rerank on` and live smoke queries opt out. `--mode lexical` skips all model calls and rejects `--rerank on`.
 
-Removing an optional part never takes the rest down: `status` reports each
-capability (`bm25f`, `vectors`, `reranker`, `query_cache`) as `on`, `off` or
-`degraded`, and a `degraded` one names its reason. A search with a dead embedder,
-a dead reranker or an unusable query cache still answers from BM25F and says so in
-`notes`. A collection removed from the config leaves its database behind;
-`keen prune` lists those files, `keen prune --apply` deletes them, and nothing
-inside the vault is ever touched.
+SQLite FTS5 uses `bm25(fts, 0.0, 3.0, 4.0, 2.0, 1.0, 0.5)` over `chunk_id` (unindexed), path, title, heading, body and tags. The leading zero keeps the weights aligned. Lower raw scores rank higher. The normalized score is `abs(raw) / (1 + abs(raw))`. The status key `bm25f` is the existing API name for this weighted SQLite function. The contentless FTS index holds tokens. Rust builds snippets from `chunks.text`.
 
-`alpha` is the vector/BM25 mix weight. `--explain` used to print the intent's
-alpha even when the searched collections held zero vectors, so a pure-BM25 run
-advertised `alpha 0.55`. Now the run's `routing.alpha` is `0.0` when no searched
-collection actually supplied vector evidence, and a note states the reason:
-`alpha_zero:no_vectors_in:<collections>` or `alpha_zero:no_provider`. A
-collection built without vectors no longer has a vector weight credited to it
-that was never applied.
+An FTS match for `a/b/c` can also find `a b c`. The lexical arm verifies strict tokens and single ASCII tokens ending in `+` or `#` against original fields. Bare `C++` remains eligible for semantic retrieval. Quote `"C++"` to require literal spelling across both arms. Each pass of a quoted lookup ranks IDs and scores in a single query, then streams rows for field verification until enough survive. This avoids re-sorting every page.
 
-## Candidate windows and the per-file quota
+Quoted phrases and exclusions use **path, title, heading, body and tags**. Lexical, vector and proximity searches share the exclusion checks. Safe bare exclusions can run before KNN selection. A generated breadcrumb label such as `path`, `status` or `source` alone cannot exclude a chunk. The original fields still count. `--lex` and `[synonyms].groups` supply additional, damped lexical evidence.
 
-A fixed 80-chunk candidate window over a 47k-chunk reference collection can be
-65 chunks from one manuscript plus 15 from another. `max_per_path` then trims
-real answers instead of duplicates, because the quota cannot recover files the
-window never saw. When the window comes back full *and* covers fewer than
-`min(limit, 8)` distinct files, the same FTS expression is re-run with a wider
-window (`limit * 8`, capped at 800 rows); the wider result is kept only when it
-actually uncovered more files, so a complete narrow result is never re-queried
-and the bigger scan has to justify itself. Motivating case: `子平母法 格局` over
-the `libraries` collection surfaced 2 files before the change and more files
-after.
+### CJK and mixed queries
+
+FTS5 `unicode61` can treat a whole run of Han characters as one token. Keen indexes individual CJK characters and groups query characters into phrases, so `现金流` looks for `"现 金 流"`. It tries AND across segments first. If a mixed query such as `Keen语义搜索` misses, it separates ASCII letters and digits from CJK at each boundary and retries. A successful AND match keeps full weight.
+
+If strict matching fails, OR can widen the search. For long unspaced CJK queries the final fallback deduplicates bigrams and keeps up to 32. Above that limit it takes the first 16 and last 16. It probes rare pairs first, using FTS document frequency. The full OR and any wider window use the same bounded set. Quoted phrases remain mandatory.
+
+### Filtering and candidate windows
+
+Filters apply to both recall arms. `path`, `title`, `heading`, `text`, `tag`/`tags`, typed frontmatter (`status`, `confidence`, `source_type`, `date`, `updated`, `valid_from`, `valid_until`) and other frontmatter keys are available. `keen_metadata` lists actual keys and values. Use `has:created` for existence and `status == 'stable'` for equality.
+
+The vector arm passes eligible row IDs to `sqlite-vec` through `rowid IN` **before** top-k selection. For predicates using only document fields and no pushed-down exclusions, `docs` drives a lookup of one representative chunk per path. Keen evaluates its metadata JSON once per document and expands matching paths through `idx_chunks_path`. `heading`, `text` or pushed-down exclusions require per-chunk checks. Both paths use the existing schema.
+
+The usual window is 80 per arm per collection. With operators, vector search can fetch up to 400 eligible neighbours for original-field checks before retaining 80. If a full lexical window covers fewer than `min(window, 8)` files, keen retries at eight times the window size, capped at 800, and keeps the wider result only if it covers more files.
+
+### Fusion, reranking and verification
+
+Reciprocal rank fusion (RRF) merges lists by `(collection, chunk_id)`. The base relevance score uses `alpha × vec_sim + (1 − alpha) × bm25_norm`. RRF is reported separately. Exact, short, general and descriptive intents use vector weights of 0, 0.35, 0.55 and 0.70. Without vector evidence the run reports `routing.alpha = 0`. Collections without vectors get zero vector weight. The vector-only verification pass uses a candidate weight of 1.
+
+1. **Choose the pool.** Rank by relevance before bonuses. Automatic `margin_bypass` requires a direct main-query lexical match in first place, a score of at least `floor` (0.60) and a lead of at least `margin` (0.15). A single direct hit with `min_score = 0` can also skip an optional call. `--rerank on` bypasses both shortcuts. An optional call can be skipped when its time budget runs out.
+2. **Reserve a place per collection.** The ordinary pool starts with `candidates` (default 40) and can grow to accommodate the requested limit or collection count. Reserve the highest-ranked hit from each collection while space remains, then fill by relevance. Keep initial ranks for blending.
+3. **Prepare inputs.** Read `docs.title`, `chunks.heading` and `chunks.text` from SQLite without opening source files. Prepend `Title:` and a distinct `Section:` when available, followed by the passage. Long inline `data:image` base64 payloads are folded during chunking and in rendered titles and headings. Identical rendered inputs are scored once and mapped back to the original candidates. Collection descriptions never enter this text.
+4. **Blend scores.** For direct lexical matches the QMD-style rerank weight is 0.25 at ranks 1–3, 0.40 at 4–10 and 0.60 afterwards. A candidate lacking direct evidence or scoring below 0.20 on rerank uses 0.75. Below 0.20 it receives no bonuses. A successful rerank admits only judged hits to normal results. The diagnostic pool keeps judged hits ahead of the unjudged tail.
+5. **Apply bonuses.** Add bounded recency, proximity and backlink contributions after reranking. Empty `links` tables skip per-path in-degree queries. The `[[wikilink]]` and frontmatter `sources` graph contributes at most 0.05. `--explain` shows `rerank_applied`, `rerank_weight`, the individual boosts and final score.
+
+**Zero lexical hits.** With the default confidence signal, `vector_only_no_lexical_support` identifies a vector-only pool. A best cosine below `[provider.off_topic].low` (default 0.35) stops the search with `vector_only_low_cosine`. Otherwise, with lexical grounding enabled, at most 16 candidates go to the reranker. This check can admit cross-language matches and paraphrases. It uses rerank scores alone, with no bonuses.
+
+| Verification result | Response |
+|---|---|
+| No score, or best score below 0.55 | Suppress hits with `suppressed:low_confidence_vector_only`. |
+| Best score at least 0.55 | Emit `vector_only_rerank_verified` and keep only judged hits scoring at least 0.35 before normal pruning. `off_topic` is `medium` or, from 0.70, `high`. |
+| Only fallback or hint matches, no direct lexical hit, best rerank score below 0.35 | With both signal and grounding enabled, suppress these weak matches with `suppressed:low_confidence_fallback`. |
+
+`off_topic` appears at the top level when available, even without `--explain`. Setting `off_topic_lexical_grounding = false` disables the rerank verification requirement. The low-cosine guard still applies while `off_topic_signal` is enabled. `keen miss` distinguishes low cosine from missing lexical support without a successful rerank.
+
+### Recency uses a business date
+
+A bulk rewrite can give an old note a new modification time. With a positive `recency_half_life_days`, keen resolves dates in this order for each collection and path.
+
+1. Frontmatter `date`, then `started_at`, then `created`. Timestamps retain their calendar date.
+2. `YYYY-MM-DD` or `YYYY-MM` in a path, or a whole `YYYY/` or `YYYY.md` segment. Years must be in 1900–2100.
+3. Frontmatter `updated`, then filesystem `mtime`.
+
+Omit the half-life or set it to zero to disable decay. `--explain` includes `recency_date`, `recency_date_source` and `recency_boost` when available.
+
+### Diversity and result views
+
+For multiple chunk results with MMR enabled and `mmr_lambda < 1`, keep the first candidate per `chunks.text_hash`. Apply the score floor, adjacent deduplication and per-document quota in order. Two hits from the same collection and path count as adjacent when their `seq` values differ by at most one. This protects nonadjacent windows sharing a single long source line.
+
+After quotas, MMR considers up to `max(limit, 40)` survivors. It reuses passages read for reranking and loads only missing bodies. Similarity is the Jaccard index of character trigram sets. Each selection weighs relevance against maximum similarity to passages already chosen. AutoCut trims at a score cliff. Only the remaining hits need snippets and neighbour windows.
+
+`--files` or MCP `view="files"` returns `files` with one result per `(collection, path)` and skips content deduplication, MMR, snippets and neighbours. Optional reranking can still read passages. `contexts` carries display-only collection and directory descriptions. The longest matching directory prefix wins at path-segment boundaries.
 
 ## MCP
 
-Stdio, five tools, every one `readOnlyHint: true`.
+`keen mcp` uses `rmcp` over `stdio`. Each tool advertises `readOnlyHint: true` and generates its input schema from Rust argument types.
 
-| tool | purpose |
+| Tool | Purpose |
 |---|---|
-| `keen_search` | hybrid retrieval; `query`, `collections`, `limit` (1–50), `filter`, `context_chunks` (0–3), `min_score` (0–1), `rerank`, `explain`, `lex` (≤ 8 extra BM25F sub-queries) |
-| `keen_get` | stored chunk text by id(s) (≤ 50, deduplicated), or every chunk under an indexed path; `from_line` (≥ 1) / `max_lines` (1–2000) return exact source lines |
-| `keen_status` | docs/chunks/vectors/vectors_pending, profile hash, build time, `capabilities`, `orphans` |
-| `keen_doctor` | credential readability, provider config, per-collection health |
-| `keen_metadata` | which frontmatter fields exist and their value distribution |
+| `keen_search` | `query`, `collections`, `limit`, `filter`, `context_chunks`, `min_score`, `rerank`, `explain`, `lex`, `mode`, `full_blood` and `view` |
+| `keen_get` | `ids` or an indexed `path`, optional `collections`, `from_line`, `max_lines` and `max_bytes` |
+| `keen_status` | Counts, profile hashes, effective switches, capabilities and orphans |
+| `keen_doctor` | Local configuration, credentials, collection health and diagnostic log summary |
+| `keen_metadata` | Frontmatter fields and value distributions for a required `collection` and optional `key` |
 
-Each result carries **exactly one** `content` item, and that item is the complete
-JSON payload — hits, paths, line numbers, score breakdown, notes — with
-`structuredContent` populated from the same value. An earlier build appended a
-second text item holding only `notes: …`, so a client that rendered the last
-content block showed the notes and looked as if the hits had been lost.
-Tool-level failures set `isError: true` with `{"ok": false, "error": …}`: an
-unknown collection, a path that is not indexed, a missing `collection` on
-`keen_metadata`, and any unknown argument or value outside its schema
-(`invalid params: …`). Protocol errors stay JSON-RPC errors: unknown tool
-`-32602`, a non-object or batch request `-32600`. A line that is not valid JSON
-cannot carry an id, so `rmcp` drops it without a reply (v0.1.2 answered
-`-32700`); the connection keeps serving.
-`initialize` answers with the client's protocol version when it is one keen
-supports, else its latest. The server is built on `rmcp` 3.12, so each tool's
-`inputSchema` is generated from the argument struct (with the same bounds the
-hand-written schema advertised) rather than maintained by hand.
-
-`collections` accepts an array or a comma-separated string, and `collection` is
-an alias, so a string cannot silently widen to every collection. `keen_get`
-reports the window it applied in `window`.
-
-## Two layers of switches
-
-| layer | knob | default | why |
-|---|---|---|---|
-| model | `provider.kind` / `base_url` / `model` / `native_dims` | none / 0 | no vendor is "the" right one; a wrong width corrupts storage |
-| model | `provider.query_instruction.*` / `collection.mrl_dimensions` | off / native | only some models want a prefix or MRL truncation |
-| model | `collection.recency_half_life_days` / `quantization` | null / `int8` | books never decay; `f32` only when recall beats size |
-| model | `reranker.enabled` / `margin_bypass.*` | off / on (0.15, 0.60) | 380–1400 ms; skip when top1 already wins |
-| model | `reranker.endpoint_path` | `/rerank` | `/reranks` exists; hard-coding breaks one vendor |
-| mechanics | per-collection SQLite, SHA-256 addressing, shared prefilter | on | isolation, reuse; a filter on one arm only would change the fusion |
-| mechanics | breadcrumbs, ~340-char chunks (≈512 tokens), 15% overlap | on | boundaries and context without a model |
-| mechanics | weighted BM25F + CJK per-char tokens (AND→OR) | on | the whole point of the fork |
-| mechanics | rarest-first bigram widening, window widening 80 → up to 800 | on | cheap re-query beats scoring 9k rows or returning 2 files |
-| mechanics | convex fusion, MMR, quota, dedup, floor | on | one long file must not own every slot |
-
-## Offline and local
-
-- **Cloud or local** — any OpenAI-compatible `/embeddings` plus a Cohere-style
-  `/rerank`; ollama, llama-server, vLLM and TEI speak the same JSON, need no key
-  and link no C++ runtime.
-- **Offline** — `provider.kind = "none"` (or no readable key): the vector arm is
-  absent and `alpha` is forced to **0.0**, which is pure BM25F, not pure vectors.
-  `keen index` needs no dimensions in this mode. An unreadable key is reported
-  as `vector_unavailable: …`, never as a profile mismatch.
-
-## Measured numbers
-
-Real wiki collection, measured when these latencies were taken: 410 documents →
-3,289 chunks, one OpenAI-compatible embedding model at 1024 d.
-
-| stage | latency |
-|---|---|
-| BM25 arm | ~50–200 ms |
-| vector KNN arm | ~246 ms |
-| rerank (40 candidates, remote) | ~380–1400 ms |
-| end-to-end, remote embed + rerank | 0.77–1.9 s |
-| offline (pure BM25) | 10–170 ms |
-
-Vectors: 200k at int8/512d = **104 MiB** database, KNN `k=50` in **~218 ms**.
+`collections` accepts an array or a comma-separated string. `collection` is an alias on search and get. A result carries one text `content` item and matching `structuredContent`. Tool failures use `isError: true` and a JSON error object. For parameterless calls omit `arguments` or pass `{}`. Explicit `arguments: null` fails at the JSON-RPC layer with `-32602`.
 
 ## Design invariants
 
-- **Read-only.** `search` / `get` / `status` / `doctor` / `miss` / `mcp` open
-  collection indexes with `SQLITE_OPEN_READ_ONLY`; only `index` writes. The
-  `application_id = 0x4B45454E` ("KEEN") stamp refuses a foreign database.
-- **One database per collection**, so rebuilding one corpus cannot invalidate
-  another. **Profile hash** pins (provider, model, dims, quant): `index` refuses,
-  and search skips that collection's vector arm with a `profile_mismatch` note
-  (its BM25F arm still answers) instead of blending two vector spaces.
-  Changing the model means deleting that collection's sqlite and re-indexing.
-- **Content-addressed vectors** (`vhash = sha256(provider|model|dims|text_hash)`):
-  unchanged paragraphs are never re-embedded; identical text is embedded once.
-- **Query-cache key includes the instruction contract and the endpoint**, not
-  just `provider|model|dims|query`: toggling `provider.query_instruction` or
-  pointing `base_url` at another server changes the key, so a vector computed
-  under another contract can never be served.
-- **Contentless FTS** (`content=''`, `contentless_delete=1`) makes `snippet()` and
-  `highlight()` return NULL, so snippets come from `chunks.text` in Rust. **BM25
-  weights** are `bm25(fts, 0.0, 3.0, 4.0, 2.0, 1.0, 0.5)` over `chunk_id
-  (UNINDEXED), path, title, heading, body, tags`: the leading `0.0` is required
-  because `bm25()` assigns weights positionally, and omitting it shifts every
-  weight one slot. FTS5 scores are **negative** (better = more negative), so
-  normalization is `|raw| / (1 + |raw|)`; the inverse form is a bug.
+- **Read-only vault.** Search opens collection indexes read-only. Indexing checks `application_id = 0x4B45454E` before writing. Each database lives under `collections/` in the index directory. Query caching, logs and detached indexing operate outside the source notes.
+- **Compatible vector spaces.** `profile_hash` binds provider, model, dimensions and quantization. A mismatch refuses indexing and skips that collection’s vector arm during search. Restore the previous settings or build into a fresh `KEEN_INDEX_DIR` and use it for subsequent calls. To switch an offline collection to hybrid, also set `embed = true`.
+- **Content-addressed vectors.** `chunk_id` depends on path, sequence and `text_hash`. Compatible identical text is embedded once and copied to separate vector rows. An edit that only shifts line numbers preserves vectors and avoids rewriting FTS entries. The query-cache key includes the endpoint and effective query instruction. The LRU cache uses `query_cache.db` with a minimum capacity of 16.
 
-## Structure-aware chunking (opt-in)
+### Structure-aware chunking (opt-in)
 
-`collection.chunking` selects the splitter:
+The default `window` strategy targets 340 characters with 51 characters of overlap. `chunking = "markdown"` uses `text-splitter` for structural breaks at headings, lists, tables and fences. Changing strategy can change many text hashes and incur embedding costs. Test on a copy or use `--no-embed` first to inspect the backlog.
 
-- `"window"` (default) — the character-window splitter with scored break points,
-  used by every collection built so far. v0.2.0 does not change its output, so an
-  existing index needs no re-embedding.
-- `"markdown"` — `pulldown-cmark` + `text-splitter` cut on block structure
-  (headings, lists, tables, code fences) instead of near a character budget.
+The writer shares `doc_hash_of` and a CommonMark pass for headings and links. Inline and fenced code do not contribute wikilinks. Both chunkers fold long inline base64 image payloads and preserve source line numbering. `line_end` uses the last byte before trailing CR/LF, preventing an extra line without changing chunk text. Existing unchanged documents retain their stored ranges until processed again.
 
-Switching a collection changes its chunk text, and vectors are keyed on chunk
-text, so the first `index` run after switching re-embeds that collection. Measured
-on this corpus: `markdown` reuses only 7–17 % of stored chunk hashes; the whole
-457k-chunk corpus would cost ~94 M characters (~66 M tokens, ~37k embedding calls
-at batch 10), and `wiki` + `brain` alone ~1.3 M characters (~575 calls). The
-`embed_limit` guard (below) stops the pass and reports the backlog before anything
-is sent, so the spend is always visible first. There is no evidence yet that
-`markdown` retrieves better; treat it as an experiment to A/B test, not an upgrade.
+### Indexing and background refresh
 
-`index` protects itself structurally: `--no-embed` does the structural pass only
-(unchanged profile, no provider calls), same-run `vhash` idempotency ensures no
-duplicate content hash is ever sent to the embedding provider twice in one run,
-and a 3-consecutive-failure circuit breaker aborts a broken provider early
-instead of hammering through a backlog. `[index].embed_limit` (and
-`--embed-limit N`) defaults to **0** (unlimited, so legitimate backlogs finish
-without manual `--embed-all`), while setting a positive cap still stops the pass
-and reports `embed_skipped` (exit 0, never silent); `--embed-all` overrides any
-configured cap. Targeted `--path <REL/PATH>` (repeatable, single explicit
-`--collection <name>`) validates path safety and the collection's scan rules and
-embeds only the targeted file(s); adding `--force` clears and rebuilds strictly
-that file's own chunks, vectors, and edges without touching sibling documents.
+`keen index` compares file size and modification timestamps, then uses content hashes to avoid redundant work. `.gitignore`, `.ignore` and `.keenignore` apply inside the collection root when `respect_ignore` is enabled. `exclude_globs` always apply. `ignored_by_ignore_files` reports affected Markdown files. `failed_documents` records unreadable, invalid UTF-8 or oversized files (64 MiB limit) for retry. A partial pass reports `ok: false`, `partial: true` and exits nonzero.
 
-Two failure modes are reported by name rather than only counted:
+`--no-embed` keeps the configured profile and skips the embedding pass. A positive `[index].embed_limit` or `--embed-limit N` skips that pass when more than N chunks are waiting. The default 0 is unlimited. `--embed-all` overrides the cap. Check `embed_skipped` and `pending_chunks`. Same-run vector reuse and a three-consecutive-failure circuit breaker bound repeated requests. Repeated `--path` flags require one named collection. `--force` clears and rebuilds only those files’ chunks, links and vectors.
 
-- `failed_documents` lists every document that could not be indexed and why
-  (non-UTF-8 bytes, unreadable, over the 64 MiB cap). Those paths are retried on
-  the next run even though their `(mtime, size)` look unchanged, and a document
-  that can never be indexed does **not** freeze `format_rev` — otherwise one
-  such file would keep every later run re-reading the whole collection.
-- `ignored_by_ignore_files` lists markdown files that a `.gitignore`, `.ignore`
-  or `.keenignore` inside the collection root excluded. Honouring ignore rules
-  is new in v0.2.0, so a stale rule is visible instead of silently shrinking a
-  collection.
+Once the answer is ready, search closes collection readers before checking each built collection’s `.sqlite.sync` stamp and non-blocking lock. The default cooldown is 60 seconds. One detached `keen index --background` process handles eligible collections with null stdio, a separate session and best-effort `nice +10` on Unix, or no console window on Windows. An explicit lexical search passes `--no-embed` to the child. `auto_sync = false` or `KEEN_NO_BG_SPAWN=1` prevents spawning.
+
+The stamp records a clean timestamp, `spawning`, `running` or `backoff`. A live lock prevents a duplicate refresh. `notes` reports `index_refresh:<collection>:requested`, `:running` or `:skipped:<reason>`. Results reflect the index available to the foreground request. `keen prune` lists orphans, and `--apply` removes eligible ones while skipping locked collections.
+
+### Diagnostics
+
+`keen status` reports 34 mechanisms, the 18 switch states and capabilities (`bm25f`, `vectors`, `reranker`, `query_cache`). `vectors_pending` indicates missing vector rows for collections configured to embed. A backlog can make `doctor` report `degraded` with exit 0. A failed check yields `failing` and exit 1. `keen doctor --smoke-query <text>` runs a live query without the query cache, margin bypass or background refresh and requires a hit.
+
+`diaglog` stores JSON lines in `keen.log` and one backup, `keen.log.1`, each capped at 1 MiB (2 MiB combined). Every append takes a non-blocking `try_lock` before checking size, including after rotation. Contention can drop an event. `doctor` scans up to 1 MiB **total** across both files, starting with the active log, to count refreshes and slow searches over 24 hours. `tail_bytes_scanned` reports coverage. If `counts_24h_truncated` is true, treat the counts as lower bounds.
+
+## Measured numbers
+
+- **v0.6.1 document filtering.** On a 157,933-chunk reference collection, one metadata filter selected 9,122 chunks. Four alternating runs of the old and new SQL with the same query vector reduced median filtered KNN time from 1,618 to 201 ms (about 8×). All 80 row IDs and distances matched in order each time. This measures the filtered KNN step only.
+- **[Historical benchmark, 2026-12-02](https://github.com/bsbofmusic/keen/blob/38c266eb6fe9cd334a181ffe12a17361dd4ba9b1/README.md#measured-production-benchmarks).** On a 2-vCPU host with 21,073 documents and 458,872 chunks, a single lexical query took 17 ms. Hybrid search with reranking measured 556 ms median over 16 queries at four-way concurrency. Reported peak RSS was 16.1 MB. These timings depend on the corpus, hardware and provider.
+- **[v0.6.0 Linux assets](https://github.com/bsbofmusic/keen/releases/tag/v0.6.0).** Unpacked static binaries measured 16,951,488 bytes on x86-64 and 14,014,680 bytes on ARM64.
 
 ## Upstream dependencies
 
-Direct crates only. Versions are the ones locked in `Cargo.lock`; `Cargo.toml`
-carries caret ranges except where a pin is deliberate. "Tracking" records what
-happens when upstream moves, not whether the current version is fashionable.
-Weekly Dependabot (`.github/dependabot.yml`) tracks upstream stable releases for
-both Cargo (minor/patch grouped) and GitHub Actions; each PR triggers CI tests
-(`.github/workflows/ci.yml`) automatically and is merged/released on demand.
+Direct external dependencies from [Cargo.lock](../Cargo.lock) for v0.6.1, including target-specific crates. [Dependabot](../.github/dependabot.yml) checks Cargo and GitHub Actions weekly.
 
-| crate | version | responsibility | tracking |
-|---|---|---|---|
-| `rusqlite` | 0.43.0 (from 0.31.0) | SQLite access; `bundled` feature, so no system libsqlite3 | track upstream minor releases. 0.43 changed the `libsqlite3-sys` `sqlite3_auto_extension` callback signature: `pzErrMsg` is now `*mut *mut c_char`, and `crates/keen-core/src/schema.rs` was adjusted. This is a bindgen correction, not an ABI change — the callback receives the same three pointers |
-| `ureq` | 3.6.0 (from 3.5.2) | HTTP client for embedding and rerank calls | track 3.x. 3.6.0 switches default rustls crypto provider from `ring` to `aws-lc-rs` (with prebuilt `x86_64-unknown-linux-musl` bindings) and adds Content-Length connection reuse (#1246); keen shares a process-wide `ureq::Agent` pool (`SHARED_AGENT`) with per-request timeouts |
-| `sqlite-vec` | `=0.1.9` (pinned) | vector index loaded as a SQLite extension | follow upstream `0.1.10+` and the IVF-DiskANN release; do not adopt alpha builds; do not hand-roll an ANN index. Its embedded SQLite redefines `uint8_t` from the BSD `u_int*_t` names, which musl lacks ([#314](https://github.com/asg017/sqlite-vec/issues/314)), so musl builds force-include `scripts/musl-compat.h`; delete that file when upstream fixes it |
-| `serde` | 1.0.230 | config and JSON derive | current; no migration outstanding |
-| `serde_json` | 1.0.157 | JSON output for the CLI and MCP | current; no migration outstanding |
-| `regex` | 1.13.2 | tokenizer, identifier and date-pattern matching | current; no migration outstanding |
-| `toml` | 1.2.3+spec-1.1.0 | config parsing | upgraded from 0.8.23 in v0.3.3; TOML 1.1 spec support |
-| `chrono` | 0.4.45 | timestamps and recency arithmetic | current; no migration outstanding |
-| `sha2` | 0.11.3 | content addressing (`vhash`, chunk ids, cache keys) | upgraded from 0.10.9 in v0.3.3, eliminating duplicate `sha2` 0.10 in `Cargo.lock` |
-| `hex` | 0.4.3 | hex encoding of digests | current; no migration outstanding |
-| `anyhow` | 1.0.105 | error context in the CLI and core | current; no migration outstanding |
-| `clap` | 4.6.10 | CLI parsing, generated help and usage errors (derive) | replaced the hand-rolled parser in v0.2.0; keep the derive API |
-| `ignore` | 0.4.35 | vault file enumeration with `.gitignore` / `.ignore` / `.keenignore` semantics | replaced `walkdir` in v0.2.0; `walkdir` is now only a dev-dependency (the parity test keeps the old scanner as a reference) |
-| `serde-saphyr` | 3.0.0 | YAML 1.2 frontmatter parser (`#![forbid(unsafe_code)]`) | upgraded from 2.2.0 in v0.3.3 (`allow_numeric_underscores = false` + `visit_i128`/`visit_u128`); `serde_yaml` is unmaintained and `serde_yml` has an advisory; neither may be substituted |
-| `pulldown-cmark` | 0.13.6 | CommonMark parsing: heading detection (fences, setext, nesting) and the opt-in structure-aware splitter | v0.2.0; heading detection no longer guesses from `#` prefixes |
-| `text-splitter` | 0.33.6 | `MarkdownSplitter` for `chunking = "markdown"` | v0.2.0, opt-in. Pulls `icu_segmenter`, which costs ~3 MB of binary; `chunking = "window"` (the default) does not use it at runtime |
-| `rmcp` | 3.12.1 | MCP server over stdio with generated JSON Schema | replaced the hand-written JSON-RPC loop in v0.2.0. Features are deliberately minimal (`server`, `macros`, `transport-io`); no `reqwest`/`openssl` may enter the tree, or the static musl release breaks |
-| `tokio` | 1 | runtime underneath `rmcp` (`rt` only, current-thread; blocking work stays on `spawn_blocking`) | keep the feature set minimal |
-| `serde_path_to_error` | 0.1 | names the offending argument in MCP `invalid params` messages | v0.2.0 |
-| `walkdir` | 3.1.0 | dev-dependency only: the pre-`ignore` scanner kept as the reference for the parity test | do not reintroduce it on the runtime path |
+| Crate | Locked version | Role |
+|---|---|---|
+| `rusqlite` | 0.44.0 | Bundled SQLite, FTS5 and index access |
+| `sqlite-vec` | 0.1.9 (exact pin) | Exact filtered KNN |
+| `ureq` | 3.6.0 | Shared synchronous HTTP/TLS client |
+| `serde` | 1.0.230 | Serialization and deserialization |
+| `serde_json` | 1.0.157 | CLI, MCP and provider payloads |
+| `serde_path_to_error` | 0.1.20 | MCP argument error paths |
+| `serde-saphyr` | 3.1.0 | YAML frontmatter |
+| `toml` | 1.2.3+spec-1.1.0 | Configuration |
+| `regex` | 1.13.2 | Identifier and date patterns |
+| `chrono` | 0.4.46 | Timestamps and recency |
+| `sha2` | 0.11.3 | Content hashes and cache keys |
+| `hex` | 0.4.3 | Digest encoding |
+| `anyhow` | 1.0.105 | Error context |
+| `clap` | 4.6.10 | CLI parsing and help |
+| `ignore` | 0.4.35 | Parallel Markdown discovery and ignore rules |
+| `pulldown-cmark` | 0.13.6 | CommonMark headings and links |
+| `text-splitter` | 0.33.6 | Optional structural Markdown splitting |
+| `rmcp` | 3.17.0 | MCP server, macros and stdio transport |
+| `tokio` | 1.55.0 | Current-thread MCP runtime |
+| `libc` | 0.2.192 | Unix detached refresh and process checks |
+| `dirs` | 7.0.0 | Windows platform directories |
+| `windows-sys` | 0.101.0 | Windows file and process APIs |
 
-Two ureq migration details are worth keeping:
+### Upgrade and retirement criteria
 
-- **Proxies come from the environment.** ureq 3.x's default config already
-  reads `ALL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY`, so
-  `provider.rs` does not call `Proxy::try_from_env()` again. TLS root
-  certificates come from ureq's default `rustls` + `webpki-roots` trust store,
-  not from the `platform-verifier` feature.
-- **The 3.x API is not the 2.x API.** `.header()` replaces `.set()`, and
-  `body_mut().with_config().limit(N).read_to_vec()` replaces the old body reader.
-  `ureq::Error::StatusCode(u16)` no longer carries a response body, so the status
-  is reported without one.
+- **Packaging.** `sqlite-vec = "=0.1.9"` remains pinned. The `0.1.10-alpha.4` amalgamation references split C sources absent from the archive ([#387](https://github.com/asg017/sqlite-vec/issues/387)). Remove `scripts/musl-compat.h` and its forced include once a stable package builds on both musl targets without the BSD aliases ([#314](https://github.com/asg017/sqlite-vec/issues/314)).
+- **Exact scan.** Benchmark int8 SIMD on [x86 AVX2 #379](https://github.com/asg017/sqlite-vec/pull/379) and [ARM NEON #377](https://github.com/asg017/sqlite-vec/pull/377), [skipping blocks with no eligible rows #330](https://github.com/asg017/sqlite-vec/pull/330), [heap-based top-k #378](https://github.com/asg017/sqlite-vec/pull/378) and [runtime CPU dispatch #307](https://github.com/asg017/sqlite-vec/pull/307). Check [f64 accumulation #376](https://github.com/asg017/sqlite-vec/pull/376) for float32 cosine and normalization.
+- **Approximate search.** DiskANN and IVF can ignore `rowid IN` in the affected upstream builds. Track [#348](https://github.com/asg017/sqlite-vec/pull/348) and [#350](https://github.com/asg017/sqlite-vec/pull/350), plus distance constraints [#308](https://github.com/asg017/sqlite-vec/issues/308) and [#316](https://github.com/asg017/sqlite-vec/pull/316). Require filter correctness before evaluating recall, speed and migration cost against exact KNN.
+- **Markdown.** [text-splitter#1434](https://github.com/benbrandt/text-splitter/issues/1434) tracks folding inline `data:image` base64 while preserving offsets. Verify source offsets and content hashes before retiring any local folding. `window` remains the default.
+- **Release builds.** [cargo-dist 0.34.0 configuration](../dist-workspace.toml) disables automatic includes and explicitly packages root `LICENSE`, `README.md` and `CHANGELOG.md` for all five targets. Drop the `actions/checkout = "v7"` override when the selected version includes the [generator update #2508](https://github.com/axodotdev/cargo-dist/pull/2508).
+- **Rust minimum.** Once the minimum reaches 1.91, use [`str::floor_char_boundary`](https://doc.rust-lang.org/std/primitive.str.html#method.floor_char_boundary) to replace `diaglog::floor_char_slice`.
 
-`sqlite-vec` stays pinned because the ANN index is a dependency to track, not
-something this repository should grow. The intent is to move when upstream
-`0.1.10+` or IVF-DiskANN is stable enough to adopt, to skip alpha builds, and not
-to hand-roll an ANN index in the meantime.
-
-## Rebuild from scratch
-
-```bash
-rm -rf ~/.local/state/keen
-keen index --collection all
-keen doctor --smoke-query "已经知道会命中的短语"
-```
-
-Every run after that is incremental: only changed files and changed paragraphs
-are redone.
-
-## Changelog
-
-### v0.3.3
-
-Zero-cost SQLite/HTTP search and status speedups, bounded zero-dependency
-parallel search across collections, and a full refresh of all 20 direct
-workspace crates to their latest stable releases.
-
-- **P0 zero-cost search & status optimizations.** `lexical.rs` and
-  `proximity.rs` now use an FTS5 deferred `JOIN` subquery when unfiltered (rank
-  inside FTS5 first, join `chunks` only for top-`limit` hits). Each search
-  reuses one open read-only `Connection` per collection across phases and
-  hydration, uses `prepare_cached`, targets hydration by collection (`hydrate_text`
-  / `hydrate_by_ids`), and skips `load_chunk_date` unless `--explain` or
-  recency decay requires it. `collection_stats` reads O(1) cached `stat_docs` /
-  `stat_chunks` / `stat_vectors` keys in `meta` with atomic invalidation on
-  writes (and live `COUNT(*)` fallback if missing/partial). `provider.rs`
-  shares a process-wide `ureq::Agent` keep-alive pool (`SHARED_AGENT`) with
-  per-request timeouts. Single-candidate reranking (`scored.len() <= 1`) is
-  skipped when `min_score <= 0.0` (`rerank_skip_reason = "single_candidate"`).
-  `QueryCache` sets `PRAGMA user_version = 1` and throttles LRU `UPDATE` writes
-  below half capacity, `schema::open_ro` sets `PRAGMA query_only=ON`, and
-  `Routing` now surfaces `embed_ms` and `hydrate_ms`.
-- **P1 zero-dependency bounded parallel search.** `[search].parallel = true`
-  (default) runs `std::thread::scope` with a global `ACTIVE_SEARCH_WORKERS`
-  budget capped at `min(ncpu, 4)` and file-size-descending work-stealing across
-  collections: Phase 1 overlaps remote `embed_query` (on cache miss) with
-  local BM25F retrieval, Phase 2 parallelizes vector KNN and backlinks, and
-  results merge deterministically in `names` order.
-- **Latest-stable public-crate refresh.** All 20 direct workspace dependencies
-  are on latest crates.io stable (`rmcp 3.12.1`, `serde 1.0.230`,
-  `serde_json 1.0.157`, `ureq 3.6.0`, `sha2 0.11.3`, `toml 1.2.3+spec-1.1.0`,
-  `serde-saphyr 3.0.0`, `walkdir 3.1.0`), keeping `sqlite-vec =0.1.9` pinned
-  and MSRV at `1.90`.
-
-### v0.4.1
-
-Timing correction for the v0.4.0 gate: the refresh is now scheduled *after* the
-answer is built, and the child is deprioritised.
-
-- **The gate runs last, not first.** `search.rs` used to call
-  `autosync::request_background_refresh` before the BM25F and vector stages. The
-  gate only stats files and takes a lock, but the child it detaches
-  (`keen index --background`) immediately sweeps every configured collection —
-  ~20k documents, ~13 s of saturated CPU and IO. On a 2-vCPU host that starved
-  the very query that fired it: measured `vector_ms` 15,877-28,681 ms for
-  queries whose vector work alone is ~1 s. The call now sits at the
-  post-retrieval exits (the hit-returning path plus the post-retrieval empty
-  returns `suppressed:low_confidence_vector_only` and `no_candidates`), so a
-  search never competes with the refresh it schedules. The reported `took_ms`
-  is likewise measured before the gate, so latency numbers no longer include
-  the spawn.
-- **Readers are closed before the hand-off.** The gate now runs with the answer
-  already built, so the parent drops its read-only collection handles first;
-  otherwise the detached child would open the same databases read-write and
-  checkpoint against readers that are still open.
-- **The early-failure ghost hand-off retries.** A child that dies before it ever
-  takes a lock (unreadable credential) races the parent's `spawning:` re-stamp,
-  which lands microseconds after `spawn()`. A single `try_lock` made that
-  conversion a coin flip, so `mark_background_error` now retries across the
-  parent's write instead of leaving a dead `spawning:` stamp behind.
-- **The child is `nice +10`.** In `spawn_refresh`'s Unix `pre_exec`,
-  `libc::setpriority(PRIO_PROCESS, 0, 10)` follows `setsid()`. `setsid` is
-  POSIX async-signal-safe; `setpriority` is *not* on the POSIX async-signal-safe
-  list, so it is justified by implementation inspection (thin glibc/musl syscall
-  stub, no heap allocation, no locks; error paths only write static-TLS `errno`)
-  rather than by the standard. `PRIO_PROCESS` with `who = 0` addresses the
-  forked child and raising nice to `+10` needs no privilege unless the parent
-  already runs at `nice > 10` (in which case `EACCES` is harmlessly ignored).
-  The call is deliberately non-fatal: a kernel that refuses the deprioritisation
-  must not abort the spawn, because a refresh at normal priority is still better
-  than no refresh, and it is already the lower-value side of the trade.
-- **Longer cooldown on a small host.** The reference config uses
-  `auto_sync_cooldown_secs = 1800`: a sweep costs ~13 s over ~20k files, and the
-  6-hour pipeline already owns bulk catch-up, so a 5-minute foreground cadence
-  is wasted IO rather than freshness.
-
-Input bounds added in the same release, all of them refusals rather than
-truncations or silent degradations:
-
-- **Query and hint size.** `MAX_QUERY_BYTES = 2048` and
-  `MAX_LEX_HINT_BYTES = 512` are defined once in `search.rs` and enforced both
-  in `Engine::search_inner` and in `helpers::validate_search`, so the CLI and
-  MCP surfaces cannot admit what the engine would refuse. An over-long query is
-  an error, not a prefix: 9 KiB of unspaced CJK used to stall the FTS5 bigram
-  tier past 10 s.
-- **Bounded selective bigrams.** `run_selective_bigrams` probes at most
-  `MAX_SELECTIVE_BIGRAMS = 32` distinct pairs, and both its final full-`OR`
-  fallback and the post-tier `widen_if_narrow` pass use the same deduplicated,
-  capped set — capping only the probe loop would have left the fallback and
-  widening query unbounded.
-- **`has:` is the only filter prefix.** The `:` sugar used to fall through to
-  `exists_expr` for *any* identifier, so `not_has:status` and `tag:rust`
-  answered an existence question nobody asked with `rc=0`. Anything but `has`
-  (case-insensitive) is now an error naming `has:<field>` and `<field> == '<value>'`.
-- **Bounded filter nesting.** `MAX_FILTER_DEPTH = 64` caps `parse_atom`'s
-  recursion, which bounds both parser stack use and the generated SQL size.
-- **Read-only mmap.** `schema::open_ro` sets `PRAGMA mmap_size = 268435456`, so
-  a `sqlite-vec` scan over a 600 MB+ collection reads pages through the page
-  cache instead of one `pread()` each.
-
-### v0.4.0
-
-The in-process, time-budgeted `auto_sync` is gone. A search now costs a handful
-of syscalls and never indexes anything itself.
-
-- **O(1) foreground gate.** Per target collection the gate stats the collection
-  database and the vault root, then takes a non-blocking advisory lock on
-  `<collection>.sqlite.sync`. No directory walk, no SQLite open, no provider
-  construction, so the cost does not grow with the vault.
-- **One detached child.** Every collection that needs work is handed to a single
-  `keen index --background --collections a,b,c`, started with `stdin`/`stdout`/
-  `stderr` on `/dev/null` and `setsid()` in a `pre_exec` hook, so the MCP
-  JSON-RPC stream and the caller's terminal are never touched and the child
-  survives the parent. A `--mode lexical` search passes `--no-embed` to that
-  child, so a lexical refresh costs zero vectors and zero provider requests.
-  The parent keeps the child in a tracked table and reaps it with `try_wait()`
-  on every later gate call, so a long-lived `keen mcp` never accumulates
-  zombies.
-- **Stamp protocol.** The sidecar holds one line: `<unix_ms>` (clean),
-  `backoff:<unix_ms>:<reason>` (`error`, `embed_limit`, `embed_deferred`,
-  `spawn_failed`), `running:<start_ms>:<est_secs>` or
-  `spawning:<start_ms>:<pid>`. A lock the gate can take proves nobody is
-  refreshing, so a `running:` stamp left by a crashed or OOM-killed process is
-  never trusted and the next search refreshes at once; every time difference
-  self-heals a future timestamp. A background run never waits for a real
-  refresh (it skips the collection silently), and only retries through the
-  millisecond-long hand-off window where a parent is still publishing
-  `spawning:`.
-- **Notes contract.** `SearchResponse.notes` carries
-  `index_refresh:<collection>:requested`, `:running`, `:running:eta~<n>s` or
-  `:skipped:<not_built|vault_missing|backoff|lock_error|spawn_failed|unsupported_platform>`, plus one
-  consolidated `index_refresh_reminder: …` whenever a refresh is running or was
-  just triggered. A gate that is switched off (`auto_sync = false`) or killed
-  (`KEEN_NO_BG_SPAWN=1`) stays completely silent: no notes, no child.
-- **Removed.** `auto_sync_budget_ms`, `scan_report_budgeted`, `open_rw_budgeted`,
-  `index_collection_budgeted`, `write_document_budgeted`, `embed_documents_bounded`
-  and `prune`'s blind delete of a collection a refresh still owns (pruning now
-  skips any orphan whose sync lock is held).
-
-### v0.3.2
-
-Hard end-to-end budget guards for pre-query `auto_sync` under bulk `mtime`
-storms, soft lag reminders in CLI/MCP search responses, and a zero-dependency
-bounded diagnostic log surfaced in `keen doctor`.
-
-- **Full-stage `auto_sync` wall-clock deadline & `mtime`-storm tolerance.**
-  `auto_sync_budget_ms` now guards every phase — parallel directory walk
-  (`scan_report_budgeted`), SQLite metadata scan, `stat`/diff, prioritized
-  writes (new/size-changed small docs before same-size `mtime`-only refreshes
-  in batched `UPDATE`s), per-document cost guards (byte/chunk/vector-delete
-  caps deferring oversized files to manual `keen index`), deletion, scoped
-  embedding, and link rebuilds. Budgeted opens set `wal_autocheckpoint = 0`,
-  `journal_size_limit = 32 MiB`, and conditional `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE`
-  so large WALs never stall pre-query search; manual `keen index` runs
-  `PRAGMA wal_checkpoint(TRUNCATE)`. Query-path reranking is also bounded
-  against `query_timeout_secs` and gateway headroom.
-- **State consistency & livelock prevention.** `.sync` is stamped clean only
-  when a pass finishes with no remaining work; interrupted or `--mode lexical`
-  embeddings persist exact missing paths in `meta.auto_sync_pending_embed` so
-  the next hybrid search catches up only those paths without full-table scans.
-  Zero-progress truncations write a `backoff:<ts>:<phase>` marker (bypassed by
-  hybrid queries for `embed_deferred` and cleared by clean `keen index`) and
-  future-dated `.sync` timestamps self-heal instead of freezing sync.
-- **Soft lag reminders & bounded `keen.log` diagnostics.** Truncated, locked,
-  or errored `auto_sync` runs immediately return results from the current index
-  with an actionable `auto_sync_reminder: …` note and append structured JSONL
-  events to `<index_dir>/keen.log` (`0600`, single backup `keen.log.1`, hard
-  2 MiB ceiling, zero stdout/stderr pollution), summarized in `keen doctor`.
-
-### v0.3.1
-
-Zero-daemon pre-query incremental catch-up (`auto_sync`), targeted single-file
-indexing (`--path [--force]`), structural anti-runaway embedding guards, and
-single-source CLI/MCP diagnostics (34 mechanisms reported by `keen status`).
-
-- **Throttled pre-query `auto_sync` (zero daemon, zero child process).**
-  `[search].auto_sync` defaults to `true` (`auto_sync_cooldown_secs = 60`,
-  `auto_sync_budget_ms = 3000`). On each search over already-built collections,
-  keen checks a per-collection `<collection>.sqlite.sync` cooldown stamp, takes
-  a non-blocking advisory lock (`File::try_lock`, coordinated with manual
-  `keen index`), runs a read-only `(mtime, size)` + revision pre-check (never
-  triggering surprise embeddings on idle `--no-embed` backlogs), and catches up
-  vault deltas in-process within the shared wall-clock budget. Budget overflow
-  commits finished work, leaves cooldown unstamped, and emits
-  `auto_sync:partial:<c>`; errors and embed skips surface explicitly as
-  `auto_sync_error:<c>` / `auto_sync_embed_skipped:<c>`; vault files stay
-  strictly read-only and MCP `stdio` stays completely clean.
-- **Targeted `keen index --path <REL/PATH> [--force]`.** Repeatable `--path`
-  requires a single explicit `--collection <name>` (rejects missing, multiple,
-  or `all`), validates relative/no-traversal/symlink-confined paths and the
-  collection's full `ScanOptions` (`.md`, `SKIP_DIRS`, prefixes, `exclude_globs`,
-  `.gitignore`/`.ignore`/`.keenignore`, `latest_release_only`) before opening
-  SQLite, and scopes embedding strictly to the targeted file(s). `--force`
-  (requires `--path`) clears and re-embeds strictly the named file's own rows
-  without harming sibling documents (even those sharing identical `vhash` text)
-  and never falls back to another document's stale vector across batches.
-- **Default `embed_limit = 0` + structural anti-runaway guards.**
-  `[index].embed_limit` now defaults to `0` (unlimited) while `--embed-limit N`
-  and `--embed-all` remain available. Two structural guards protect paid
-  providers at all times: per-run `vhash` idempotency (identical text is never
-  sent to the provider twice in one run, with in-run rowid tracking) and a
-  3-consecutive-failure circuit breaker that persists already-paid sibling
-  batches before aborting with `embed_skipped`.
-- **Single-source `status`/`doctor` + top-level `version` + code convergence.**
-  `keen status`, `keen doctor`, `keen_status`, and `keen_doctor` now share one
-  implementation in `keen-cli/src/helpers.rs` and include top-level `"version"`.
-  `keen-core/src/search.rs` was converged with zero behavior change
-  (deduplicated chunk-date lookup, unified lexical/hint hit recording, eliminated
-  redundant vector-arm path query and dead snapshots).
-
-### v0.3.0
-
-Master switch, per-mechanism controls, pure lexical mode, and three retrieval
-mechanisms (33 mechanisms reported by `keen status`).
-
-- **`full_blood` master switch + independent per-mechanism switches.**
-  `[search].full_blood` defaults to `true`, forcing every wired mechanism on
-  (while never conjuring an unconfigured provider or reranker); setting
-  `full_blood = false` (or `--full-blood off` / MCP `full_blood: false` per
-  call) hands control back to each individual boolean (`0`/`1`/`true`/`false`)
-  under `[search]`, `[reranker]`, and `[synonyms]`. Every run's resolved switch
-  table is visible in `keen status`, `keen_status`, and `--explain`.
-- **Per-call retrieval mode (`--mode hybrid|lexical`, MCP `mode`).**
-  `mode = "lexical"` runs pure BM25F with zero embedding or rerank calls while
-  keeping all local mechanics (proximity, backlinks, operators, pruning,
-  AutoCut). Combining `mode = "lexical"` with `rerank = true` is an explicit
-  error.
-- **Backlink graph weighting (`backlink_boost`).** `keen index` extracts
-  `[[wikilinks]]` and frontmatter `sources:` into per-collection `link_targets`
-  and `links` tables (backfilled once from stored `chunks` with zero re-embedding
-  and retried via `links_rev = "dirty"` if interrupted). Search looks up
-  in-degrees per candidate path via `idx_links_dst` and applies a bounded,
-  log-damped tiebreaker (`MAX_BOOST = 0.05`).
-- **Query operators (`query_operators`).** `"exact phrase"` and `-exclusion`
-  (including `-"excluded phrase"`, Unicode whitespace delimiters, and a uniform
-  `MAX_EXCLUSIONS = 16` bound) apply identically across BM25F (all tiers +
-  `lex` hints + NEAR proximity) and the vector arm (including frontmatter `tags`
-  and FTS5 token-boundary matching). Pure quoted phrases preserve
-  `Intent::Exact` (`alpha = 0.0`); an exclusion-only query falls back to literal
-  text with a note instead of returning arbitrary rows; an unterminated quote is
-  a clear error.
-- **Bidirectional synonym groups (`[synonyms]`).** Configured groups expand
-  matching queries through the single damped `lex`-hint channel with zero
-  built-in corpus jargon.
-- **Low-maintenance dependency tracking.** Added weekly `.github/dependabot.yml`
-  (grouped Cargo minor/patch + GitHub Actions) and `.github/workflows/ci.yml`
-  so dependency PRs run the full workspace test suite automatically.
-
-### v0.2.2
-
-Two verdict fixes: `doctor` and `index` no longer say `ok: true` when part of
-the answer is missing.
-
-- **A vector backlog is no longer a clean bill of health.** A collection
-  configured to embed but holding chunks with no stored vector still answers
-  from BM25F, so `doctor` passed it as healthy while its vector recall was
-  silently short: those chunks can never come back from the vector arm. The row
-  now reads `vectors_pending=<n> (vector recall degraded)` with
-  `"degraded": true`, and the report separates two verdicts that used to be one
-  boolean: `failed` (a collection that cannot be read, a misconfigured provider
-  -- exit 1) and `degraded` (readable, but incomplete recall). The top-level
-  `status` is `ok` / `degraded` / `failing`, so `degraded` is never mistakable
-  for `ok` while `doctor && …` keeps meaning "nothing is broken": a deliberate
-  backlog left by the spend guard is a decision, and a gate that stays red
-  forever is a gate everyone learns to ignore. A collection that cannot embed by
-  design — `provider.kind = "none"`, or a collection with `embed = false` — is
-  never called degraded, so offline deployments and `--no-embed` refreshes stay
-  green. `keen doctor` and `keen_doctor` compute this from the same helper and
-  report the same numbers.
-- **A partial index run is not a success.** `keen index` printed `"ok": true`
-  next to `errors > 0`, so an automation checking `jq .ok` never looked at
-  `failed_documents`. The top level is now `ok: false, partial: true` with a
-  non-zero exit and the error count, while every per-collection report is still
-  printed in full and the healthy documents stay indexed.
-
-### v0.2.1
-
-Post-release audit fixes; no behaviour change on a healthy collection.
-
-- **The format revision converges again.** It was recorded only when a pass had
-  zero errors, so a single document that can never be indexed (non-UTF-8 bytes,
-  unreadable, over the 64 MiB cap) kept `format_rev` stale forever and made every
-  later `keen index` re-read, re-chunk and rewrite the FTS row of the whole
-  collection — exactly the v0.2.0 migration path. The revision is now recorded
-  when the pass completes; failed documents are listed in `failed_documents`,
-  remembered in `meta.failed_docs`, and retried (their `(mtime, size)` and
-  `doc_hash` shortcuts are not trusted) until they index.
-- **Notes hidden by an ignore file are reported.** Honourning `.gitignore` /
-  `.ignore` / `.keenignore` inside a collection root is new in v0.2.0, so a stale
-  rule could silently remove a subtree; `ignored_by_ignore_files` now lists what
-  it excluded (only when the root actually carries such a file).
-- `keen_status` over MCP returns the same `capabilities` and `orphans` blocks as
-  `keen status`; the CLI and the tool are one report.
-- `index` output gained `failed_documents` and `ignored_by_ignore_files`; a
-  self-comparing assertion in the chunker tests was removed; README states the
-  real MSRV (1.90, raised by the v0.2.0 components).
-
-### v0.2.0
-
-Five upstream components replaced, the incremental writer rebuilt, and the
-indexing bottleneck measured and fixed.
-
-- **Header-only refresh is ~180× faster.** `keen index` on the 209k-chunk
-  `wechat` collection was capped at ~300 chunks/minute (an 11-hour pass). The
-  reuse lookup used `rowid IN (SELECT rowid FROM vec)`, which made SQLite
-  materialise every vector rowid of the collection *per chunk* (131.8 ms/chunk
-  measured on a 197k-vector copy, against 0.037 ms for a point lookup), and the
-  writer deleted and re-inserted every chunk of a changed document. It now diffs
-  by `chunk_id`: a surviving id keeps its chunk row, `vec` row and `vectors` row,
-  and only line numbers, heading, metadata and the FTS row are refreshed — and
-  only when one of those inputs changed. Measured on a copy of the real
-  collection: 618 chunks in 120 s before, 114,023 after; a full 209k-chunk pass
-  now takes ~3.5 minutes. A frontmatter-only edit touches no vector at all.
-- **Fixed a vector-copy bug present since v0.1.1.** Copying a stored vector for a
-  chunk whose text also exists in another document used
-  `INSERT INTO vec SELECT vec_int8(embedding) FROM vec`; SQLite materialises a
-  SELECT that reads the table it inserts into, the int8 subtype is lost, and
-  sqlite-vec rejected every such insert — so any note repeating a paragraph of
-  another note was not indexed, apart from an error count.
-- **`clap` 4.6.10** replaces the hand-rolled argument parser: one help text per
-  verb, usage errors exit 2 with the same JSON error object, runtime errors exit
-  1. Every v0.1.2 flag and range is preserved.
-- **`ignore` 0.4.35** replaces `walkdir`: `.gitignore`, `.ignore` and
-  `.keenignore` inside a collection root are honoured (a *parent* directory's
-  ignore file is not, so a parent `/archive/` rule cannot hide the `archive`
-  collection), plus `respect_ignore` and `exclude_globs` per collection, with a
-  deterministic sorted walk. The old scanner stays as a dev-dependency and a
-  parity test asserts identical file lists on the real vault.
-- **`serde-saphyr` 2.2.0** replaces the hand-rolled YAML header parser: YAML 1.2,
-  `#![forbid(unsafe_code)]`. Nested OKF 0.2 fields are flattened to dotted keys
-  (`generated.by`, `sources.resource`) so they stay filterable, and a note whose
-  header is not valid YAML is still indexed (body intact, empty frontmatter) and
-  counted in `frontmatter_warnings` instead of vanishing.
-- **`pulldown-cmark` 0.13.6** decides what a heading is: `# comment` lines inside
-  code fences, `#tag` lines, indented `#` and HTML blocks no longer become chunk
-  headings or the document title, while setext headings and headings nested in
-  lists and block quotes now do. Chunk boundaries and text are byte-identical to
-  v0.1.2 for documents without such lines (proven against the old chunker kept in
-  the test module: 40,045 chunks), so this needs a re-chunk (`format_rev = "3"`)
-  but no re-embedding. `text-splitter` 0.33.6 adds the opt-in
-  `chunking = "markdown"` strategy with the cost numbers above.
-- **`rmcp` 3.12.0** replaces the hand-written MCP JSON-RPC loop: generated JSON
-  Schema per tool plus a transport-level test suite that spawns the real binary
-  and speaks stdio. Every v0.1.2 guard (ranges, unknown collection, `not_found`,
-  `collection is required`, one content block + `structuredContent`,
-  `isError: true`) is preserved and tested.
-- **Hot-swappable parts.** Every statement over the `vec` table lives behind
-  `vector.rs` (swapping sqlite-vec for another ANN backend touches that file and
-  one DDL line); optional capabilities degrade individually and report themselves
-  in `status` (`capabilities`) and in search `notes`; `keen prune` cleans up index
-  files of removed collections; hits carry their collection, so `index.md` in two
-  collections no longer shares one per-file quota.
-- **New safety rails.** `--no-embed` / `--embed-limit` / `--embed-all` spend
-  guard, `frontmatter_warnings` and `pending_chunks` in the index report, and a
-  64 MiB per-document cap.
-
-### v0.1.2
-
-Precision-audit release; every item below has a regression test.
-
-- **Portable release binary.** `keen-linux-x86_64` is now a static musl build
-  from GitHub Actions; the v0.1.1 asset requested a `/nix/store` ELF interpreter
-  and did not start on ordinary distributions.
-- **Metadata filters work.** The filter's placeholders started at `?1`, which
-  the FTS statement already used for `MATCH`, so every filtered search returned
-  nothing (`path startswith …`) or failed (`bad JSON path`). Filters are now bound
-  after each statement's own parameters, apply to the vector arm as well, can
-  read any frontmatter key `keen_metadata` reports (`type`, `created`,
-  `started_at`, …) and `title`, accept multi-byte field names, and an
-  unterminated quote is an error instead of a process abort.
-- **Explicit failures.** Unknown collections are errors on every verb and MCP
-  tool; non-numeric or out-of-range flags and MCP arguments are rejected; `get`
-  on a non-indexed path is `not_found`; `keen_metadata {}` says `collection is
-  required`; `doctor` exits 1 when a check fails and no longer reports a
-  disabled reranker, offline mode or a key-less local server as failures; a
-  collection whose vector backlog is not empty is `degraded`, not green
-  (v0.2.2), and a partial `index` is `ok: false` (v0.2.2).
-- **No silent index damage.** A file moved away and back is re-indexed (the
-  soft-deleted row used to match the "unchanged" shortcut forever); vector and
-  FTS deletes propagate errors instead of `.ok()`; `format_rev` is recorded only
-  when every document was rewritten; files over 64 MiB are skipped and named.
-- **Honest vector arm.** A profile mismatch skips that collection's vector arm
-  instead of comparing two vector spaces; an unreadable key is reported as
-  `vector_unavailable`; `collection_not_embedded` means no stored vectors, not a
-  failed query embedding; query embedding is one attempt bounded by
-  `query_timeout_secs` (default 10 s) with a 5 s connect bound, so a dead
-  endpoint degrades to BM25F in seconds instead of minutes.
-- **Same-source `keen miss`.** It replays the real `Engine::search` (candidate
-  pool, real answer, autocut-off variant) instead of a second scoring
-  implementation, so its verdict always agrees with `search`.
-- **Smaller fixes.** `lex` / `--lex` hints are real BM25F sub-queries; AutoCut
-  finds the cliff on sorted scores instead of the MMR order; the NEAR proximity
-  list is ranked by relevance; `quantization = "f32"` works; `get` windows return
-  exact source lines; `status` shows `vectors_pending` and unreadable
-  collections; business dates read `started_at` / `created` and no longer treat
-  `2026-W45/` or a digit run as a year; chunking is linear in document size; the
-  query cache key includes the endpoint; `[search]` defaults are honoured; a
-  third party's name was removed from test fixtures.
-
-### v0.1.1
-
-Behaviour already in the tree, now documented: business-date recency
-(`recency_date`, `recency_date_source`, `recency_boost`), strict collection flags
-with hard errors for unknown flags, an honest `alpha` with `alpha_zero:*` notes,
-evidence-gated `off_topic` on every response, rarest-first CJK bigram fallback,
-candidate-window widening, the single-`content` MCP result shape with
-`isError: true`, the instruction-aware query-cache key, and the `rusqlite` 0.43 /
-`ureq` 3.5 / `sqlite-vec` 0.1.9 dependency set. `keen status` reports **29**
-mechanisms, up from 27.
-
-Two vector-write defects surfaced while pinning the reuse path and are fixed in
-the same release. The intra-document reuse branch swallowed its own write error
-(`.ok()`), so a chunk could be reported as `reused` while its `vec` row silently
-never appeared; and a stored `int8` blob re-inserted as a bare blob is read as
-float32, which sqlite-vec rejects ("expected to be of type int8, but a float32
-vector was provided"). Both reuse paths now write through `vec_int8(...)` and
-propagate the error instead of hiding it.
-`writer::tests::changing_one_chunk_keeps_every_other_vector` pins the invariant:
-editing one chunk of a multi-chunk note yields `chunks_reused == total - 1`,
-drops exactly one stored vector, and leaves zero vectors whose chunk no longer
-exists.
-
-### v0.1.0
-
-Initial release: read-only hybrid retrieval over a Markdown vault, 27 mechanisms.
+See the [MIT + NO CLAUDE License (MITNC-1.0)](../LICENSE) for redistribution terms and exclusions.
