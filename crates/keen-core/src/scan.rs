@@ -103,6 +103,9 @@ pub struct ScanReport {
 /// Compile `exclude_globs` into a matcher that treats every entry as an
 /// exclusion (a `!` is prepended; users do not write one).
 pub fn exclude_matcher(root: &Path, globs: &[String]) -> Result<Override> {
+    if globs.is_empty() {
+        return Ok(Override::empty());
+    }
     let mut b = OverrideBuilder::new(root);
     for g in globs {
         if g.trim().is_empty() || g.starts_with('!') {
@@ -138,10 +141,7 @@ pub fn scan(root: &Path, opts: &ScanOptions) -> Vec<ScannedFile> {
 /// Walk `root` and return markdown files together with structured warnings and
 /// ignored paths (no stderr side effects).
 ///
-/// Files come back sorted by `rel` (byte order). The previous `walkdir`
-/// implementation sorted by `rel` as its last step as well, so the order is
-/// unchanged, and nothing downstream depends on traversal order: the parallel
-/// walk visits directories in whatever order the worker threads reach them.
+/// Files come back sorted by `rel` (byte order) regardless of traversal order.
 ///
 /// The walk is never truncated: a refresh that reports "nothing changed" must
 /// have seen the whole vault, otherwise a missing file would look like a
@@ -150,61 +150,55 @@ pub fn scan_report(root: &Path, opts: &ScanOptions) -> ScanReport {
     scan_report_in(root, opts, None)
 }
 
-fn scan_report_in(root: &Path, opts: &ScanOptions, subtree: Option<PathBuf>) -> ScanReport {
-    let mut report = ScanReport::default();
-    // The old walker applied the SKIP_DIRS test to the root too, so a root that
-    // is itself named e.g. `target` yielded nothing. Kept as is.
-    if root.file_name().is_some_and(is_skip_dir_name) {
-        return report;
-    }
-
+fn base_walk(root: &Path, respect_ignore: bool, excludes: Override) -> WalkBuilder {
     let mut builder = WalkBuilder::new(root);
-    let whole_root = subtree.is_none();
-    // Set when the root or any traversed non-skipped directory carries an
-    // ignore file. `WalkBuilder::filter_entry` does not run on depth-0 `root`,
-    // so seed the flag from `root` and set it for nested directories during
-    // traversal.
-    let saw_ignore_file = Arc::new(AtomicBool::new(opts.respect_ignore && has_ignore_file(root)));
-    let flag = Arc::clone(&saw_ignore_file);
     builder
         .follow_links(false)
-        // The old scanner indexed dot-files and dot-directories (bar SKIP_DIRS).
         .hidden(false)
-        // Only ignore files inside the root count (see module doc).
         .parents(false)
         .git_global(false)
         .git_exclude(false)
         .require_git(false)
-        .ignore(opts.respect_ignore)
-        .git_ignore(opts.respect_ignore)
-        .filter_entry(move |e| {
-            let path = e.path();
-            let is_dir = e.file_type().is_some_and(|t| t.is_dir());
-            let allowed = (!is_dir || !is_skip_dir_name(e.file_name()))
-                && subtree.as_ref().is_none_or(|base| {
-                    path.starts_with(base) || (is_dir && base.starts_with(path))
-                });
-            if allowed && is_dir && has_ignore_file(path) {
-                flag.store(true, Atomic::Relaxed);
-            }
-            allowed
-        });
-    if opts.respect_ignore {
+        .ignore(respect_ignore)
+        .git_ignore(respect_ignore)
+        .overrides(excludes);
+    if respect_ignore {
         builder.add_custom_ignore_filename(KEENIGNORE);
     }
-    if !opts.exclude_globs.is_empty() {
-        match exclude_matcher(root, &opts.exclude_globs) {
-            Ok(globs) => {
-                builder.overrides(globs);
-            }
-            // `Config::validate` rejects these at load time. Index the files
-            // rather than return an empty scan, which the writer would read as
-            // "every document was deleted".
-            Err(e) => report
-                .warnings
-                .push(format!("exclude_globs ignored: {e:#}")),
-        }
+    builder
+}
+
+fn scan_report_in(root: &Path, opts: &ScanOptions, subtree: Option<PathBuf>) -> ScanReport {
+    let mut report = ScanReport::default();
+    if root.file_name().is_some_and(is_skip_dir_name) {
+        return report;
     }
+
+    let excludes = exclude_matcher(root, &opts.exclude_globs).unwrap_or_else(|e| {
+        // An empty scan on a bad glob would look like a mass deletion.
+        report.warnings.push(format!("exclude_globs ignored: {e:#}"));
+        Override::empty()
+    });
+    let mut builder = base_walk(root, opts.respect_ignore, excludes.clone());
+    // Set when the root or any traversed non-skipped directory carries an
+    // ignore file. `WalkBuilder::filter_entry` does not run on depth-0 `root`,
+    // so seed the flag from `root` and set it for nested directories during
+    // traversal.
+    let track_ignored = subtree.is_none() && opts.respect_ignore;
+    let saw_ignore_file = Arc::new(AtomicBool::new(track_ignored && has_ignore_file(root)));
+    let flag = Arc::clone(&saw_ignore_file);
+    builder.filter_entry(move |e| {
+        let path = e.path();
+        let is_dir = e.file_type().is_some_and(|t| t.is_dir());
+        let allowed = (!is_dir || !is_skip_dir_name(e.file_name()))
+            && subtree.as_ref().is_none_or(|base| {
+                path.starts_with(base) || (is_dir && base.starts_with(path))
+            });
+        if track_ignored && allowed && is_dir && !flag.load(Atomic::Relaxed) && has_ignore_file(path) {
+            flag.store(true, Atomic::Relaxed);
+        }
+        allowed
+    });
 
     enum Found {
         File(ScannedFile),
@@ -245,8 +239,8 @@ fn scan_report_in(root: &Path, opts: &ScanOptions, subtree: Option<PathBuf>) -> 
         }
     }
 
-    if whole_root && opts.respect_ignore && saw_ignore_file.load(Atomic::Relaxed) {
-        report.ignored = ignored_markdown(root, opts, &report.files);
+    if saw_ignore_file.load(Atomic::Relaxed) {
+        report.ignored = ignored_markdown(root, opts, excludes, &report.files);
     }
     if opts.latest_release_only {
         report.files = keep_latest_releases(report.files);
@@ -267,20 +261,11 @@ fn has_ignore_file(dir: &Path) -> bool {
 /// Markdown files the ignore rules hide, found by walking again with them
 /// switched off and subtracting. Bounded by the collection size and only run
 /// when an ignore file is actually present.
-fn ignored_markdown(root: &Path, opts: &ScanOptions, kept: &[ScannedFile]) -> Vec<String> {
-    let mut loose = WalkBuilder::new(root);
-    loose
-        .follow_links(false)
-        .hidden(false)
-        .parents(false)
-        .git_global(false)
-        .git_exclude(false)
-        .require_git(false)
-        .ignore(false)
-        .git_ignore(false)
-        .filter_entry(|e| {
-            !e.file_type().is_some_and(|t| t.is_dir()) || !is_skip_dir_name(e.file_name())
-        });
+fn ignored_markdown(root: &Path, opts: &ScanOptions, excludes: Override, kept: &[ScannedFile]) -> Vec<String> {
+    let mut loose = base_walk(root, false, excludes);
+    loose.filter_entry(|e| {
+        !e.file_type().is_some_and(|t| t.is_dir()) || !is_skip_dir_name(e.file_name())
+    });
     let seen: std::collections::HashSet<&str> = kept.iter().map(|f| f.rel.as_str()).collect();
     let mut out = Vec::new();
     for entry in loose.build().flatten() {
@@ -332,34 +317,25 @@ pub fn validate_target_file(
     if opts.exclude_prefixes.iter().any(|p| rel.starts_with(p)) {
         bail!("path `{rel}` is excluded by exclude_prefixes of collection `{collection}`");
     }
-    if !opts.exclude_globs.is_empty() {
-        let globs = exclude_matcher(root, &opts.exclude_globs)?;
-        if globs.matched(abs, false).is_ignore() {
-            bail!("path `{rel}` is excluded by exclude_globs of collection `{collection}`");
-        }
+    let excludes = exclude_matcher(root, &opts.exclude_globs)?;
+    // A walk also applies directory rules to each parent below the root.
+    if !excludes.is_empty() && abs.ancestors().take_while(|p| *p != root)
+        .any(|p| excludes.matched(p, p != abs).is_ignore())
+    {
+        bail!("path `{rel}` is excluded by exclude_globs of collection `{collection}`");
     }
     if opts.respect_ignore {
         let target_abs = abs.to_path_buf();
         let root_buf = root.to_path_buf();
-        let mut builder = WalkBuilder::new(root);
-        builder
-            .follow_links(false)
-            .hidden(false)
-            .parents(false)
-            .git_global(false)
-            .git_exclude(false)
-            .require_git(false)
-            .ignore(true)
-            .git_ignore(true)
-            .add_custom_ignore_filename(KEENIGNORE)
-            .filter_entry(move |e| {
-                let p = e.path();
-                p == root_buf
-                    || p == target_abs
-                    || (e.file_type().is_some_and(|t| t.is_dir())
-                        && target_abs.starts_with(p)
-                        && !is_skip_dir_name(e.file_name()))
-            });
+        let mut builder = base_walk(root, true, excludes);
+        builder.filter_entry(move |e| {
+            let p = e.path();
+            p == root_buf
+                || p == target_abs
+                || (e.file_type().is_some_and(|t| t.is_dir())
+                    && target_abs.starts_with(p)
+                    && !is_skip_dir_name(e.file_name()))
+        });
         let found = builder
             .build()
             .flatten()
@@ -688,7 +664,6 @@ mod tests {
 
     #[test]
     fn a_root_named_like_a_skip_dir_yields_nothing() {
-        // Legacy behaviour of the walkdir scanner, kept for parity.
         let parent = tree("rootskip", &[("target/a.md", "")]);
         assert!(scan(&parent.join("target"), &ScanOptions::default()).is_empty());
         assert_eq!(scan_rels(&parent, &ScanOptions::default()), Vec::<String>::new());
@@ -868,13 +843,27 @@ mod tests {
         // They still apply when ignore files are switched off.
         let opts = ScanOptions { respect_ignore: false, ..opts };
         assert_eq!(scan_rels(&root, &opts), ["keep.md", "sub/drafts/c.md"]);
+
+        // A directory-only glob prunes the parent before a walk sees the file.
+        let rel = "drafts/deep/b.md";
+        for respect_ignore in [false, true] {
+            let opts = ScanOptions {
+                respect_ignore,
+                exclude_globs: vec!["/drafts/".into()],
+                ..Default::default()
+            };
+            let error = validate_target_file(&root, &root.join(rel), rel, &opts, "wiki").unwrap_err();
+            assert!(error.to_string().contains("exclude_globs"), "{error}");
+        }
     }
 
     #[test]
     fn exclude_globs_can_not_resurrect_a_gitignored_file() {
         let root = tree("globs-ignored", &[(".gitignore", "a.md\n"), ("a.md", ""), ("b.md", "")]);
         let opts = ScanOptions { exclude_globs: vec!["b.md".into()], ..ScanOptions::default() };
-        assert!(scan_rels(&root, &opts).is_empty());
+        let report = scan_report(&root, &opts);
+        assert!(report.files.is_empty());
+        assert_eq!(report.ignored, ["a.md"], "exclude_globs must not be attributed to .gitignore");
     }
 
     #[test]
@@ -1033,122 +1022,4 @@ mod tests {
             assert_eq!(scan_rels(&root, &ScanOptions::default()), first);
         }
     }
-
-    /// The previous implementation, verbatim, as a reference for parity checks.
-    fn scan_walkdir_reference(root: &Path, opts: &ScanOptions) -> Vec<ScannedFile> {
-        use walkdir::WalkDir;
-        let mut out = Vec::new();
-        for entry in WalkDir::new(root)
-            .follow_links(false)
-            .into_iter()
-            .filter_entry(|e| {
-                if e.file_type().is_dir() {
-                    let name = e.file_name().to_string_lossy();
-                    return !SKIP_DIRS.contains(&name.as_ref());
-                }
-                true
-            })
-            .filter_map(Result::ok)
-        {
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()).map(|e| e != "md").unwrap_or(true) {
-                continue;
-            }
-            let Ok(rel) = path.strip_prefix(root) else { continue };
-            let rel = rel.to_string_lossy().replace('\\', "/");
-            if !opts.include_prefixes.is_empty()
-                && !opts.include_prefixes.iter().any(|p| rel.starts_with(p))
-            {
-                continue;
-            }
-            if opts.exclude_prefixes.iter().any(|p| rel.starts_with(p)) {
-                continue;
-            }
-            out.push(ScannedFile { abs: path.to_path_buf(), rel });
-        }
-        if opts.latest_release_only {
-            out = keep_latest_releases(out);
-        }
-        out.sort_by(|a, b| a.rel.cmp(&b.rel));
-        out
-    }
-
-    fn same_files(a: &[ScannedFile], b: &[ScannedFile]) -> bool {
-        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.rel == y.rel && x.abs == y.abs)
-    }
-
-    #[test]
-    fn matches_the_walkdir_reference_on_a_tree_without_ignore_files() {
-        let root = tree(
-            "parity",
-            &[
-                ("a.md", ""),
-                (".dot.md", ""),
-                (".hid/x.md", ""),
-                ("n/node_modules/y.md", ""),
-                ("n/t.txt", ""),
-                ("p/q/r.md", ""),
-                ("lib/releases/v1.0.0/b.md", ""),
-                ("lib/releases/v1.1.0/b.md", ""),
-                ("sp ace/ü.md", ""),
-                ("中文/笔记.md", ""),
-            ],
-        );
-        #[cfg(unix)]
-        {
-            let outside = tree("parity-outside", &[("o.md", "")]);
-            std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
-        }
-        for opts in [
-            ScanOptions::default(),
-            ScanOptions { latest_release_only: false, ..ScanOptions::default() },
-            ScanOptions { include_prefixes: vec!["p/".into(), "中文".into()], ..ScanOptions::default() },
-            ScanOptions { exclude_prefixes: vec!["lib".into()], ..ScanOptions::default() },
-        ] {
-            let old = scan_walkdir_reference(&root, &opts);
-            assert!(!old.is_empty());
-            assert!(same_files(&old, &scan(&root, &opts)), "{opts:?}");
-        }
-    }
-
-    /// Run with `cargo test -p keen-core -- --ignored --nocapture real_vault_scan_parity`.
-    /// Read-only: loads the user's config and walks the collections it names.
-    #[test]
-    #[ignore = "reads the real vault"]
-    fn real_vault_scan_parity() {
-        use std::time::Instant;
-        let cfg_path = std::env::var_os("KEEN_CONFIG").map(std::path::PathBuf::from).unwrap_or_else(crate::config::default_config_path);
-        let cfg = crate::config::Config::load(&cfg_path).unwrap();
-        for c in &cfg.collections {
-            let root = Path::new(&c.path);
-            let opts = ScanOptions::for_collection(c);
-            // Alternate old/new three times: the first pass pays for a cold page
-            // cache, so report the best (warm) time of each.
-            let (mut t_old, mut t_new) = (std::time::Duration::MAX, std::time::Duration::MAX);
-            let (mut old, mut new) = (Vec::new(), Vec::new());
-            for _ in 0..3 {
-                let t = Instant::now();
-                old = scan_walkdir_reference(root, &opts);
-                t_old = t_old.min(t.elapsed());
-                let t = Instant::now();
-                new = scan(root, &opts);
-                t_new = t_new.min(t.elapsed());
-            }
-            let identical = same_files(&old, &new);
-            println!(
-                "scan-parity {:<10} old={:<6} new={:<6} identical={} best-of-3 old={:?} new={:?}",
-                c.name,
-                old.len(),
-                new.len(),
-                identical,
-                t_old,
-                t_new
-            );
-            assert!(identical, "collection {} differs", c.name);
-        }
-    }
-
 }

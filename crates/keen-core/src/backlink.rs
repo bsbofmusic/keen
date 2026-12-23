@@ -79,7 +79,6 @@ pub const LINKS_SCHEMA: &str = "
         dst_path TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_links_dst ON links(dst_path);
-    CREATE INDEX IF NOT EXISTS idx_links_src ON links(src_path);
 ";
 
 /// The backfill's document scan.

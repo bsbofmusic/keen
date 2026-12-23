@@ -1732,6 +1732,11 @@ impl<'a> Engine<'a> {
     /// and so does a query cache that was switched off. Derived data, safe to
     /// delete; [`Engine::prune_orphans`] does it on request.
     pub fn orphan_indexes(&self) -> Result<Vec<OrphanIndex>> {
+        let sw = crate::switches::Switches::resolve(self.cfg, None, crate::switches::Mode::Hybrid);
+        self.orphan_indexes_with_switches(&sw)
+    }
+
+    pub fn orphan_indexes_with_switches(&self, sw: &crate::switches::Switches) -> Result<Vec<OrphanIndex>> {
         let mut found: std::collections::BTreeMap<String, OrphanIndex> = std::collections::BTreeMap::new();
         let dir = self.index_dir.join("collections");
         if dir.is_dir() {
@@ -1757,7 +1762,6 @@ impl<'a> Engine<'a> {
             }
         }
         let mut out: Vec<OrphanIndex> = found.into_values().collect();
-        let sw = crate::switches::Switches::resolve(self.cfg, None, crate::switches::Mode::Hybrid);
         if !sw.query_cache {
             let mut files = Vec::new();
             let mut bytes = 0;

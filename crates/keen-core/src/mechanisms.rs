@@ -11,6 +11,7 @@
 
 use crate::config::{Collection, Config};
 use crate::model::Mechanism;
+use crate::switches::{Mode, Switches};
 
 /// Build the global (non-collection) half of the report.
 ///
@@ -18,7 +19,10 @@ use crate::model::Mechanism;
 /// [`crate::switches::Switches`], so `keen status` never disagrees with what
 /// `Engine::search` actually executes.
 pub fn global(cfg: &Config) -> Vec<Mechanism> {
-    let sw = crate::switches::Switches::resolve(cfg, None, crate::switches::Mode::Hybrid);
+    global_with_switches(cfg, &Switches::resolve(cfg, None, Mode::Hybrid))
+}
+
+pub fn global_with_switches(cfg: &Config, sw: &Switches) -> Vec<Mechanism> {
     let mut out = Vec::new();
 
     out.push(Mechanism {
@@ -406,7 +410,6 @@ pub fn global(cfg: &Config) -> Vec<Mechanism> {
     out
 }
 
-/// Per-collection summary rows (counts, profile, and whether it is embedded).
 /// One optional part of the engine and whether it is serving.
 ///
 /// Every optional capability can be removed (switched off in the config, or
@@ -421,7 +424,10 @@ pub struct Capability {
 }
 
 pub fn capabilities(cfg: &Config, index_dir: &std::path::Path) -> Vec<Capability> {
-    let sw = crate::switches::Switches::resolve(cfg, None, crate::switches::Mode::Hybrid);
+    capabilities_with_switches(cfg, index_dir, &Switches::resolve(cfg, None, Mode::Hybrid))
+}
+
+pub fn capabilities_with_switches(cfg: &Config, index_dir: &std::path::Path, sw: &Switches) -> Vec<Capability> {
     let mut out = vec![Capability {
         name: "bm25f",
         state: "on",
@@ -494,6 +500,7 @@ pub fn capabilities(cfg: &Config, index_dir: &std::path::Path) -> Vec<Capability
     out
 }
 
+/// Per-collection summary rows (counts, profile, and whether it is embedded).
 pub fn collections(cfg: &Config, stats: &[crate::model::CollectionStats]) -> Vec<serde_json::Value> {
     let mut out = Vec::new();
     for s in stats {

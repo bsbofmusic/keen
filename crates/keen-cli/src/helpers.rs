@@ -9,6 +9,7 @@ use keen_core::config::Config;
 use keen_core::model::CollectionStats;
 pub use keen_core::search::{MAX_CONTEXT_CHUNKS, MAX_LIMIT};
 use keen_core::search::{Engine, MAX_LEX_HINT_BYTES, MAX_LEX_HINTS, MAX_QUERY_BYTES};
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -193,10 +194,10 @@ pub fn status_report(cfg: &Config, index_dir: &Path) -> Value {
         "vectors_enabled": cfg.vectors_enabled(),
         "reranker_enabled": sw.rerank,
         "switches": sw.states,
-        "mechanisms": keen_core::mechanisms::global(cfg),
-        "capabilities": keen_core::mechanisms::capabilities(cfg, index_dir),
+        "mechanisms": keen_core::mechanisms::global_with_switches(cfg, &sw),
+        "capabilities": keen_core::mechanisms::capabilities_with_switches(cfg, index_dir, &sw),
         "collections": keen_core::mechanisms::collections(cfg, &stats),
-        "orphans": engine.orphan_indexes().unwrap_or_default(),
+        "orphans": engine.orphan_indexes_with_switches(&sw).unwrap_or_default(),
     })
 }
 
@@ -365,20 +366,12 @@ fn names(cs: &[&keen_core::config::Collection]) -> String {
 /// response printed by `print_json_capped` is bounded end to end, not just in
 /// the logical payload.
 fn json_bytes(v: &Value) -> usize {
-    serde_json::to_vec(v).map(|b| b.len() + 1).unwrap_or(usize::MAX)
+    serialized_len(v).saturating_add(1)
 }
 
-/// Serialized length of one `Value` used as a JSON array element.
-///
-/// Paired with [`array_bytes`] this is what makes page sizing incremental: the
-/// whole page never has to be re-serialized to learn its length.
-fn elem_bytes(v: &Value) -> usize {
+/// Compact JSON, before the CLI's trailing newline.
+fn serialized_len<T: Serialize + ?Sized>(v: &T) -> usize {
     serde_json::to_vec(v).map(|b| b.len()).unwrap_or(usize::MAX)
-}
-
-/// Serialized length of one string as a JSON array element.
-fn str_elem_bytes(s: &str) -> usize {
-    serde_json::to_vec(s).map(|b| b.len()).unwrap_or(usize::MAX)
 }
 
 /// Length of the JSON array `[e0, e1, …]` given the element count and the sum of
@@ -394,13 +387,7 @@ fn array_bytes(n: usize, sum: usize) -> usize {
 
 /// Decimal digits of `n`, the width of `"missing":<n>`.
 fn digits(n: usize) -> usize {
-    let mut d = 1;
-    let mut v = n;
-    while v >= 10 {
-        v /= 10;
-        d += 1;
-    }
-    d
+    n.checked_ilog10().unwrap_or(0) as usize + 1
 }
 
 /// Grow a response measured with *empty* arrays into the real page.
@@ -657,25 +644,7 @@ fn get_by_ids(
     let mut chunks: Vec<Value> = Vec::new();
     let mut missing_ids: Vec<String> = Vec::new();
 
-    // Byte accounting for the page, kept as running sums.
-    //
-    // The page is `ids_payload(&chunks, &missing_ids, …)`, whose only
-    // variable-size parts are the two arrays (plus the width of `missing`, which
-    // `grow_shell` widens). Re-serializing the whole page after every id made
-    // this path O(n²) in the page size; a shell of empty arrays plus these sums
-    // give the byte-identical count in O(page) overall.
-    //
-    // The shell of the page *cut* at index `idx` (resume cursor `ids[idx]`) is
-    // `cut_shell`; the completed page ends with `full_shell`. Each is a few dozen
-    // bytes, so computing whichever the current step needs is O(1).
-    let full_shell = json_bytes(&ids_payload(&[], &[], None));
-    let cut_shell = |idx: usize| {
-        json_bytes(&ids_payload(
-            &[],
-            &[],
-            Some((ids[idx].as_str(), ids.len() - idx, None)),
-        ))
-    };
+    // For capped pages, measure each element once and add the current cursor.
     let mut chunk_sum = 0usize;
     let mut missing_sum = 0usize;
 
@@ -693,93 +662,55 @@ fn get_by_ids(
             }
         }
 
-        let matched_sum: usize = matched.iter().map(elem_bytes).sum();
-        // `max_bytes == None` means the original, uncapped behavior.
-        let fits = match max_bytes {
-            None => true,
-            Some(budget) => {
-                let (n_chunks, sum_chunks, n_missing, sum_missing) = if matched.is_empty() {
-                    (
-                        chunks.len(),
-                        chunk_sum,
-                        missing_ids.len() + 1,
-                        missing_sum + str_elem_bytes(id.as_str()),
-                    )
-                } else {
-                    (
-                        chunks.len() + matched.len(),
-                        chunk_sum + matched_sum,
-                        missing_ids.len(),
-                        missing_sum,
-                    )
-                };
-                // If accepting `id` leaves more requested ids behind it, a
-                // later overflow will return this page with `next_id = ids[idx + 1]`.
-                // If `id` is the last requested id, accepting it completes the
-                // full page with no truncation cursor.
-                let shell = if idx + 1 < ids.len() {
-                    cut_shell(idx + 1)
-                } else {
-                    full_shell
-                };
-                grow_shell(shell, n_missing, n_chunks, sum_chunks, sum_missing) <= budget
+        if let Some(budget) = max_bytes {
+            let missing = matched.is_empty();
+            if missing {
+                missing_sum += serialized_len(id);
+            } else {
+                chunk_sum += matched.iter().map(serialized_len).sum::<usize>();
             }
-        };
-
-        if matched.is_empty() {
-            if fits {
-                missing_sum += str_elem_bytes(id.as_str());
-                missing_ids.push(id.clone());
-                continue;
-            }
-            // This id did not make it in, so it must not be counted as missing —
-            // it is where the next page resumes.
-            if !chunks.is_empty() {
-                return Ok(ids_payload(&chunks, &missing_ids, Some((id.as_str(), ids.len() - idx, None))));
-            }
-            let remaining = ids.len() - idx;
-            let needed =
-                json_bytes(&ids_payload(&chunks, &missing_ids, Some((id.as_str(), remaining, None))));
-            bail!(
-                "max_bytes ({}) is too small for the minimal response ({needed} bytes); it cannot even record the missing ids (raise max_bytes)",
-                max_bytes.unwrap_or(0)
+            let next = ids.get(idx + 1).map(|n| (n.as_str(), ids.len() - idx - 1, None));
+            let needed = grow_shell(
+                json_bytes(&ids_payload(&[], &[], next)),
+                missing_ids.len() + usize::from(missing),
+                chunks.len() + matched.len(),
+                chunk_sum,
+                missing_sum,
             );
+            if needed > budget {
+                // The previous iteration already proved the page ending before
+                // this id fits, including its resume cursor.
+                let remaining = ids.len() - idx;
+                let cut = Some((id.as_str(), remaining, None));
+                if !chunks.is_empty() {
+                    return Ok(ids_payload(&chunks, &missing_ids, cut));
+                }
+                if missing {
+                    let min_bytes = json_bytes(&ids_payload(&[], &missing_ids, cut));
+                    bail!(
+                        "max_bytes ({budget}) is too small for the minimal response ({min_bytes} bytes); it cannot even record the missing ids (raise max_bytes)"
+                    );
+                }
+                // The first matching id does not fit. Its candidate page size
+                // includes any preceding misses and the next id, if present.
+                let hint = format!(
+                    "increase max_bytes to at least {needed} or fetch by path with from_line/max_lines"
+                );
+                let minimal = ids_payload(&[], &missing_ids, Some((id.as_str(), remaining, Some((needed, hint)))));
+                let min_bytes = json_bytes(&minimal);
+                if min_bytes <= budget {
+                    return Ok(minimal);
+                }
+                bail!(
+                    "max_bytes ({budget}) is too small for the minimal response ({min_bytes} bytes); first chunk `{id}` needs {needed} bytes (or use path with from_line/max_lines)"
+                );
+            }
         }
-
-        if fits {
-            chunk_sum += matched_sum;
+        if matched.is_empty() {
+            missing_ids.push(id.clone());
+        } else {
             chunks.extend(matched);
-            continue;
         }
-
-        // This id's chunk does not fit.
-        if !chunks.is_empty() {
-            // The previous iteration already proved this exact page (same shell,
-            // next_id = this id) fits, so returning it is safe.
-            return Ok(ids_payload(&chunks, &missing_ids, Some((id.as_str(), ids.len() - idx, None))));
-        }
-
-        // The very first chunk found does not fit. Report exactly how big a page
-        // holding just it would be. `chunks` is empty here, so `matched` *is*
-        // that page's chunk list — no copy is needed to measure it.
-        let needed = json_bytes(&ids_payload(
-            &matched,
-            &missing_ids,
-            ids.get(idx + 1).map(|n| (n.as_str(), ids.len() - (idx + 1), None)),
-        ));
-        let hint = format!(
-            "increase max_bytes to at least {needed} or fetch by path with from_line/max_lines"
-        );
-        let remaining = ids.len() - idx;
-        let minimal = ids_payload(&[], &missing_ids, Some((id.as_str(), remaining, Some((needed, hint)))));
-        let min_bytes = json_bytes(&minimal);
-        if min_bytes <= max_bytes.unwrap_or(0) {
-            return Ok(minimal);
-        }
-        bail!(
-            "max_bytes ({}) is too small for the minimal response ({min_bytes} bytes); first chunk `{id}` needs {needed} bytes (or use path with from_line/max_lines)",
-            max_bytes.unwrap_or(0)
-        );
     }
 
     if chunks.is_empty() {
@@ -797,8 +728,7 @@ fn get_by_path_chunks(
     p: &str,
     max_bytes: Option<usize>,
 ) -> Result<Value> {
-    let (c, _) = find_document(index_dir, cs, p)?;
-    let conn = keen_core::schema::open_ro(&db_path(index_dir, &c.name))?;
+    let (c, _, conn) = find_document(index_dir, cs, p)?;
     let mut stmt = conn.prepare(
         "SELECT seq, line_start, line_end, heading, text FROM chunks
          WHERE path = ?1 ORDER BY seq ASC",
@@ -827,7 +757,7 @@ fn get_by_path_chunks(
     let total = rows.len();
     let budget = match max_bytes {
         None => {
-            let chunks: Vec<Value> = rows.iter().map(|(_, v)| v.clone()).collect();
+            let chunks: Vec<Value> = rows.into_iter().map(|(_, v)| v).collect();
             return Ok(path_payload(p, &c.name, &chunks, None));
         }
         Some(b) => b,
@@ -859,7 +789,7 @@ fn get_by_path_chunks(
     let mut i = 0;
     while i < total {
         let elem = &rows[i].1;
-        let elem_len = elem_bytes(elem);
+        let elem_len = serialized_len(elem);
         let more = i + 1 < total;
         let shell = if more {
             cut_shell(rows[i + 1].0, total - (i + 1))
@@ -927,7 +857,7 @@ fn get_by_window(
 ) -> Result<Value> {
     let from = from_line.unwrap_or(1).max(1);
     let max = max_lines.unwrap_or(DEFAULT_WINDOW_LINES);
-    let (c, indexed_hash) = find_document(index_dir, cs, rel)?;
+    let (c, indexed_hash, _) = find_document(index_dir, cs, rel)?;
 
     let root = Path::new(&c.path)
         .canonicalize()
@@ -1094,13 +1024,13 @@ fn get_by_window(
 }
 
 /// The first selected collection holding `rel` as an active document, with
-/// the indexed `doc_hash`. Only an exact path match counts: this lookup is the
+/// its indexed `doc_hash` and connection. Only an exact path match counts: this lookup is the
 /// guard that keeps `get` from reading anything that is not an indexed note.
 fn find_document<'c>(
     index_dir: &Path,
     cs: &[&'c keen_core::config::Collection],
     rel: &str,
-) -> Result<(&'c keen_core::config::Collection, String)> {
+) -> Result<(&'c keen_core::config::Collection, String, rusqlite::Connection)> {
     let mut unreadable = Vec::new();
     for c in cs {
         let db = db_path(index_dir, &c.name);
@@ -1109,16 +1039,17 @@ fn find_document<'c>(
         }
         let found = keen_core::schema::open_ro(&db).and_then(|conn| {
             use rusqlite::OptionalExtension;
-            Ok(conn
+            let hash = conn
                 .query_row(
                     "SELECT doc_hash FROM docs WHERE path = ?1 AND active = 1",
                     [rel],
                     |r| r.get::<_, String>(0),
                 )
-                .optional()?)
+                .optional()?;
+            Ok(hash.map(|hash| (hash, conn)))
         });
         match found {
-            Ok(Some(hash)) => return Ok((c, hash)),
+            Ok(Some((hash, conn))) => return Ok((c, hash, conn)),
             Ok(None) => {}
             Err(e) => unreadable.push(format!("{}: {e:#}", c.name)),
         }
@@ -2069,8 +2000,8 @@ mod tests {
                 .map(|i| chunk_value(&format!("id{i}"), "wiki", "p.md".into(), None, None, 1, 2, "中".into()))
                 .collect();
             let missing: Vec<String> = (0..n).map(|i| format!("gone{i}")).collect();
-            let chunk_sum: usize = chunks.iter().map(elem_bytes).sum();
-            let missing_sum: usize = missing.iter().map(|m| str_elem_bytes(m)).sum();
+            let chunk_sum: usize = chunks.iter().map(serialized_len).sum();
+            let missing_sum: usize = missing.iter().map(serialized_len).sum();
             for trunc in [None, Some(("resume", 7, None))] {
                 let shell = json_bytes(&ids_payload(&[], &[], trunc.clone()));
                 assert_eq!(
@@ -2082,7 +2013,7 @@ mod tests {
             assert_eq!(array_bytes(0, 0), serde_json::to_vec(&json!([])).unwrap().len());
             let arr: Vec<Value> = chunks.clone();
             assert_eq!(
-                array_bytes(arr.len(), arr.iter().map(elem_bytes).sum()),
+                array_bytes(arr.len(), arr.iter().map(serialized_len).sum()),
                 serde_json::to_vec(&arr).unwrap().len(),
                 "array_bytes drifted at n={n}"
             );
