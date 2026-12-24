@@ -1246,18 +1246,16 @@ impl<'a> Engine<'a> {
                 dedup_adjacent: prep.sw.dedup_adjacent,
             }
         };
-        // Read stored hashes during recall so copies past the 40-body MMR
-        // window cannot fill vacancies left by quota or adjacency pruning.
-        if opts.mmr_lambda < 1.0 && req.limit > 1 {
-            let mut seen = HashSet::new();
-            scored.retain(|h| {
-                let id = &recalled.cands.chunk_identity[&(h.collection.clone(), h.chunk_id.clone())];
-                seen.insert(&id.text_hash)
-            });
-        }
-        let mut kept = prune::filter_hits(scored, &opts);
+        // Deduplicate eligible bodies before truncating the MMR window.
+        let diversify = opts.mmr_lambda < 1.0 && req.limit > 1;
+        let identities = &recalled.cands.chunk_identity;
+        let mut seen = HashSet::new();
+        prune::filter_hits(&mut scored, &opts, move |h| {
+            !diversify || seen.insert(&identities[&(h.collection.clone(), h.chunk_id.clone())].text_hash)
+        });
+        let mut kept = scored;
         if let Some(m) = trace.diagnostic() { m.filtered(&kept); }
-        if opts.mmr_lambda < 1.0 && req.limit > 1 && kept.len() > 1 {
+        if diversify && kept.len() > 1 {
             kept.truncate(req.limit.max(40));
             let t = Instant::now();
             let missing = kept.iter().filter(|h| {
@@ -2617,6 +2615,24 @@ include_by_default = true
         let r = run(&cfg, idx, "现金流", 5);
         assert!(!r.hits.is_empty(), "notes={:?}", r.notes);
         assert_eq!(r.hits[0].path, "a.md");
+    }
+
+    #[test]
+    fn only_kept_hits_reserve_bodies_and_file_slots() {
+        // The path match ranks both chunks of needle.md above their copies.
+        // Its second chunk loses on file rules. The copy's first loses on
+        // content, so its second must still be eligible under both rules.
+        let body = format!("needle needle {}\nneedle {}", "x".repeat(240), "y".repeat(240));
+        let (idx, mut cfg) = build("mmr-copies", &[("needle.md", &body), ("copy.md", &body)]);
+        cfg.search.full_blood = false;
+        cfg.search.autocut_enabled = false;
+        for (adjacent, quota) in [(true, 0), (false, 1)] {
+            cfg.search.dedup_adjacent = adjacent;
+            cfg.search.max_per_path = quota;
+            let r = run(&cfg, idx.clone(), "needle", 2);
+            let kept: Vec<_> = r.hits.iter().map(|h| (h.path.as_str(), h.seq)).collect();
+            assert_eq!(kept, [("needle.md", 0), ("copy.md", 1)], "adjacent={adjacent}, quota={quota}");
+        }
     }
 
     #[test]

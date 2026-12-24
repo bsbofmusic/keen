@@ -30,65 +30,34 @@ impl Default for PruneOptions {
     }
 }
 
-/// Apply all four filters. Order matters and is fixed:
-///   1. relevance floor (cheap, drops garbage outright),
-///   2. adjacent collapse (removes near-duplicates before they distort MMR),
-///   3. per-document quota,
-///   4. MMR re-ordering over the survivors.
+/// Apply the score floor and file rules before MMR reorders the survivors.
 pub fn prune(mut hits: Vec<Hit>, limit: usize, opts: &PruneOptions) -> Vec<Hit> {
     hits.sort_by(|a, b| b.score.total_cmp(&a.score));
-    mmr(filter_hits(hits, opts), limit, opts.mmr_lambda, &HashMap::new())
+    filter_hits(&mut hits, opts, |_| true);
+    mmr(hits, limit, opts.mmr_lambda, &HashMap::new())
 }
 
-/// Apply cheap filters before the engine reads any additional bodies for MMR.
-pub(crate) fn filter_hits(mut kept: Vec<Hit>, opts: &PruneOptions) -> Vec<Hit> {
-    kept.retain(|h| h.score >= opts.min_score);
-
-    if opts.dedup_adjacent {
-        kept = collapse_adjacent(kept);
-    }
-
-    if opts.max_per_path > 0 {
-        kept = apply_quota(kept, opts.max_per_path);
-    }
-
-    kept
-}
-
-/// A path is only unique inside one collection (`index.md` exists in many), so
-/// "the same file" is the pair. Keyed on the path alone, two different notes in
-/// different collections shared one per-file quota and collapsed each other as
-/// "adjacent".
-fn same_file(a: &Hit, b: &Hit) -> bool {
-    a.path == b.path && a.collection == b.collection
-}
-
-fn file_key(h: &Hit) -> String {
-    format!("{}\u{0}{}", h.collection, h.path)
-}
-
-fn collapse_adjacent(hits: Vec<Hit>) -> Vec<Hit> {
-    let mut out: Vec<Hit> = Vec::with_capacity(hits.len());
-    for h in hits {
-        if !out.iter().any(|p| same_file(p, &h) && p.seq.abs_diff(h.seq) <= 1) {
-            out.push(h);
+/// Only a surviving hit can claim its body, file quota and sequence position.
+pub(crate) fn filter_hits(hits: &mut Vec<Hit>, opts: &PruneOptions, mut accept_body: impl FnMut(&Hit) -> bool) {
+    hits.retain(|h| h.score >= opts.min_score);
+    let mut files: HashMap<_, (usize, Vec<usize>)> = HashMap::new();
+    hits.retain(|h| {
+        if !opts.dedup_adjacent && opts.max_per_path == 0 {
+            return accept_body(h);
         }
-    }
-    out
-}
-
-fn apply_quota(hits: Vec<Hit>, cap: usize) -> Vec<Hit> {
-    let mut per: HashMap<String, usize> = HashMap::new();
-    let mut out = Vec::with_capacity(hits.len());
-    for h in hits {
-        let n = per.entry(file_key(&h)).or_insert(0);
-        if *n >= cap {
-            continue;
+        let (count, seqs) = files.entry((h.collection.clone(), h.path.clone())).or_default();
+        if (opts.max_per_path > 0 && *count >= opts.max_per_path)
+            || seqs.iter().any(|seq| seq.abs_diff(h.seq) <= 1)
+            || !accept_body(h)
+        {
+            return false;
         }
-        *n += 1;
-        out.push(h);
-    }
-    out
+        *count += 1;
+        if opts.dedup_adjacent {
+            seqs.push(h.seq);
+        }
+        true
+    });
 }
 
 fn trigrams(text: &str) -> HashSet<[char; 3]> {
