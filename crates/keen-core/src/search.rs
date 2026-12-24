@@ -2636,6 +2636,19 @@ include_by_default = true
     }
 
     #[test]
+    fn exact_copies_do_not_fill_the_mmr_window() {
+        let paths: Vec<_> = (0..45).map(|i| format!("copy{i}.md")).collect();
+        let mut docs: Vec<_> = paths.iter().map(|p| (p.as_str(), "needle needle needle")).collect();
+        docs.push(("distinct.md", "needle and a completely different topic"));
+        let (idx, mut cfg) = build("mmr-window", &docs);
+        cfg.search.autocut_min_keep = 3;
+        let r = run(&cfg, idx, "needle", 3);
+        assert_eq!(r.hits.len(), 2);
+        assert_eq!(r.hits[1].path, "distinct.md");
+        assert_eq!(r.hits[1].score_breakdown.as_ref().unwrap().keyword_rank, Some(46));
+    }
+
+    #[test]
     fn mmr_reads_the_survivors_after_a_long_document_hits_its_quota() {
         let long: String = (0..2000).map(|i| format!("needle needle needle needle {i} ")).collect();
         let (idx, mut cfg) = build("mmr-quota", &[
