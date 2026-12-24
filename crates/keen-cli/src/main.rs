@@ -227,8 +227,8 @@ struct SearchArgs {
     /// BM25F: no query embedding, no rerank call) [default: hybrid]
     #[arg(long, value_name = "hybrid|lexical", value_parser = parse_mode)]
     mode: Option<keen_core::switches::Mode>,
-    /// Force every wired-up mechanism on for this call, or restore the config's
-    /// master switch with `off`
+    /// Override full_blood for this call. `on` respects explicit reranker.enabled = false.
+    /// Use --rerank on to request reranking for this call.
     #[arg(long, value_name = "on|off", value_parser = parse_rerank)]
     full_blood: Option<bool>,
     /// Extra lexical hint (synonym, translation, spelling); repeatable, never split on commas
@@ -715,6 +715,10 @@ fn run_index(
                     )),
             );
         }
+        // Detached refreshes consume the log above, never a CLI report.
+        if args.background {
+            continue;
+        }
         let mut entry = json!({
             "collection": name,
             "db": db.display().to_string(),
@@ -805,7 +809,7 @@ fn cmd_search(args: SearchArgs) -> Result<()> {
     let limit = args.limit.unwrap_or(cfg.search.limit);
     let min_score = args.min_score.unwrap_or(cfg.search.min_score);
     let context_chunks = args.context_chunks.unwrap_or(cfg.search.context_chunks);
-    helpers::validate_search(&args.query, limit, context_chunks, min_score, &args.lex)?;
+    helpers::validate_search(limit, context_chunks, min_score, args.lex.len())?;
 
     let engine = Engine::with_config_path(&cfg, index_dir, config_path_of(&args.common));
     let resp = engine.search(&SearchRequest {
@@ -830,22 +834,11 @@ fn cmd_search(args: SearchArgs) -> Result<()> {
 
 fn cmd_get(args: GetArgs) -> Result<()> {
     let (cfg, index_dir) = load_config(&args.common)?;
-    let path = args.path.as_deref().filter(|p| !p.trim().is_empty());
-    let ids = distinct(args.ids);
-    if ids.is_empty() && path.is_none() {
-        bail!("either --ids or --path is required");
-    }
-    let ids = helpers::validate_get(ids, path, args.from_line, args.max_lines, args.max_bytes)?;
-    let v = helpers::get_windowed(
-        &cfg,
-        &index_dir,
-        ids,
-        path,
-        args.from_line,
-        args.max_lines,
-        args.max_bytes,
-        &distinct(args.collections),
+    let request = helpers::validate_get(
+        args.ids, args.path.as_deref(), args.from_line, args.max_lines, args.max_bytes,
+        "either --ids or --path is required",
     )?;
+    let v = request.fetch(&cfg, &index_dir, &distinct(args.collections))?;
     if args.max_bytes.is_some() {
         print_json_capped(&v);
     } else {
@@ -992,7 +985,8 @@ fn cmd_init(args: InitArgs) -> Result<()> {
         }
         if let Some((base_url, model, dims)) = &hybrid {
             let p = &cfg.provider;
-            if p.kind != "openai-compatible" || p.base_url != *base_url
+            // The embedder strips trailing slashes before appending its endpoint path.
+            if p.kind != "openai-compatible" || p.base_url.trim_end_matches('/') != base_url.trim_end_matches('/')
                 || p.model != *model || p.native_dims != *dims || p.api_key_file.as_deref() != key_file
             {
                 bail!("the supplied provider differs from {}; pass --force to replace the config", config_path.display());
@@ -1636,6 +1630,20 @@ mod offline_tests {
         for name in ["wiki", "empty"] {
             assert!(f.index_dir.join(format!("collections/{name}.sqlite")).exists(), "{name}");
         }
+    }
+
+    #[test]
+    fn background_index_logs_completion_without_collecting_cli_reports() {
+        let f = fixture("background-report", &[("a.md", "# Alpha\n\nOffline indexing works.\n")], false);
+        let Command::Index(args) = command(&f, "index", &["--background"]) else { unreachable!() };
+        let reports = run_index(args, &f.cfg, &f.index_dir, None).unwrap();
+        let log = std::fs::read_to_string(f.index_dir.join(keen_core::diaglog::LOG_FILE)).unwrap();
+        assert!(log.lines().any(|line| {
+            let event: Value = serde_json::from_str(line).unwrap();
+            event["event"] == "index_complete" && event["collection"] == "wiki"
+                && event["detail"].as_str().unwrap().contains("scanned=1 indexed=1")
+        }), "{log}");
+        assert!(reports.is_empty(), "detached refresh returned {reports:?}");
     }
 
     #[test]

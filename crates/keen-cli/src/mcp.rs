@@ -16,7 +16,7 @@ use clap::builder::{OsStringValueParser, TypedValueParser as _};
 use clap::error::ErrorKind;
 use clap::Parser;
 use keen_core::config::{default_config_path, default_index_dir, Config};
-use keen_core::search::{Engine, SearchRequest, MAX_LEX_HINTS};
+use keen_core::search::{Engine, SearchRequest, SearchTextTooLong, MAX_LEX_HINTS};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::model::{CallToolResult, JsonObject};
 use rmcp::handler::server::tool::schema_for_input;
@@ -244,7 +244,7 @@ struct SearchArgs {
     lex: Option<Vec<String>>,
     /// Retrieval mode: `hybrid` (default: BM25F + vector + rerank) or `lexical` (pure BM25F: no query embedding, no rerank).
     mode: Option<String>,
-    /// Per-call override of `[search].full_blood`. `true` turns on every wired mechanism; `false` lets individual sub-switches govern.
+    /// Override `[search].full_blood` for this call. `true` respects explicit `reranker.enabled = false`. Set `rerank = true` to request reranking for this call.
     full_blood: Option<bool>,
     /// Result view: `hits` (default, with snippets and neighbours) or `files` (lightweight per-file list deduplicated by collection and path, skipping snippet and neighbour hydration).
     view: Option<String>,
@@ -388,10 +388,9 @@ fn search(cfg: &Config, index_dir: &Path, config_path: &Path, a: SearchArgs) -> 
     if mode == keen_core::switches::Mode::Lexical && a.rerank == Some(true) {
         return Err(bad("mode `lexical` cannot be combined with rerank = true"));
     }
-    helpers::validate_search(&query, limit, context_chunks, min_score, &lex_hints)
-        .map_err(|e| bad(format!("{e:#}")))?;
-    let response = Engine::with_config_path(cfg, index_dir.to_path_buf(), config_path.to_path_buf())
-        .search(&SearchRequest {
+    helpers::validate_search(limit, context_chunks, min_score, lex_hints.len()).map_err(bad)?;
+    let engine = Engine::with_config_path(cfg, index_dir.to_path_buf(), config_path.to_path_buf());
+    let response = engine.search(&SearchRequest {
         query: &query,
         collections: collection_names([a.collections, a.collection]),
         limit,
@@ -405,16 +404,16 @@ fn search(cfg: &Config, index_dir: &Path, config_path: &Path, a: SearchArgs) -> 
         mode_explicit: a.mode.is_some(),
         view,
         full_blood: a.full_blood,
-    })?;
+    }).map_err(|e| if e.is::<SearchTextTooLong>() { bad(e) } else { e })?;
     Ok(serde_json::to_value(&response)?)
 }
 
 fn get(cfg: &Config, index_dir: &Path, a: GetArgs) -> Result<Value> {
-    let path = a.path.as_deref().filter(|p| !p.trim().is_empty());
-    let ids = helpers::validate_get(a.ids.unwrap_or_default(), path, a.from_line, a.max_lines, a.max_bytes)
-        .map_err(|e| bad(format!("{e:#}")))?;
-    let collections = collection_names([a.collections, a.collection]);
-    helpers::get_windowed(cfg, index_dir, ids, path, a.from_line, a.max_lines, a.max_bytes, &collections)
+    let request = helpers::validate_get(
+        a.ids.unwrap_or_default(), a.path.as_deref(), a.from_line, a.max_lines, a.max_bytes,
+        "either ids or path is required",
+    ).map_err(bad)?;
+    request.fetch(cfg, index_dir, &collection_names([a.collections, a.collection]))
 }
 
 /// Same payload as `keen status`: the CLI and the MCP tool are one report, so a
@@ -431,8 +430,9 @@ fn doctor(cfg: &Config, index_dir: &Path) -> Result<Value> {
 }
 
 fn metadata(cfg: &Config, index_dir: &Path, a: MetadataArgs) -> Result<Value> {
-    let collection = a.collection.filter(|c| !c.trim().is_empty()).ok_or_else(|| bad("collection is required"))?;
-    helpers::metadata(cfg, index_dir, &json!({ "collection": collection, "key": a.key }))
+    let collection = a.collection.as_deref().map(str::trim).filter(|c| !c.is_empty())
+        .ok_or_else(|| bad("collection is required"))?;
+    helpers::metadata(cfg, index_dir, collection, a.key.as_deref())
 }
 
 #[cfg(test)]

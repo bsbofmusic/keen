@@ -407,6 +407,8 @@ fn every_tool_succeeds_with_one_block_and_structured_content() {
     assert_eq!(meta["documents"], 4);
     let status_field = meta["fields"]["status"].as_array().unwrap();
     assert_eq!(status_field.len(), 2, "stable and draft: {meta}");
+    let only = payload(&c.call("keen_metadata", json!({ "collection": " wiki ", "key": "status" })));
+    assert_eq!(only["fields"], json!({ "status": status_field }));
 
     // `null` means "not given", as it always has.
     let r = c.call("keen_search", json!({ "query": "zebra", "limit": null, "rerank": null, "lex": null }));
@@ -473,6 +475,8 @@ fn invalid_arguments_are_tool_errors_not_empty_results() {
         ("keen_search", json!({ "query": "zebra", "lex": "a" }), "lex"),
         ("keen_search", json!({ "query": "zebra", "lex": ["a", 1] }), "lex"),
         ("keen_search", json!({ "query": "zebra", "lex": vec!["h"; 9] }), "at most 8 lex hints"),
+        ("keen_search", json!({ "query": "字".repeat(683) }), "query must be at most 2048 bytes, got 2049"),
+        ("keen_search", json!({ "query": "zebra", "lex": ["a", "词".repeat(171)] }), "lex hint 1 must be at most 512 bytes, got 513"),
         ("keen_search", json!({ "query": "zebra", "collections": 3 }), "collections"),
         ("keen_search", json!({ "query": "zebra", "collections": ["wiki", 3] }), "collections"),
         ("keen_search", json!({ "query": "zebra", "collection": {} }), "collection"),
@@ -490,10 +494,12 @@ fn invalid_arguments_are_tool_errors_not_empty_results() {
         ("keen_get", json!({ "ids": ["ck_1"], "from_line": 2 }), "path lookups only"),
         ("keen_get", json!({ "ids": ["ck_1"], "path": "long.md" }), "either ids or path, not both"),
         ("keen_get", json!({}), "either ids or path"),
+        ("keen_get", json!({ "ids": [" "], "path": " ", "collection": "nosuch" }), "either ids or path"),
         ("keen_metadata", json!({ "collection": 1 }), "collection"),
         ("keen_metadata", json!({ "collection": "wiki", "key": 1 }), "key"),
         ("keen_metadata", json!({}), "collection is required"),
         ("keen_metadata", json!({ "collection": "" }), "collection is required"),
+        ("keen_metadata", json!({ "collection": "  " }), "collection is required"),
     ];
     for (tool, args, want) in cases {
         let error = tool_error(&c.call(tool, args.clone()));
@@ -532,6 +538,7 @@ fn lookups_that_find_nothing_are_tool_errors() {
     ] {
         let error = tool_error(&c.call(tool, args.clone()));
         assert!(error.contains(want) && !error.is_empty(), "{tool} {args}: {error}");
+        assert!(!error.starts_with("invalid params: "), "{tool} {args}: {error}");
     }
 }
 

@@ -1,6 +1,6 @@
 //! Shared tool helpers used by both the CLI verbs and the MCP tools.
 //!
-//! Every range check lives here once, so `keen search --limit 0` and
+//! CLI and MCP share range checks, so `keen search --limit 0` and
 //! `keen_search {"limit": 0}` fail with the same reason instead of one surface
 //! clamping and the other erroring.
 
@@ -8,7 +8,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use keen_core::config::Config;
 use keen_core::model::CollectionStats;
 pub use keen_core::search::{MAX_CONTEXT_CHUNKS, MAX_LIMIT};
-use keen_core::search::{Engine, MAX_LEX_HINT_BYTES, MAX_LEX_HINTS, MAX_QUERY_BYTES};
+use keen_core::search::{Engine, MAX_LEX_HINTS};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -28,19 +28,14 @@ pub const PLACEHOLDER_DIMS: usize = 8;
 
 /// Range checks shared by `keen search` and the `keen_search` tool.
 ///
-/// The size caps come from `keen_core::search`, which enforces the same limits
-/// on its own entry point: one definition, so a CLI-only cap could never let a
-/// query through that the engine would have refused.
+/// The public tools cap raw hints. The engine checks text sizes and caps
+/// distinct hints after removing blanks, duplicates and the query itself.
 pub fn validate_search(
-    query: &str,
     limit: usize,
     context_chunks: usize,
     min_score: f32,
-    lex: &[String],
+    hint_count: usize,
 ) -> Result<()> {
-    if query.len() > MAX_QUERY_BYTES {
-        bail!("query must be at most {MAX_QUERY_BYTES} bytes, got {}", query.len());
-    }
     if !(1..=MAX_LIMIT).contains(&limit) {
         bail!("limit must be between 1 and {MAX_LIMIT}, got {limit}");
     }
@@ -50,13 +45,8 @@ pub fn validate_search(
     if !min_score.is_finite() || !(0.0..=1.0).contains(&min_score) {
         bail!("min_score must be between 0.0 and 1.0, got {min_score}");
     }
-    if lex.len() > MAX_LEX_HINTS {
-        bail!("at most {MAX_LEX_HINTS} lex hints are allowed, got {}", lex.len());
-    }
-    for (i, hint) in lex.iter().enumerate() {
-        if hint.len() > MAX_LEX_HINT_BYTES {
-            bail!("lex hint {i} must be at most {MAX_LEX_HINT_BYTES} bytes, got {}", hint.len());
-        }
+    if hint_count > MAX_LEX_HINTS {
+        bail!("at most {MAX_LEX_HINTS} lex hints are allowed, got {hint_count}");
     }
     Ok(())
 }
@@ -73,34 +63,37 @@ pub fn embed_budget(embed_all: bool, cli_limit: Option<usize>, config_limit: usi
     cli_limit.unwrap_or(config_limit)
 }
 
-/// Checks shared by `keen get` and the `keen_get` tool. Returns the ids
-/// deduplicated in first-seen order.
-pub fn validate_get(
+/// Only validated lookups can reach the index. CLI and MCP name missing flags differently.
+#[derive(Debug)]
+pub struct GetRequest<'a> {
     ids: Vec<String>,
-    path: Option<&str>,
+    path: Option<&'a str>,
     from_line: Option<usize>,
     max_lines: Option<usize>,
     max_bytes: Option<usize>,
-) -> Result<Vec<String>> {
-    let mut unique: Vec<String> = Vec::new();
-    for id in ids {
-        let id = id.trim();
-        if !id.is_empty() && !unique.iter().any(|u| u == id) {
-            unique.push(id.to_string());
-        }
+}
+
+pub fn validate_get<'a>(
+    ids: Vec<String>,
+    path: Option<&'a str>,
+    from_line: Option<usize>,
+    max_lines: Option<usize>,
+    max_bytes: Option<usize>,
+    missing_target: &'static str,
+) -> Result<GetRequest<'a>> {
+    let ids = crate::distinct(ids);
+    let path = path.filter(|p| !p.trim().is_empty());
+    if ids.is_empty() && path.is_none() {
+        bail!(missing_target);
     }
-    let has_path = path.is_some_and(|p| !p.trim().is_empty());
-    if unique.is_empty() && !has_path {
-        bail!("either ids or path is required");
-    }
-    if !unique.is_empty() && has_path {
+    if !ids.is_empty() && path.is_some() {
         bail!("pass either ids or path, not both");
     }
-    if !unique.is_empty() && (from_line.is_some() || max_lines.is_some()) {
+    if !ids.is_empty() && (from_line.is_some() || max_lines.is_some()) {
         bail!("from_line/max_lines apply to path lookups only");
     }
-    if unique.len() > MAX_GET_IDS {
-        bail!("at most {MAX_GET_IDS} distinct ids are allowed, got {}", unique.len());
+    if ids.len() > MAX_GET_IDS {
+        bail!("at most {MAX_GET_IDS} distinct ids are allowed, got {}", ids.len());
     }
     if from_line == Some(0) {
         bail!("from_line must be >= 1, got 0");
@@ -113,7 +106,7 @@ pub fn validate_get(
     if max_bytes == Some(0) {
         bail!("max_bytes must be >= 1, got 0");
     }
-    Ok(unique)
+    Ok(GetRequest { ids, path, from_line, max_lines, max_bytes })
 }
 
 /// Vector width to create a collection with.
@@ -553,8 +546,7 @@ fn window_response(
 }
 
 /// Fetch chunk text by ids or by path, optionally as an exact line window of
-/// the source file. One implementation, called from `keen get` and from the
-/// `keen_get` MCP tool. Callers run [`validate_get`] first.
+/// the source file. One implementation for `keen get` and `keen_get`.
 ///
 /// A window reads the file itself rather than slicing chunks: chunks overlap
 /// and their text is trimmed, so stitching them repeated lines and reported
@@ -567,40 +559,17 @@ fn window_response(
 /// Whenever this returns `Ok`, the hard invariant `json_bytes(&out) <= budget`
 /// holds; a response that cannot meet it is either truncated with a resume
 /// cursor or refused with a clear parameter error.
-#[allow(clippy::too_many_arguments)]
-pub fn get_windowed(
-    cfg: &Config,
-    index_dir: &Path,
-    ids: Vec<String>,
-    path: Option<&str>,
-    from_line: Option<usize>,
-    max_lines: Option<usize>,
-    max_bytes: Option<usize>,
-    collections: &[String],
-) -> Result<Value> {
-    let cs = selected(cfg, index_dir, collections)?;
-    get_bounded(index_dir, &cs, ids, path, from_line, max_lines, max_bytes)
-}
-
-/// Shared core: resolves the mode and validates once, so `get` (no byte cap)
-/// and `get_windowed` (with or without one) never diverge.
-fn get_bounded(
-    index_dir: &Path,
-    cs: &[&keen_core::config::Collection],
-    ids: Vec<String>,
-    path: Option<&str>,
-    from_line: Option<usize>,
-    max_lines: Option<usize>,
-    max_bytes: Option<usize>,
-) -> Result<Value> {
-    let ids = validate_get(ids, path, from_line, max_lines, max_bytes)?;
-    if let Some(p) = path {
-        if from_line.is_none() && max_lines.is_none() {
-            return get_by_path_chunks(index_dir, cs, p, max_bytes);
+impl GetRequest<'_> {
+    pub fn fetch(self, cfg: &Config, index_dir: &Path, collections: &[String]) -> Result<Value> {
+        let cs = selected(cfg, index_dir, collections)?;
+        match self.path {
+            None => get_by_ids(index_dir, &cs, &self.ids, self.max_bytes),
+            Some(p) if self.from_line.is_none() && self.max_lines.is_none() => {
+                get_by_path_chunks(index_dir, &cs, p, self.max_bytes)
+            }
+            Some(p) => get_by_window(index_dir, &cs, p, self.from_line, self.max_lines, self.max_bytes),
         }
-        return get_by_window(index_dir, cs, p, from_line, max_lines, max_bytes);
     }
-    get_by_ids(index_dir, cs, &ids, max_bytes)
 }
 
 /// Path A: chunk text by ids. Lookups walk the requested ids in order and, for
@@ -1062,29 +1031,10 @@ fn find_document<'c>(
     Err(anyhow!(msg))
 }
 
-/// Fetch indexed chunk text by ids or by path. Thin wrapper over the shared
-/// core kept for test parity checks against the uncapped behavior.
-#[cfg(test)]
-pub fn get(
-    cfg: &Config,
-    index_dir: &Path,
-    ids: Vec<String>,
-    path: Option<&str>,
-    collections: &[String],
-) -> Result<Value> {
-    let cs = selected(cfg, index_dir, collections)?;
-    get_bounded(index_dir, &cs, ids, path, None, None, None)
-}
-
 /// List frontmatter keys and their most common values in a collection.
 /// Counts are documents, not chunks: every chunk of a note carries the same
 /// `meta_json`, so counting rows made long notes look like many notes.
-pub fn metadata(cfg: &Config, index_dir: &Path, args: &Value) -> Result<Value> {
-    let name = args.get("collection").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
-    if name.is_empty() {
-        bail!("collection is required");
-    }
-    let only_key = args.get("key").and_then(|v| v.as_str());
+pub fn metadata(cfg: &Config, index_dir: &Path, name: &str, only_key: Option<&str>) -> Result<Value> {
     Engine::new(cfg, index_dir.to_path_buf()).resolve_collections(&[name.to_string()])?;
     let db = db_path(index_dir, name);
     if !db.exists() {
@@ -1244,6 +1194,22 @@ mod tests {
         v.iter().map(|x| x.to_string()).collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn get_windowed(
+        cfg: &Config, index_dir: &Path, ids: Vec<String>, path: Option<&str>,
+        from_line: Option<usize>, max_lines: Option<usize>, max_bytes: Option<usize>,
+        collections: &[String],
+    ) -> Result<Value> {
+        validate_get(ids, path, from_line, max_lines, max_bytes, "missing target")?
+            .fetch(cfg, index_dir, collections)
+    }
+
+    fn get(
+        cfg: &Config, index_dir: &Path, ids: Vec<String>, path: Option<&str>, collections: &[String],
+    ) -> Result<Value> {
+        get_windowed(cfg, index_dir, ids, path, None, None, None, collections)
+    }
+
     #[test]
     fn embed_budget_defaults_to_zero_and_respects_config_and_cli() {
         assert_eq!(embed_budget(false, None, 0), 0);
@@ -1256,8 +1222,8 @@ mod tests {
 
     #[test]
     fn search_ranges_are_enforced() {
-        assert!(validate_search("q", 1, 0, 0.0, &[]).is_ok());
-        assert!(validate_search("q", 50, 3, 1.0, &s(&["a"; 8])).is_ok());
+        assert!(validate_search(1, 0, 0.0, 0).is_ok());
+        assert!(validate_search(50, 3, 1.0, 8).is_ok());
         for (limit, ctx, min, lex, want) in [
             (0, 1, 0.0, 0, "limit"),
             (51, 1, 0.0, 0, "limit"),
@@ -1267,45 +1233,34 @@ mod tests {
             (10, 1, f32::NAN, 0, "min_score"),
             (10, 1, 0.0, 9, "lex"),
         ] {
-            let e = validate_search("q", limit, ctx, min, &vec!["x".to_string(); lex]).unwrap_err();
+            let e = validate_search(limit, ctx, min, lex).unwrap_err();
             assert!(format!("{e:#}").contains(want), "{want}: {e:#}");
         }
     }
 
     #[test]
-    fn oversized_queries_and_hints_are_refused() {
-        let long = "a".repeat(MAX_QUERY_BYTES + 1);
-        let e = validate_search(&long, 10, 1, 0.0, &[]).unwrap_err();
-        assert!(format!("{e:#}").contains("query must be at most"), "{e:#}");
-        assert!(validate_search(&"a".repeat(MAX_QUERY_BYTES), 10, 1, 0.0, &[]).is_ok());
-
-        let hint = "a".repeat(MAX_LEX_HINT_BYTES + 1);
-        let e = validate_search("q", 10, 1, 0.0, &[hint]).unwrap_err();
-        assert!(format!("{e:#}").contains("lex hint 0 must be at most"), "{e:#}");
-        assert!(validate_search("q", 10, 1, 0.0, &["a".repeat(MAX_LEX_HINT_BYTES)]).is_ok());
-    }
-
-    #[test]
     fn get_ranges_are_enforced() {
-        let ids = validate_get(s(&["a", "b", "a", " "]), None, None, None, None).unwrap();
-        assert_eq!(ids, s(&["a", "b"]));
+        let check = |ids, path, from, lines, bytes| validate_get(ids, path, from, lines, bytes, "missing target");
+        let req = check(s(&["a", "b", "a", " "]), None, None, None, None).unwrap();
+        assert_eq!(req.ids, s(&["a", "b"]));
         // 60 ids that collapse to 50 distinct ones are fine.
         let many: Vec<String> = (0..60).map(|i| format!("ck_{}", i % 50)).collect();
-        assert_eq!(validate_get(many, None, None, None, None).unwrap().len(), 50);
+        assert_eq!(check(many, None, None, None, None).unwrap().ids.len(), 50);
         let too_many: Vec<String> = (0..51).map(|i| format!("ck_{i}")).collect();
-        assert!(validate_get(too_many, None, None, None, None).is_err());
-        assert!(validate_get(vec![], Some("a.md"), Some(0), None, None).is_err());
-        assert!(validate_get(vec![], Some("a.md"), None, Some(0), None).is_err());
-        assert!(validate_get(vec![], Some("a.md"), None, Some(2001), None).is_err());
-        assert!(validate_get(vec![], Some("a.md"), Some(1), Some(2000), None).is_ok());
-        let e = validate_get(s(&["a"]), None, Some(1), None, None).unwrap_err();
+        assert!(check(too_many, None, None, None, None).is_err());
+        assert!(check(vec![], Some("a.md"), Some(0), None, None).is_err());
+        assert!(check(vec![], Some("a.md"), None, Some(0), None).is_err());
+        assert!(check(vec![], Some("a.md"), None, Some(2001), None).is_err());
+        assert!(check(vec![], Some("a.md"), Some(1), Some(2000), None).is_ok());
+        let e = check(s(&["a"]), None, Some(1), None, None).unwrap_err();
         assert!(format!("{e:#}").contains("path lookups only"));
-        assert!(validate_get(vec![], None, None, None, None).is_err());
-        assert!(validate_get(s(&["a"]), Some("a.md"), None, None, None).is_err());
+        assert!(check(vec![], None, None, None, None).is_err());
+        assert!(check(s(&["a"]), Some("a.md"), None, None, None).is_err());
         // `max_bytes = 0` is refused with a message that names the field.
-        let e = validate_get(s(&["a"]), None, None, None, Some(0)).unwrap_err();
+        let e = check(s(&["a"]), None, None, None, Some(0)).unwrap_err();
         assert!(format!("{e:#}").contains("max_bytes must be >= 1, got 0"), "{e:#}");
-        assert!(validate_get(s(&["a"]), None, None, None, Some(1)).is_ok());
+        assert!(check(s(&["a"]), None, None, None, Some(1)).is_ok());
+        assert!(check(vec![], Some("a.md"), None, None, Some(0)).is_err());
     }
 
     #[test]
@@ -1461,7 +1416,10 @@ mod tests {
             .unwrap();
         assert!(plain["chunks"].as_array().unwrap().len() > 1);
 
-        let v = get(&f.cfg, &f.index_dir, vec![id.clone(), id.clone(), "ck_nope".into()], None, &[]).unwrap();
+        // A blank path is absent. Trim and collapse ids before the distinct-id cap.
+        let mut ids = vec![format!(" {id} "); 51];
+        ids.extend([id, " ".into(), "ck_nope".into()]);
+        let v = get_windowed(&f.cfg, &f.index_dir, ids, Some("  "), None, None, None, &[]).unwrap();
         assert_eq!(v["chunks"].as_array().unwrap().len(), 1, "duplicates collapse: {v}");
         assert_eq!(v["missing"], 1);
         assert_eq!(v["missing_ids"], json!(["ck_nope"]));
@@ -1479,20 +1437,18 @@ mod tests {
             true,
         );
         index(&f);
-        let v = metadata(&f.cfg, &f.index_dir, &json!({ "collection": "wiki" })).unwrap();
+        let v = metadata(&f.cfg, &f.index_dir, "wiki", None).unwrap();
         assert_eq!(v["documents"], 2, "{v}");
         let tags = v["fields"]["tags"].as_array().unwrap();
         assert_eq!(tags[0], json!({ "value": "rust", "count": 2 }), "{v}");
         assert_eq!(v["fields"]["status"][0]["count"], 1, "{v}");
 
-        let only = metadata(&f.cfg, &f.index_dir, &json!({ "collection": "wiki", "key": "status" })).unwrap();
+        let only = metadata(&f.cfg, &f.index_dir, "wiki", Some("status")).unwrap();
         assert_eq!(only["fields"].as_object().unwrap().len(), 1);
 
-        let e = metadata(&f.cfg, &f.index_dir, &json!({})).unwrap_err();
-        assert!(format!("{e:#}").contains("collection is required"));
-        let e = metadata(&f.cfg, &f.index_dir, &json!({ "collection": "nosuch" })).unwrap_err();
+        let e = metadata(&f.cfg, &f.index_dir, "nosuch", None).unwrap_err();
         assert!(format!("{e:#}").contains("unknown collection `nosuch` (configured: wiki, empty)"), "{e:#}");
-        let e = metadata(&f.cfg, &f.index_dir, &json!({ "collection": "empty" })).unwrap_err();
+        let e = metadata(&f.cfg, &f.index_dir, "empty", None).unwrap_err();
         assert!(format!("{e:#}").contains("not built"), "{e:#}");
     }
 
@@ -1641,14 +1597,6 @@ mod tests {
             .unwrap();
         let rows = stmt.query_map([path], |r| r.get::<_, String>(0)).unwrap();
         rows.map(|r| r.unwrap()).collect()
-    }
-
-    #[test]
-    fn validate_get_rejects_zero_max_bytes() {
-        let e = validate_get(s(&["a"]), None, None, None, Some(0)).unwrap_err();
-        assert!(format!("{e:#}").contains("max_bytes must be >= 1, got 0"), "{e:#}");
-        assert!(validate_get(s(&["a"]), None, None, None, Some(1)).is_ok());
-        assert!(validate_get(vec![], Some("a.md"), None, None, Some(0)).is_err());
     }
 
     #[test]
@@ -1827,10 +1775,11 @@ mod tests {
         index(&f);
         let ids = chunk_ids(&f, "a.md");
 
-        // ids path: identical to the legacy `get`, and no cursor fields.
-        let legacy = get(&f.cfg, &f.index_dir, ids.clone(), None, &[]).unwrap();
-        let windowed = get_windowed(&f.cfg, &f.index_dir, ids, None, None, None, None, &[]).unwrap();
-        assert_eq!(legacy, windowed, "None budget must equal legacy get");
+        // No budget: all requested ids in order, and no cursor fields.
+        let windowed = get(&f.cfg, &f.index_dir, ids.clone(), None, &[]).unwrap();
+        let returned: Vec<_> = windowed["chunks"].as_array().unwrap().iter()
+            .map(|chunk| chunk["chunk_id"].as_str().unwrap()).collect();
+        assert_eq!(returned, ids);
         for key in ["truncated", "next_id", "remaining", "next_chunk_bytes"] {
             assert!(windowed.get(key).is_none(), "unexpected `{key}`: {windowed}");
         }

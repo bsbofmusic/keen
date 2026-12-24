@@ -156,6 +156,18 @@ pub const MAX_QUERY_BYTES: usize = 2048;
 /// each hint becomes its own BM25F sub-query.
 pub const MAX_LEX_HINT_BYTES: usize = 512;
 
+/// Lets callers classify a byte limit violation without rechecking the input.
+#[derive(Debug)]
+pub struct SearchTextTooLong(String);
+
+impl std::fmt::Display for SearchTextTooLong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SearchTextTooLong {}
+
 /// How many nearest neighbours to fetch when query operators require checking
 /// the original fields after KNN.
 const OPERATOR_KNN_K: usize = 400;
@@ -418,17 +430,17 @@ impl<'a> Engine<'a> {
 
         // Bound the input before any stage can spend work on it.
         if req.query.len() > MAX_QUERY_BYTES {
-            anyhow::bail!(
+            anyhow::bail!(SearchTextTooLong(format!(
                 "query must be at most {MAX_QUERY_BYTES} bytes, got {}",
                 req.query.len()
-            );
+            )));
         }
         for (i, hint) in req.lex_hints.iter().enumerate() {
             if hint.len() > MAX_LEX_HINT_BYTES {
-                anyhow::bail!(
+                anyhow::bail!(SearchTextTooLong(format!(
                     "lex hint {i} must be at most {MAX_LEX_HINT_BYTES} bytes, got {}",
                     hint.len()
-                );
+                )));
             }
         }
 
@@ -2407,6 +2419,9 @@ include_by_default = true
         assert_eq!(r.hits.first().map(|h| h.path.as_str()), Some("b.md"), "{:?}", r.notes);
         let bd = r.hits[0].score_breakdown.as_ref().unwrap();
         assert!(bd.keyword_rank.is_some(), "a hint hit is lexical evidence");
+        // Direct callers are limited by distinct hints, unlike the CLI and MCP.
+        r0.lex_hints = vec!["检索底座".into(); MAX_LEX_HINTS + 1];
+        assert_eq!(e.search(&r0).unwrap().hits[0].path, "b.md");
         r0.lex_hints = (0..=MAX_LEX_HINTS).map(|i| format!("词{i}")).collect();
         assert!(e.search(&r0).is_err(), "more than MAX_LEX_HINTS must be refused");
     }
