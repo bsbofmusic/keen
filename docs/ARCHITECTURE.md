@@ -2,7 +2,7 @@
 
 `keen` reads Markdown and keeps a derived SQLite index for each collection. The CLI and the five read-only MCP tools share the same Rust search engine. SQLite FTS5 weighted BM25 works offline. An embedding provider adds exact vector search through `sqlite-vec`. A reranker can score passages from either source.
 
-**Upgrading from v0.6.0 to v0.6.1.** Keep the same embedding profile and default `window` strategy. `FORMAT_REV` stays at `3`, and the FTS and link revisions are unchanged. The upgrade preserves `profile_hash`, `text_hash` and `chunk_id`. All existing vectors remain reusable. A normal `keen index` skips unchanged documents, including their stored line ranges. No migration or re-embedding is required. See the [changelog](../CHANGELOG.md) for release history.
+**Upgrading from v0.6.0 to v0.6.1.** Keep the same embedding profile and chunking strategy (`window` or `markdown`). `FORMAT_REV` stays at `3`, and the FTS and link revisions are unchanged. The upgrade preserves `profile_hash`, `text_hash` and `chunk_id`. A normal `keen index` skips unchanged documents, including their stored line ranges. No migration or re-embedding is required. See the [changelog](../CHANGELOG.md) for release history.
 
 ## Install
 
@@ -288,6 +288,7 @@ The stamp records a clean timestamp, `spawning`, `running` or `backoff`. A live 
 ## Measured numbers
 
 - **v0.6.1 document filtering.** On a 157,933-chunk reference collection, one metadata filter selected 9,122 chunks. Four alternating runs of the old and new SQL with the same query vector reduced median filtered KNN time from 1,618 to 201 ms (about 8×). All 80 row IDs and distances matched in order each time. This measures the filtered KNN step only.
+- **[v0.6.1 Linux assets](https://github.com/bsbofmusic/keen/releases/tag/v0.6.1).** Unpacked static binaries measured 17,066,432 bytes (16.28 MiB) on x86-64 and 14,096,856 bytes (13.44 MiB) on ARM64.
 - **[Historical benchmark, 2026-12-02](https://github.com/bsbofmusic/keen/blob/38c266eb6fe9cd334a181ffe12a17361dd4ba9b1/README.md#measured-production-benchmarks).** On a 2-vCPU host with 21,073 documents and 458,872 chunks, a single lexical query took 17 ms. Hybrid search with reranking measured 556 ms median over 16 queries at four-way concurrency. Reported peak RSS was 16.1 MB. These timings depend on the corpus, hardware and provider.
 - **[v0.6.0 Linux assets](https://github.com/bsbofmusic/keen/releases/tag/v0.6.0).** Unpacked static binaries measured 16,951,488 bytes on x86-64 and 14,014,680 bytes on ARM64.
 
@@ -322,11 +323,14 @@ Direct external dependencies from [Cargo.lock](../Cargo.lock) for v0.6.1, includ
 
 ### Upgrade and retirement criteria
 
-- **Packaging.** `sqlite-vec = "=0.1.9"` remains pinned. The `0.1.10-alpha.4` amalgamation references split C sources absent from the archive ([#387](https://github.com/asg017/sqlite-vec/issues/387)). Remove `scripts/musl-compat.h` and its forced include once a stable package builds on both musl targets without the BSD aliases ([#314](https://github.com/asg017/sqlite-vec/issues/314)).
-- **Exact scan.** Benchmark int8 SIMD on [x86 AVX2 #379](https://github.com/asg017/sqlite-vec/pull/379) and [ARM NEON #377](https://github.com/asg017/sqlite-vec/pull/377), [skipping blocks with no eligible rows #330](https://github.com/asg017/sqlite-vec/pull/330), [heap-based top-k #378](https://github.com/asg017/sqlite-vec/pull/378) and [runtime CPU dispatch #307](https://github.com/asg017/sqlite-vec/pull/307). Check [f64 accumulation #376](https://github.com/asg017/sqlite-vec/pull/376) for float32 cosine and normalization.
-- **Approximate search.** DiskANN and IVF can ignore `rowid IN` in the affected upstream builds. Track [#348](https://github.com/asg017/sqlite-vec/pull/348) and [#350](https://github.com/asg017/sqlite-vec/pull/350), plus distance constraints [#308](https://github.com/asg017/sqlite-vec/issues/308) and [#316](https://github.com/asg017/sqlite-vec/pull/316). Require filter correctness before evaluating recall, speed and migration cost against exact KNN.
-- **Markdown.** [text-splitter#1434](https://github.com/benbrandt/text-splitter/issues/1434) tracks folding inline `data:image` base64 while preserving offsets. Verify source offsets and content hashes before retiring any local folding. `window` remains the default.
-- **Release builds.** [cargo-dist 0.34.0 configuration](../dist-workspace.toml) disables automatic includes and explicitly packages root `LICENSE`, `README.md` and `CHANGELOG.md` for all five targets. Drop the `actions/checkout = "v7"` override when the selected version includes the [generator update #2508](https://github.com/axodotdev/cargo-dist/pull/2508).
-- **Rust minimum.** Once the minimum reaches 1.91, use [`str::floor_char_boundary`](https://doc.rust-lang.org/std/primitive.str.html#method.floor_char_boundary) to replace `diaglog::floor_char_slice`.
+See the [Keen roadmap](../README.md#keen-roadmap), [upstream candidates](../README.md#upstream-candidates) and [local workarounds](../README.md#when-to-remove-local-code) for current decisions. Use v0.6.1 as the baseline.
+
+| Change under evaluation | Hold constant | Compare before deciding |
+| --- | --- | --- |
+| Ranking, expansion or reranking | Same notes, filters and labelled queries. Group identifiers, paraphrases, mixed scripts and unanswerable queries separately. | Measure first-hit rank (MRR), order of relevant results (nDCG), false positives, model calls and latency. For one-hop links, check the query plan on a fresh database without `idx_links_src`. |
+| Exact vector scan | Same vectors, distance metric, filter and K. Test unfiltered, sparse, dense and empty selections. Include ties and a case where all global top K rows fail the filter. | Compare eligible IDs, distance values and ordering with exact filtered KNN. Investigate numerical changes separately. Time both the vector step and the whole query. |
+| Approximate or quantized search | Use exact KNN on the eligible rows as the reference. Include inserts, edits and deletes. | Reject out-of-filter rows first. Measure how many exact neighbours survive, latency, disk use, index build time and recovery after an interrupted update. |
+| Tokenizer, chunker or embedding inputs | Keep the original index available. Use a separate `KEEN_INDEX_DIR` for any incompatible experiment. | Distinguish an FTS rebuild from re-embedding. Compare source lines, `text_hash`, `chunk_id`, vector reuse and the cost of changed inputs. A new embedding recipe needs its own compatibility check before reuse. |
+| Build and packaging | Start with the [cargo-dist configuration](../dist-workspace.toml) and remove one workaround at a time. | Build the five release targets. Check static linkage on both musl targets, offline search, and root `LICENSE`, `README.md` and `CHANGELOG.md` in every archive. |
 
 See the [MIT + NO CLAUDE License (MITNC-1.0)](../LICENSE) for redistribution terms and exclusions.
