@@ -1,10 +1,7 @@
 //! Resolution of every behavioural switch into its *effective* value.
 //!
-//! There are three inputs and one output. The inputs are the config file's
-//! individual switches, the `full_blood` master switch, and the per-call
-//! `--mode`. The output is one struct that the engine reads instead of reading
-//! `cfg.search.*` directly — because a switch with two readers is a switch with
-//! two meanings eventually.
+//! The engine and its report share one resolution of the config, `full_blood`
+//! and the per-call `--mode` and `--rerank` options.
 //!
 //! The rules, in order:
 //!
@@ -61,7 +58,7 @@ pub struct SwitchState {
     pub configured: bool,
     /// The value the engine will use for this request.
     pub effective: bool,
-    /// `true` when `full_blood` (or `--mode`) changed the answer.
+    /// Whether the effective value differs from the configured value.
     pub overridden: bool,
     /// `false` when the mechanism is switched on but cannot run: no provider, no
     /// key, no reranker endpoint. `effective` is `false` in that case, and the
@@ -225,8 +222,36 @@ impl Switches {
         }
     }
 
-    /// Switches that `full_blood` turned on against the config's wishes. Reported
-    /// once per run so "I turned that off" has an auditable answer.
+    /// An explicit request supersedes automatic reranking and the margin shortcut.
+    pub(crate) fn apply_request(&mut self, rerank: Option<bool>, notes: &mut Vec<String>) {
+        let mut overridden = self.overridden_names();
+        let mut unavailable = self.unavailable_names();
+        if let Some(enabled) = rerank {
+            if !enabled && self.rerank { notes.push("rerank_disabled_by_request".into()); }
+            for state in &mut self.states {
+                let (switch, requested) = match state.name {
+                    "rerank" => (&mut self.rerank, enabled && self.mode != Mode::Lexical),
+                    "margin_bypass" => (&mut self.margin_bypass, false),
+                    _ => continue,
+                };
+                // Only the remaining automatic choices belong to full_blood.
+                overridden.retain(|&name| name != state.name);
+                unavailable.retain(|&name| name != state.name);
+                if requested && !state.available { unavailable.push(state.name); }
+                *switch = requested && state.available;
+                state.effective = *switch;
+                state.overridden = state.effective != state.configured;
+            }
+        }
+        if !overridden.is_empty() {
+            notes.push(format!("full_blood_override:{}", overridden.join(",")));
+        }
+        if !unavailable.is_empty() {
+            notes.push(format!("unavailable:{}", unavailable.join(",")));
+        }
+    }
+
+    /// Switches turned on despite a configured or default off value.
     pub fn overridden_names(&self) -> Vec<&'static str> {
         self.states
             .iter()
@@ -394,6 +419,17 @@ model = "r"
         let r = sw.states.iter().find(|s| s.name == "rerank").unwrap();
         assert!(r.configured && !r.available);
         assert!(sw.unavailable_names().contains(&"rerank"));
+    }
+
+    #[test]
+    fn requested_rerank_without_an_endpoint_preserves_other_override_notes() {
+        let c = cfg("[search]\nmmr = false");
+        let mut sw = Switches::resolve(&c, None, Mode::Hybrid);
+        let mut notes = Vec::new();
+        sw.apply_request(Some(true), &mut notes);
+        let r = sw.states.iter().find(|s| s.name == "rerank").unwrap();
+        assert!(!r.available && !r.effective && !sw.rerank && !sw.margin_bypass);
+        assert_eq!(notes, ["full_blood_override:mmr", "unavailable:rerank"]);
     }
 
     #[test]

@@ -177,7 +177,7 @@ pub(crate) struct Trace {
 }
 
 impl Trace {
-    fn new(req: &MissRequest<'_>) -> Self {
+    pub(crate) fn new(req: &MissRequest<'_>) -> Self {
         Self {
             query: req.query.to_string(),
             target: req.target_path.to_string(),
@@ -638,12 +638,15 @@ include_by_default = true
     fn miss_uses_the_reranked_score_for_a_single_direct_hit_with_a_floor() {
         let (root, idx, vault) = build("single-floor");
         let (url, calls) = rerank_stub();
-        let cfg = config(&vault, &format!(
+        let mut cfg = config(&vault, &format!(
             "[search]\nmin_score = 0.2\n[reranker]\nenabled = true\nbase_url = '{url}'\nmodel = 'mock'"
         ));
         let r = miss(&cfg, &idx, "a.md", Some("status == 'stable'")).unwrap();
         assert!(r.found && stage(&r, "relevance_floor").survived, "{r:#?}");
         assert_eq!(stage(&r, "relevance_floor").score, stage(&r, "final").score);
+        cfg.search.min_score = 0.0;
+        let skipped = miss(&cfg, &idx, "a.md", Some("status == 'stable'")).unwrap();
+        assert!(skipped.notes.iter().any(|n| n == "rerank_skipped:single_candidate"));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         let _ = fs::remove_dir_all(root);
     }

@@ -510,7 +510,7 @@ impl<'a> Engine<'a> {
             && req.mode == crate::switches::Mode::Hybrid
             && req.rerank != Some(true)
             && fuse::is_strict_exact_query(&ops);
-        let sw = if fast_path_exact {
+        let mut sw = if fast_path_exact {
             crate::switches::Switches::resolve_for(
                 self.cfg,
                 req.full_blood,
@@ -520,18 +520,11 @@ impl<'a> Engine<'a> {
         } else {
             base_sw.clone()
         };
+        sw.apply_request(req.rerank, &mut trace.notes);
         trace.routing.full_blood = sw.full_blood;
         trace.routing.mode = sw.mode.as_str().to_string();
         if req.explain {
             trace.routing.switches = Some(sw.states.clone());
-        }
-        let overridden = sw.overridden_names();
-        if !overridden.is_empty() {
-            trace.notes.push(format!("full_blood_override:{}", overridden.join(",")));
-        }
-        let unavailable = sw.unavailable_names();
-        if !unavailable.is_empty() {
-            trace.notes.push(format!("unavailable:{}", unavailable.join(",")));
         }
         if !ops.is_plain() {
             trace.notes.push(format!(
@@ -1139,10 +1132,17 @@ impl<'a> Engine<'a> {
         live_probe: bool,
         trace: &mut SearchTrace,
     ) -> Result<Option<f32>> {
-        if !req.rerank.unwrap_or(prep.sw.rerank) {
-            if prep.sw.rerank { trace.notes.push("rerank_disabled_by_request".into()); }
+        if !prep.sw.rerank {
             return Ok(None);
         }
+        let mut skip = |reason: String| {
+            if trace.miss.is_some() {
+                trace.notes.push(format!("rerank_skipped:{reason}"));
+            }
+            trace.routing.rerank_skipped = true;
+            trace.routing.rerank_skip_reason = Some(reason);
+            Ok(None)
+        };
         let gate = recalled.verify_vector_only;
         let optional = !live_probe && req.rerank != Some(true);
         if optional && scored.first().is_some_and(|h| {
@@ -1154,10 +1154,8 @@ impl<'a> Engine<'a> {
             } else if scored.len() >= 2 {
                 fuse::margin_bypass(&[scored[0].score, scored[1].score], prep.sw.margin_bypass, mb.margin, mb.floor)
             } else { None };
-            if reason.is_some() {
-                trace.routing.rerank_skipped = true;
-                trace.routing.rerank_skip_reason = reason;
-                return Ok(None);
+            if let Some(reason) = reason {
+                return skip(reason);
             }
         }
         let Some(client) = crate::provider::RerankerClient::from_config_forced(self.cfg, true)? else {
@@ -1165,9 +1163,7 @@ impl<'a> Engine<'a> {
         };
         let cap = client.timeout().min(Duration::from_secs(self.cfg.provider.query_timeout_secs.max(1)));
         let Some(timeout) = rerank_timeout_budget(trace.started.elapsed(), SOFT_RERANK_WALL, cap, optional) else {
-            trace.routing.rerank_skipped = true;
-            trace.routing.rerank_skip_reason = Some("soft_budget_exhausted".into());
-            return Ok(None);
+            return skip("soft_budget_exhausted".into());
         };
 
         let capacity = if gate {
@@ -5720,6 +5716,27 @@ path = {}
         let reason = &report.stages.last().unwrap().detail;
         assert!(reason.contains("duplicate") && !reason.contains("filled"), "{reason}");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn miss_keeps_the_rerank_skip_reason_when_the_soft_budget_expires() {
+        let (root, cfg, calls) = verification_fixture("miss-rerank-budget");
+        let engine = Engine::new(&cfg, root.join("state"));
+        let req = SearchRequest { rerank: None, explain: false, ..request("paraphrase", &["wiki"], 10) };
+        let mut miss = crate::miss::Trace::new(&crate::miss::MissRequest {
+            query: req.query, target_path: "0.md", collections: req.collections.clone(), filter: None,
+        });
+        let mut trace = SearchTrace::new(Some(&mut miss));
+        let PrepareOutcome::Ready(prep) = engine.prepare_search(&req, None, false, &mut trace).unwrap() else { panic!() };
+        let mut recalled = engine.recall_candidates(&prep, false, &mut trace).unwrap();
+        let mut hits = engine.fuse_and_score(&recalled, &prep, &mut trace).unwrap();
+        trace.started -= SOFT_RERANK_WALL;
+        engine.maybe_rerank(&req, &prep, &mut recalled, &mut hits, false, &mut trace).unwrap();
+        assert_eq!(calls[1].load(Ordering::SeqCst), 0);
+        assert_eq!(trace.routing.rerank_skip_reason.as_deref(), Some("soft_budget_exhausted"));
+        assert!(trace.notes.iter().any(|n| n == "rerank_skipped:soft_budget_exhausted"), "{:?}", trace.notes);
+        drop(recalled);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

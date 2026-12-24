@@ -796,11 +796,20 @@ template = "Instruct: X\nQuery: {q}"
             let hits = engine.search(&req).unwrap().hits;
             assert_eq!(calls.load(Ordering::Relaxed) - before, expected, "{setting}");
             assert_eq!(hits[0].score_breakdown.as_ref().unwrap().rerank_applied, expected == 1);
-            if expected == 0 {
-                req.rerank = Some(true);
-                engine.search(&req).unwrap();
-                assert_eq!(calls.load(Ordering::Relaxed) - before, 1);
-                req.rerank = None;
+            let requested = expected == 0;
+            req.rerank = Some(requested);
+            let result = engine.search(&req).unwrap();
+            assert_eq!(calls.load(Ordering::Relaxed) - before, 1, "{setting}");
+            let switches = result.routing.unwrap().switches.unwrap();
+            let rerank = switches.iter().find(|s| s.name == "rerank").unwrap();
+            assert!(rerank.available && rerank.configured == cfg.reranker.enabled);
+            assert_eq!(rerank.effective, requested, "{setting}");
+            assert_eq!(rerank.overridden, requested != cfg.reranker.enabled);
+            assert!(!switches.iter().find(|s| s.name == "margin_bypass").unwrap().effective);
+            assert_eq!(result.notes.iter().any(|n| n == "rerank_disabled_by_request"), !requested);
+            assert!(!result.notes.iter().any(|n| n.starts_with("full_blood_override:")), "{:?}", result.notes);
+            req.rerank = None;
+            if requested {
                 engine.smoke_search(&req).unwrap();
                 engine.search(&req).unwrap();
                 assert_eq!(calls.load(Ordering::Relaxed) - before, 1);
