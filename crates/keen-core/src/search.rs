@@ -633,7 +633,6 @@ impl<'a> Engine<'a> {
             None
         };
 
-        let mut cache_hit = false;
         // The cache is optional: a cache that cannot be opened costs one provider
         // round trip per query, and is named instead of silently ignored.
         let cache = if prep.sw.query_cache && any_selected_embed {
@@ -651,23 +650,8 @@ impl<'a> Engine<'a> {
             None
         };
 
-        // The cache stores native vectors. A vector usable in one collection
-        // may have an unusable prefix in another, so check this request's
-        // collection dimensions on both the read and the write path.
-        let fits_collections = |v: &[f32]| {
-            prep.names.iter()
-                .filter_map(|name| self.cfg.collection(name))
-                .filter(|c| c.embed && self.cfg.validate_embedding_dims(c).is_ok())
-                .all(|collection| vector::validate_embedding_prefix(v, self.cfg.dims_for(collection)).is_ok())
-        };
-        let mut cache_key: Option<String> = None;
-        let mut query_vec: Option<Vec<f32>> = None;
-        let mut need_embed = false;
-        if let Some(e) = &embedder {
-            // The key carries the *effective* instruction state, so toggling
-            // `provider.query_instruction.enabled` cannot serve a vector that
-            // was produced under the other setting.
-            let ck = crate::qcache::key(
+        let cache_entry = cache.as_ref().zip(embedder.as_ref()).map(|(cache, e)| {
+            let key = crate::qcache::key(
                 e.provider_id(),
                 &e.endpoint(),
                 e.model_id(),
@@ -675,20 +659,9 @@ impl<'a> Engine<'a> {
                 e.instruction_template(),
                 &prep.clean_query,
             );
-            let cached = cache.as_ref()
-                .and_then(|c| c.get(&ck, e.native_dims()))
-                .filter(|v| fits_collections(v));
-            match cached {
-                Some(v) => {
-                    cache_hit = true;
-                    query_vec = Some(v);
-                }
-                None => {
-                    need_embed = true;
-                    cache_key = Some(ck);
-                }
-            }
-        }
+            (cache, key, e.native_dims())
+        });
+        let cached = cache_entry.as_ref().and_then(|(c, key, dims)| c.get(key, *dims));
 
         let tok_opts = crate::tokenize::TokenizeOptions {
             identifier_split: prep.sw.identifier_split,
@@ -725,19 +698,21 @@ impl<'a> Engine<'a> {
 
         // The first usable vector slot starts the one query request. Reuse
         // the slot's read-only probe so even a cold miss opens each DB once.
-        let fetch = embedder.as_ref().filter(|_| need_embed).map(|e| move || {
+        // Only a participating collection can invalidate a cached prefix.
+        let needs_query = |dims| cached.as_ref().is_none_or(|v| vector::validate_embedding_prefix(v, dims).is_err());
+        let fetch = embedder.as_ref().map(|e| move || {
             let start = Instant::now();
             let result = e.embed_query(&prep.clean_query);
             (Some(result), start.elapsed())
         });
         let (embed_result, embed_elapsed, bm25_elapsed) =
-            if parallel && (need_embed || granted_helpers > 0) {
+            if parallel && (fetch.is_some() || granted_helpers > 0) {
                 std::thread::scope(|sc| {
                     let worker = std::sync::OnceLock::new();
                     let t_lex = Instant::now();
                     run_work_stealing(&work_order, granted_helpers, |idx| {
-                        self.run_phase1_slot(idx, &phase_ctx, &slots, || {
-                            if let Some(fetch) = fetch {
+                        self.run_phase1_slot(idx, &phase_ctx, &slots, |dims| {
+                            if let Some(fetch) = fetch.filter(|_| needs_query(dims)) {
                                 worker.get_or_init(|| sc.spawn(fetch));
                             }
                         });
@@ -752,23 +727,29 @@ impl<'a> Engine<'a> {
                     (embed_result, embed_elapsed, bm25_elapsed)
                 })
             } else {
-                let mut usable = false;
+                let mut need_embed = false;
                 let t_lex = Instant::now();
                 for idx in 0..prep.names.len() {
-                    self.run_phase1_slot(idx, &phase_ctx, &slots, || usable = true);
+                    self.run_phase1_slot(idx, &phase_ctx, &slots, |dims| need_embed |= needs_query(dims));
                 }
                 let bm25_elapsed = t_lex.elapsed();
-                let (embed_result, embed_elapsed) = fetch.filter(|_| usable).map(|f| f()).unwrap_or_default();
+                let (embed_result, embed_elapsed) = fetch.filter(|_| need_embed).map(|f| f()).unwrap_or_default();
                 (embed_result, embed_elapsed, bm25_elapsed)
             };
 
         let mut embed_err_note: Option<String> = None;
+        let mut query_vec = cached.filter(|_| embed_result.is_none());
+        let cache_hit = query_vec.is_some();
         if let Some(res) = embed_result {
             match res {
                 Ok(v) => {
-                    let usable_cache = cache.as_ref().filter(|_| fits_collections(&v));
-                    if let (Some(c), Some(e), Some(ck)) = (usable_cache, &embedder, &cache_key) {
-                        let _ = c.put(ck, e.native_dims(), &v);
+                    if let Some((c, key, dims)) = cache_entry {
+                        if slots.iter().all(|s| {
+                            let slot = s.lock().unwrap_or_else(|e| e.into_inner());
+                            !slot.has_vectors || vector::validate_embedding_prefix(&v, slot.dims).is_ok()
+                        }) {
+                            let _ = c.put(&key, dims, &v);
+                        }
                     }
                     query_vec = Some(v);
                 }
@@ -892,7 +873,7 @@ impl<'a> Engine<'a> {
         // ranking found nothing". Collapse to pure BM25 and say so, instead of
         // advertising an alpha the run never used.
         let intent_alpha = prep.intent.weight();
-        if query_vec.is_some() {
+        if query_vec.is_some() || (embedder.is_some() && !any_has_vectors) {
             if any_vector_evidence {
                 alpha = intent_alpha;
             } else {
@@ -959,7 +940,7 @@ impl<'a> Engine<'a> {
         let ctx = PhaseCtx { ops: &positive, ..ctx };
         for (idx, name) in ctx.names.iter().enumerate() {
             if !miss.homes.contains(name) { continue; }
-            self.run_phase1_slot(idx, &ctx, slots, || {});
+            self.run_phase1_slot(idx, &ctx, slots, |_| {});
             if query_vec.is_some() { self.run_phase2_slot(idx, &ctx, query_vec, slots); }
             let slot = slots[idx].lock().unwrap_or_else(|e| e.into_inner());
             let Some(conn) = &slot.conn else { continue };
@@ -1563,7 +1544,7 @@ impl<'a> Engine<'a> {
         idx: usize,
         ctx: &PhaseCtx<'_>,
         slots: &[Mutex<CollectionSlot>],
-        on_vectors: impl FnOnce(),
+        on_vectors: impl FnOnce(usize),
     ) {
         let name = &ctx.names[idx];
         let Some(collection) = self.cfg.collection(name) else {
@@ -1616,7 +1597,7 @@ impl<'a> Engine<'a> {
             }
         }
         let has_vectors = stored_vectors && profile_ok;
-        if has_vectors { on_vectors(); }
+        if has_vectors { on_vectors(dims); }
         slot.has_vectors = has_vectors;
         slot.vectorless = !has_vectors;
         slot.dims = dims;
@@ -1855,15 +1836,13 @@ impl<'a> Engine<'a> {
         Ok(removed)
     }
 
-    /// Whether a background refresh currently holds this collection's sync
-    /// lock. Opening the sidecar read-write without creating it keeps an orphan
-    /// with no refresh history untouched.
+    /// Only a missing sidecar or a successful lock proves the index is idle.
     fn refresh_owns(&self, collection: &str) -> bool {
         let path = crate::autosync::lock_path(&self.index_dir, collection);
-        let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open(&path) else {
-            return false;
-        };
-        matches!(crate::autosync::try_lock(&file), Err(std::fs::TryLockError::WouldBlock))
+        match std::fs::OpenOptions::new().read(true).write(true).open(path) {
+            Ok(file) => crate::autosync::try_lock(&file).is_err(),
+            Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+        }
     }
 
     /// Per-collection statistics, for `keen status`.
@@ -1876,8 +1855,9 @@ impl<'a> Engine<'a> {
                 error,
                 ..Default::default()
             };
+            let invalid_dims = self.cfg.validate_embedding_dims(c).err().map(|e| e.to_string());
             if !db.exists() {
-                return unavailable(None);
+                return unavailable(invalid_dims);
             }
             let mut stats = match schema::open_ro(&db)
                 .and_then(|conn| crate::writer::collection_stats(&conn, &c.name))
@@ -1885,7 +1865,7 @@ impl<'a> Engine<'a> {
                 Ok(stats) => stats,
                 Err(err) => return unavailable(Some(format!("unreadable: {err:#}"))),
             };
-            stats.error = self.cfg.validate_embedding_dims(c).err().map(|e| e.to_string());
+            stats.error = invalid_dims;
             let p = &self.cfg.provider;
             stats.profile_mismatch = c.embed && self.cfg.vectors_enabled() && !stats.profile_hash.is_empty()
                 && stats.profile_hash != schema::profile_hash(&p.kind, &p.model, self.cfg.dims_for(c), &c.quantization);
@@ -3393,8 +3373,14 @@ include_by_default = true
         // An invalid width in a cannot make b pay to repeat this query.
         let idx = engine.index_dir;
         cfg.collections[0].mrl_dimensions = Some(16);
-        let mixed = Engine::new(&cfg, idx).search(&req("cashflow")).unwrap();
+        let mixed = Engine::new(&cfg, idx.clone()).search(&req("cashflow")).unwrap();
         assert!(mixed.routing.unwrap().cache_hit);
+        cfg.provider.native_dims = 0;
+        cfg.collections[1].mrl_dimensions = Some(8);
+        cfg.collections[0].name = "unbuilt".into();
+        let engine = Engine::new(&cfg, idx);
+        assert!(!engine.search(&req("fresh query")).unwrap().routing.unwrap().cache_hit);
+        assert!(engine.search(&req("fresh query")).unwrap().routing.unwrap().cache_hit);
     }
 
     #[test]
@@ -3847,6 +3833,12 @@ groups = [["K8s", "Kubernetes"]]"#,
         let holder = fs::OpenOptions::new().read(true).write(true).open(&lock).unwrap();
         crate::autosync::try_lock(&holder).unwrap();
         assert!(e.prune_orphans().unwrap().is_empty());
+        let original = lock.metadata().unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&lock, readonly).unwrap();
+        assert!(e.prune_orphans().unwrap().is_empty(), "a read-only lock can still be held");
+        fs::set_permissions(&lock, original).unwrap();
         assert!(orphan.exists() && lock.exists());
         assert_eq!(e.orphan_indexes().unwrap()[0].name, "wiki");
         drop(holder);

@@ -502,7 +502,11 @@ fn run_index(
 
     // `all` is a keyword, not a collection name; keep it spelled the same way
     // on every verb even though `search` has no use for it.
+    let use_defaults = args.collections.is_empty();
     let requested = distinct(args.collections);
+    if !use_defaults && requested.is_empty() {
+        bail!("--collection must name at least one collection");
+    }
     if !args.paths.is_empty() {
         if requested.is_empty() {
             bail!("--path requires an explicit single --collection <name>");
@@ -584,8 +588,8 @@ fn run_index(
     for (c, db, held, embedder) in ready {
         let name = &c.name;
         let dims = match cfg.dims_for(c) {
-            0 => helpers::PLACEHOLDER_DIMS, // offline or embed = false
-            dims => dims,
+            d @ 1..=keen_core::schema::MAX_STORAGE_DIMS => d,
+            _ => helpers::PLACEHOLDER_DIMS, // offline or embed = false
         };
         let plan = IndexPlan {
             vault_root: std::path::Path::new(&c.path),
@@ -733,7 +737,7 @@ fn print_index_result(mut output: Value, reports: Vec<Value>) -> Result<()> {
     output["ok"] = json!(errors == 0);
     output["partial"] = json!(errors > 0);
     output["errors"] = json!(errors);
-    output["reports"] = json!(reports);
+    output["reports"] = Value::Array(reports);
     print_json(&output);
     match errors {
         0 => Ok(()),

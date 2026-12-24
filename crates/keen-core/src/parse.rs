@@ -865,13 +865,7 @@ mod tests {
             0,
             0,
         );
-        let f = &d.frontmatter;
-        // Same construction as the writer's `meta_json`.
-        let meta = serde_json::json!({
-            "tags": f.tags, "status": f.status, "confidence": f.confidence,
-            "source_type": f.source_type, "date": f.date, "updated": f.updated,
-            "valid_from": f.valid_from, "valid_until": f.valid_until, "extra": f.extra,
-        });
+        let meta = serde_json::to_value(&d.frontmatter).unwrap();
         assert_eq!(
             meta,
             serde_json::json!({

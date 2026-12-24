@@ -325,33 +325,20 @@ pub fn validate_target_file(
         bail!("path `{rel}` is excluded by exclude_prefixes of collection `{collection}`");
     }
     let excludes = exclude_matcher(root, &opts.exclude_globs)?;
-    // A walk also applies directory rules to each parent below the root.
-    if !excludes.is_empty() && abs.ancestors().take_while(|p| *p != root)
-        .any(|p| excludes.matched(p, p != abs).is_ignore())
-    {
-        bail!("path `{rel}` is excluded by exclude_globs of collection `{collection}`");
-    }
-    if opts.respect_ignore {
-        let target_abs = abs.to_path_buf();
-        let root_buf = root.to_path_buf();
-        let mut builder = base_walk(root, true, excludes);
-        builder.filter_entry(move |e| {
-            let p = e.path();
-            p == root_buf
-                || p == target_abs
-                || (e.file_type().is_some_and(|t| t.is_dir())
-                    && target_abs.starts_with(p)
-                    && !is_skip_dir_name(e.file_name()))
-        });
-        let found = builder
-            .build()
-            .flatten()
-            .any(|e| e.path() == abs && e.file_type().is_some_and(|t| t.is_file()));
-        if !found {
-            bail!(
-                "path `{rel}` is excluded by ignore rules (.gitignore/.ignore/.keenignore) in collection `{collection}`"
-            );
-        }
+    // The same builder checks every ancestor without listing its siblings.
+    // As in a full walk, malformed ignore lines don't cancel valid rules.
+    let (matched, _warnings) = base_walk(root, opts.respect_ignore, excludes.clone())
+        .build_matchers()[0].matched_with_errors(abs.strip_prefix(root)?, false);
+    if matched.is_ignore() {
+        // IncrementalMatch omits the reason. Only diagnose rejected paths.
+        let rule = if !excludes.is_empty() && abs.ancestors().take_while(|p| *p != root)
+            .any(|p| excludes.matched(p, p != abs).is_ignore())
+        {
+            "exclude_globs"
+        } else {
+            "ignore rules (.gitignore/.ignore/.keenignore)"
+        };
+        bail!("path `{rel}` is excluded by {rule} in collection `{collection}`");
     }
     if opts.latest_release_only {
         if let Some((base, version)) = release_parts(rel) {
@@ -861,6 +848,45 @@ mod tests {
             };
             let error = validate_target_file(&root, &root.join(rel), rel, &opts, "wiki").unwrap_err();
             assert!(error.to_string().contains("exclude_globs"), "{error}");
+        }
+    }
+
+    #[test]
+    fn targeted_ignore_rules_match_the_full_walk() {
+        let root = tree("target-ignore", &[
+            (".gitignore", "/vault/\n"),
+            ("vault/.gitignore", "git.md\n/reopen.md\n/closed/\n"),
+            ("vault/.ignore", "{bad\nignore.md\n!reopen.md\nrestore.md\n"),
+            ("vault/.keenignore", "keen.md\n!restore.md\n!closed/x.md\n!omit.tmp.md\n"),
+            ("vault/sub/.gitignore", "/child.md\n"),
+            ("vault/sub/.keenignore", "!git.md\n"),
+        ]).join("vault");
+        // Expected membership with local ignore files enabled, then disabled.
+        let cases = [
+            ("git.md", false, true), ("closed/x.md", false, true), ("ignore.md", false, true),
+            ("keen.md", false, true), ("reopen.md", true, true), ("restore.md", true, true),
+            ("sub/git.md", true, true), ("sub/child.md", false, true), ("sub/deep/child.md", true, true),
+            (".hidden/.note.MD", true, true), ("omit.tmp.md", false, false),
+            ("private/deep/a.md", false, false), ("sub/private/a.md", true, true),
+        ];
+        for (rel, _, _) in cases {
+            let abs = root.join(rel);
+            fs::create_dir_all(abs.parent().unwrap()).unwrap();
+            fs::write(abs, "doc").unwrap();
+        }
+        for respect_ignore in [true, false] {
+            let opts = ScanOptions {
+                respect_ignore,
+                exclude_globs: vec!["/private/".into(), "*.tmp.md".into()],
+                ..Default::default()
+            };
+            let files = scan(&root, &opts);
+            for (rel, enabled, disabled) in cases {
+                let expected = if respect_ignore { enabled } else { disabled };
+                assert_eq!(files.iter().any(|f| f.rel == rel), expected, "walk: {rel}");
+                let result = validate_target_file(&root, &root.join(rel), rel, &opts, "wiki");
+                assert_eq!(result.is_ok(), expected, "target: {rel} {result:?}");
+            }
         }
     }
 

@@ -58,11 +58,8 @@ fn shared_agent() -> &'static ureq::Agent {
 
 /// Turn a ureq error into the same message shape the rest of the engine uses.
 ///
-/// ureq 3.6's default `http_status_as_error = true` turns every non-2xx status
-/// into `Err(ureq::Error::StatusCode(code))`, so a 4xx/5xx never reaches us as a
-/// response body to read — only the status code survives. That is fine here:
-/// callers treat a failed call as a degradation note rather than a fatal error,
-/// and the retry decision in [`is_retryable_status`] only needs the code.
+/// ureq reports 4xx/5xx via `Error::StatusCode`. The retry decision in
+/// [`is_retryable_status`] needs only that code.
 fn http_error(err: &ureq::Error, stage: &str) -> anyhow::Error {
     match err {
         ureq::Error::StatusCode(code) => anyhow!("{stage} HTTP {code}"),

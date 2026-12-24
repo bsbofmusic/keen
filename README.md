@@ -34,7 +34,7 @@ All 758 repository tests passed on v0.6.2. On Linux we also tried 216 switch com
 | An unrelated SQLite backup sits beside the indexes | `keen prune` lists only recognizable orphan indexes and disabled query caches. Unidentified files stay in place. |
 | A note awaiting embedding becomes unreadable | The last readable copy stays searchable. Its old text is excluded from embedding and the send limit until a successful retry. |
 | Keywords still work after a model change breaks semantic search | `doctor` and `keen_doctor` report degraded recall. Search skips query embedding when no selected collection has usable vectors. |
-| A collection requests 16 dimensions from a model configured to return 8 | Keen catches impossible truncation before creating the index or paying for a request. |
+| A collection requests 16 dimensions from an 8-dimensional model | Keen checks the selected width against the known native width and the 8,192-dimension storage limit before creating the index or paying for a request. |
 | You change chunking for one file or interrupt a collection-wide switch | The next full pass checks chunking again so a partial conversion cannot masquerade as a complete one. |
 | The last collection in a batch has a typo or a missing directory | Manual indexing checks all selected names and roots before writing. Background refresh can still update healthy collections independently. |
 | A keyword-only collection shares a config with hybrid collections | Indexing an `embed = false` collection alone needs no embedding credentials and reports zero pending vectors. |
@@ -43,19 +43,21 @@ All 758 repository tests passed on v0.6.2. On Linux we also tried 216 switch com
 <details>
 <summary>Retrieval results, seven remaining limits and upstream work</summary>
 
-**Check the passage before relying on a high score.** In an eight-note offline test on v0.6.2, the right note ranked first for all 12 answerable questions. Three of four unanswerable questions still returned notes. A separate [bilingual test](docs/SEMANTIC-CHECK.md) ran 1,536 searches across 12 model and storage combinations. With default int8 storage and the BGE reranker, E5 and BGE embeddings each put the right note first on 20 of 32 answerable queries and returned a passage on 7 of 96 unanswerable ones. A seven-kilogram weight limit scored 0.9907 for a question about bag dimensions. Verify numbers, units and conditions in the source. These small fixtures target failure cases and cannot predict accuracy on your notes.
+**Check the passage before relying on a high score.** In an eight-note offline test on v0.6.2, the right note ranked first for all 12 answerable questions. Three of four unanswerable questions still returned notes. Quoting those three queries cleared all three false positives.
+
+We reused the [bilingual questions](docs/SEMANTIC-CHECK.md) in a separate v0.6.2 run. Each of the 128 questions ran with two embedding models (multilingual E5 small and BGE small zh v1.5), two storage types (int8 and f32) and three policies (default verification, verification off, or BGE reranker base). Across these 1,536 searches, the int8 runs with the reranker put the right note first on 20/32 answerable queries for each model. Both returned a passage on 7/96 unanswerable ones. A seven-kilogram weight limit scored 0.9907 for a question about bag dimensions. Verify numbers, units and conditions in the source. These small fixtures cannot predict accuracy on your notes.
 
 | Remaining limit | Practical workaround |
 | :--- | :--- |
 | Raw YAML values named `title`, `path` or `tag` can differ from the built-in fields | Filter on the actual title, relative file path and `tags` list. Notes with only YAML have no chunks and may be absent from metadata counts. |
 | Custom numbers compare as text | `seats > 9` can miss `12`. Use equality or compare numbers after retrieval. |
 | Bare words like `path`, `heading` and `src` can match index labels | Quote the words, then read the matching lines. |
-| A trailing missing ID can push a tight byte budget over the limit | Retry with `next_chunk_bytes` to leave room for a resume cursor. |
+| A missing ID at the end can cause early truncation even if the complete response would fit | Retry with `next_chunk_bytes` to leave room for a resume cursor. |
 | Moving text and leaving a redirect can cost an extra embedding | Index the new location before changing the old note to improve reuse. |
 | The scanner can skip ordinary `releases/` subdirectories or equal-size edits preserving the exact timestamp | Disable `latest_release_only` for ordinary folders. Use `--force` on known edits, allowing for re-embedding costs. |
 | A killed first `init` can leave an index of uncertain ownership | Inspect the files and retry with a different collection name or index directory. |
 
-Keen controls indexing and when to call a model. For vector math, tokenization and Markdown parsing, prefer [upstream implementations](#upstream-candidates) once a stable release passes compatibility, retrieval and cost checks.
+**Upstream review.** Single-file updates use the [incremental matcher in `ignore`](https://docs.rs/ignore/0.4.35/ignore/struct.WalkBuilder.html#method.build_matchers). `rusqlite` handles extension registration and schema column checks. Two overlaps still affect compatibility. SQLite already splits `_` and `-`, so removing repeated terms can change existing FTS rankings. Removing the extra normalization before sqlite-vec quantization can change stored bytes near a rounding boundary. Both require [comparison on existing indexes](#when-to-remove-local-code) before changing the defaults.
 
 </details>
 

@@ -1277,6 +1277,8 @@ fn index_preflights_the_whole_selection_before_writing_or_spending() {
     let sb = stub_sandbox("preflight", &stub);
     let cfg = std::fs::read_to_string(&sb.config).unwrap();
     for (selection, extra, bad) in [
+        ("", "", "collection"),
+        (" , ", "", "collection"),
         ("wiki,typo", "", "typo"),
         ("all,typo", "", "typo"),
         ("all", "path = 'missing'", "second"),
@@ -1295,11 +1297,54 @@ fn index_preflights_the_whole_selection_before_writing_or_spending() {
 }
 
 #[test]
+fn storage_limit_applies_to_the_selected_prefix_before_starting_a_batch() {
+    let stub = Stub::start();
+    let sb = stub_sandbox("vec-width", &stub);
+    let cfg = std::fs::read_to_string(&sb.config).unwrap().replace("native_dims = 8", "native_dims = 16384");
+    let cfg = format!("{cfg}mrl_dimensions=8192\n[[collections]]\nname='second'\npath='vault'\n");
+    std::fs::write(&sb.config, format!("{cfg}mrl_dimensions=8193\n")).unwrap();
+    let args = ["--collections", "all", "--no-embed"];
+    let error = sb.verb("index", &args).assert_code(1).error();
+    assert!(error.contains("second") && error.contains("8192"), "{error}");
+    assert!(!sb.index_dir.join("collections/wiki.sqlite").exists());
+    std::fs::write(&sb.config, format!("{cfg}embed=false\n")).unwrap();
+    let output = sb.verb("index", &args);
+    let batch = output.assert_code(0).json();
+    assert_eq!(batch["reports"].as_array().unwrap().len(), 2);
+    assert_eq!(batch["reports"][1]["pending_chunks"], 0);
+    assert_eq!(stub.embedded(), 0);
+}
+
+#[test]
+fn lexical_edits_keep_moved_vectors_in_the_original_encoding() {
+    let stub = Stub::start();
+    let section = |i| format!("# Week {i}\n\n{}\n\n", format!("第 {i} 周记录现金流的变化。 ").repeat(14));
+    let body: String = (1..=8).map(section).collect();
+    let sb = Sandbox::with_stub("move-disabled", &[("notes.md", &body)], &stub.url);
+    let cfg = std::fs::read_to_string(&sb.config).unwrap();
+    let original = format!("{cfg}chunking='markdown'\nmrl_dimensions=4\nquantization='f32'\n");
+    std::fs::write(&sb.config, &original).unwrap();
+    let n = sb.index(&[])["embedded"].as_u64().unwrap();
+    assert!(n >= 4);
+    let disabled = format!("{cfg}chunking='markdown'\nembed=false\n").replace("stub-embed", "other");
+    std::fs::write(&sb.config, disabled).unwrap();
+    std::fs::write(sb.root.join("vault/notes.md"), section(0) + &body).unwrap();
+    let report = sb.index(&[]);
+    assert_eq!(report["chunks_reused"], n, "{report}");
+    assert_eq!(stub.embedded(), n as usize);
+    std::fs::write(&sb.config, original).unwrap();
+    assert_eq!(sb.index(&["--embed-limit", "1"])["embedded"], 1);
+    assert_eq!(stub.embedded(), n as usize + 1);
+}
+
+#[test]
 fn index_rejects_impossible_mrl_without_pinning_a_bad_profile() {
     let stub = Stub::start();
     let sb = stub_sandbox("mrl", &stub);
     let cfg = std::fs::read_to_string(&sb.config).unwrap();
     std::fs::write(&sb.config, format!("{cfg}mrl_dimensions = 16\n")).unwrap();
+    let health = sb.verb("doctor", &[]).json();
+    assert!(health.to_string().contains("mrl_dimensions"), "{health}");
     for flags in [&[][..], &["--no-embed"]] {
         let out = sb.verb("index", flags);
         let error = out.assert_code(1).error();

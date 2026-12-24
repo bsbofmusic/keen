@@ -303,8 +303,8 @@ pub fn doctor_verdict(checks: Vec<Value>, smoke: Option<Value>) -> (Value, usize
         "status": status,
         "failed": failed,
         "degraded": degraded,
-        "checks": checks,
     });
+    payload["checks"] = Value::Array(checks);
     if let Some(s) = smoke {
         payload["smoke"] = s;
     }
@@ -1072,15 +1072,12 @@ pub fn metadata(cfg: &Config, index_dir: &Path, name: &str, only_key: Option<&st
         let mut top: Vec<(String, usize)> = vals.into_iter().collect();
         top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         top.truncate(20);
-        out.insert(
-            k,
-            json!(top
-                .into_iter()
-                .map(|(v, n)| json!({ "value": v, "count": n }))
-                .collect::<Vec<_>>()),
-        );
+        out.insert(k, Value::Array(top.into_iter()
+            .map(|(v, n)| json!({ "value": v, "count": n })).collect()));
     }
-    Ok(json!({ "ok": true, "collection": name, "documents": documents, "fields": out }))
+    let mut payload = json!({ "ok": true, "collection": name, "documents": documents });
+    payload["fields"] = Value::Object(out);
+    Ok(payload)
 }
 
 /// Test fixtures shared by the CLI and MCP tests: a temp vault, an offline

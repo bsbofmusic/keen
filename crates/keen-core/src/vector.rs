@@ -181,7 +181,7 @@ pub fn write_embeddings(
 /// page; and a correlated point lookup into `vec` instead of
 /// `NOT IN (SELECT rowid FROM vec)`, which materialised every vector rowid of the
 /// collection on each call.
-pub const MISSING_VECTORS_SQL: &str = "SELECT c.id, c.chunk_id, c.text, COALESCE(v.vhash, c.text_hash)
+pub const MISSING_VECTORS_SQL: &str = "SELECT c.id, c.chunk_id, c.text, COALESCE(v.vhash, c.text_hash), c.path
          FROM chunks c
          LEFT JOIN vectors v ON v.chunk_id = c.chunk_id
          WHERE c.id > ?1
@@ -231,6 +231,13 @@ impl<'a> MissingVectors<'a> {
         let sql = format!("SELECT COUNT(*) FROM ({})", self.sql);
         let count: i64 = conn.query_row(&sql, self.params(0, -1), |r| r.get(0))?;
         Ok(usize::try_from(count)?)
+    }
+
+    pub(crate) fn pending_paths(&self, conn: &Connection) -> Result<Vec<String>> {
+        let sql = format!("SELECT DISTINCT path FROM ({})", self.sql);
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(self.params(0, -1), |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub(crate) fn page(

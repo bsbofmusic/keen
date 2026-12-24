@@ -199,6 +199,8 @@ pub(crate) struct Prescan {
 struct IndexFormat {
     changed: bool,
     vector_prefix: String,
+    // Pausing model requests still permits local copies in the stored encoding.
+    reuse: Option<(usize, String)>,
 }
 
 /// A file's size and mtime. Missing nanoseconds require a content check.
@@ -233,10 +235,7 @@ pub(crate) fn load_failed_docs(conn: &Connection) -> HashSet<String> {
         .collect()
 }
 
-/// Read a regular document and its metadata from the same file descriptor.
-/// The size cap also applies if the file grows after the metadata check.
-pub fn read_doc_bounded(path: &Path, max_bytes: u64) -> Result<(String, FileStamp)> {
-    use std::io::Read;
+fn open_doc(path: &Path) -> Result<(File, std::fs::Metadata)> {
     let mut options = std::fs::File::options();
     options.read(true);
     #[cfg(unix)]
@@ -251,6 +250,14 @@ pub fn read_doc_bounded(path: &Path, max_bytes: u64) -> Result<(String, FileStam
     if !meta.is_file() {
         anyhow::bail!("not a regular file");
     }
+    Ok((file, meta))
+}
+
+/// Read a regular document and its metadata from the same file descriptor.
+/// The size cap also applies if the file grows after the metadata check.
+pub fn read_doc_bounded(path: &Path, max_bytes: u64) -> Result<(String, FileStamp)> {
+    use std::io::Read;
+    let (file, meta) = open_doc(path)?;
     let mut stamp = FileStamp::from_metadata(&meta);
     if meta.len() > max_bytes {
         anyhow::bail!("{} bytes exceeds the {} byte limit; not indexed", meta.len(), max_bytes);
@@ -274,15 +281,10 @@ fn prepare_db(plan: &IndexPlan<'_>) -> Result<(Connection, IndexFormat)> {
         || stored_strategy.as_deref().unwrap_or(crate::chunk::Strategy::Window.as_str())
             != plan.chunk.strategy.as_str();
 
-    let vector_prefix = prepare_profile(&conn, plan)?;
+    let format = prepare_profile(&conn, plan, format_changed)?;
     // Old rows keep their epoch seconds for recency and acquire the subsecond
     // stamp on the first content check. Only the writer reads the new column.
-    let has_subsec: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('docs') WHERE name = 'mtime_subsec_ns')",
-        [],
-        |r| r.get(0),
-    )?;
-    if !has_subsec {
+    if !conn.column_exists(Some("main"), "docs", "mtime_subsec_ns")? {
         conn.execute("ALTER TABLE docs ADD COLUMN mtime_subsec_ns INTEGER", [])?;
     }
     // An empty index has no legacy targets to extract. Mark it before the
@@ -298,10 +300,15 @@ fn prepare_db(plan: &IndexPlan<'_>) -> Result<(Connection, IndexFormat)> {
     if format_changed {
         conn.execute("DELETE FROM meta WHERE k = 'format_rev'", [])?;
     }
-    Ok((conn, IndexFormat { changed: format_changed, vector_prefix }))
+    Ok((conn, format))
 }
 
-fn prepare_profile(conn: &Connection, plan: &IndexPlan<'_>) -> Result<String> {
+fn prepare_profile(conn: &Connection, plan: &IndexPlan<'_>, changed: bool) -> Result<IndexFormat> {
+    let format = |provider: &str, model: &str, dims, quant: &str| IndexFormat {
+        changed,
+        vector_prefix: vector_prefix(provider, model, dims),
+        reuse: (provider != "none" && !model.is_empty()).then(|| (dims, quant.to_owned())),
+    };
     let existing = get_meta(conn, "profile_hash");
     if plan.provider_id == "disabled" {
         anyhow::ensure!(plan.embed.is_none(), "embedding disabled for collection `{}`", plan.collection);
@@ -309,7 +316,7 @@ fn prepare_profile(conn: &Connection, plan: &IndexPlan<'_>) -> Result<String> {
         // New lexical chunks must use that same key when embedding resumes.
         if existing.is_some() {
             let read = |key| get_meta(conn, key).with_context(|| format!("missing profile field {key}"));
-            return Ok(vector_prefix(&read("provider")?, &read("model")?, read("dims")?.parse()?));
+            return Ok(format(&read("provider")?, &read("model")?, read("dims")?.parse()?, &read("quant")?));
         }
     }
     let provider = plan.profile_provider();
@@ -340,7 +347,7 @@ fn prepare_profile(conn: &Connection, plan: &IndexPlan<'_>) -> Result<String> {
         upsert_meta(&tx, k, v)?;
     }
     tx.commit()?;
-    Ok(vector_prefix(provider, plan.model_id, plan.dims))
+    Ok(format(provider, plan.model_id, plan.dims, plan.quant))
 }
 
 fn publish_format(conn: &Connection, chunk: ChunkOptions) -> Result<()> {
@@ -511,6 +518,7 @@ pub fn index_paths(
     let fresh_db = format.changed
         && conn.query_row("SELECT NOT EXISTS(SELECT 1 FROM docs)", [], |r| r.get::<_, bool>(0))?;
     let mut failed_set = load_failed_docs(&conn);
+    let mut unchecked = Vec::new();
 
     for (rel, abs) in &targets {
         report.scanned += 1;
@@ -540,6 +548,9 @@ pub fn index_paths(
         if !force && !must_retry {
             if let Some((_, known_stamp)) = &known {
                 if stamp.matches(*known_stamp) && !format.changed {
+                    if plan.embed.is_some() {
+                        unchecked.push(rel);
+                    }
                     report.unchanged += 1;
                     continue;
                 }
@@ -595,6 +606,14 @@ pub fn index_paths(
         }
     }
 
+    if !unchecked.is_empty() {
+        let paths = serde_json::to_string(&unchecked)?;
+        for rel in MissingVectors::only(&paths).pending_paths(&conn)? {
+            if !pending_readable(&root_canon, &rel, &mut report) {
+                failed_set.insert(rel);
+            }
+        }
+    }
     let failed_json = serde_json::to_string(&failed_set)?;
     upsert_meta(&conn, FAILED_DOCS_META, &failed_json)?;
 
@@ -898,6 +917,7 @@ fn run_prescan_plan(
     };
 
     for (rel, why) in &prescan.stat_errors {
+        prescan.known.remove(rel);
         report.errors += 1;
         report.first_error.get_or_insert(format!("{rel}: {why}"));
         report.failed_paths.push((rel.clone(), why.clone()));
@@ -907,6 +927,8 @@ fn run_prescan_plan(
 
     // Verify same-size mtime changes last so a stamp storm cannot delay edits.
     for f in prescan.priority_docs.iter().chain(&prescan.mtime_only_docs) {
+        // Leave only stamp-skipped documents in the map for the embedding check.
+        let known_entry = prescan.known.remove(&f.rel);
         if f.size as u64 > MAX_DOC_BYTES {
             report.errors += 1;
             let why = format!("{} bytes exceeds the {} byte limit; not indexed", f.size, MAX_DOC_BYTES);
@@ -914,7 +936,6 @@ fn run_prescan_plan(
             report.failed_paths.push((f.rel.clone(), why));
             continue;
         }
-        let known_entry = prescan.known.get(&f.rel);
         let must_retry = prescan.remaining_retry.contains(&f.rel);
         let (raw, stamp) = match read_doc_bounded(&f.abs, MAX_DOC_BYTES) {
             Ok(v) => v,
@@ -928,7 +949,7 @@ fn run_prescan_plan(
         };
 
         let doc_hash = doc_hash_of(&raw);
-        if let Some((known_hash, _)) = known_entry {
+        if let Some((known_hash, _)) = &known_entry {
             if !must_retry && !prescan.format.changed && *known_hash == doc_hash {
                 mtime_batch.push((f.rel.clone(), stamp));
                 report.unchanged += 1;
@@ -969,6 +990,17 @@ fn run_prescan_plan(
         report.removed += 1;
     }
 
+    let estimate = if plan.embed.is_some() { pending_estimate(conn)? } else { 0 };
+    let check_limit = plan.embed.as_ref().is_some_and(|pass| pass.max_pending > 0)
+        && (estimate > 0 || !report.failed_paths.is_empty());
+    if prescan.unchanged > 0 && (estimate > 0 || check_limit) {
+        for rel in MissingVectors::excluding("[]").pending_paths(conn)? {
+            if prescan.known.contains_key(&rel) {
+                pending_readable(plan.vault_root, &rel, &mut report);
+            }
+        }
+    }
+
     // Remember which documents failed, so the next pass retries them instead of
     // trusting their `(mtime, size)` / `doc_hash` shortcuts.
     let failed_names: Vec<_> = report.failed_paths.iter().map(|(p, _)| p).collect();
@@ -977,8 +1009,7 @@ fn run_prescan_plan(
 
     if let Some(pass) = &plan.embed {
         let missing = MissingVectors::excluding(&failed_json);
-        let estimate = pending_estimate(conn)?;
-        let (waiting, chars) = if pass.max_pending > 0 && (estimate > 0 || !failed_names.is_empty()) {
+        let (waiting, chars) = if check_limit {
             missing.totals(conn)?
         } else {
             (estimate, 0)
@@ -1190,9 +1221,9 @@ fn write_document(
     } else {
         // Stash the vectors of the chunks about to be deleted so moved chunks
         // keep their embeddings without re-calling the provider.
-        if plan.embed_enabled() {
+        if let Some((dims, quant)) = &format.reuse {
             for (cid, _) in &removed_cids {
-                if let Some((h, blob)) = crate::vector::stored_for_chunk(&tx, cid, plan.dims, plan.quant)? {
+                if let Some((h, blob)) = crate::vector::stored_for_chunk(&tx, cid, *dims, quant)? {
                     own_vectors.insert(h, blob);
                 }
             }
@@ -1204,18 +1235,8 @@ fn write_document(
 
     let fields = FtsFields { path: &doc.path, title: doc.title.as_deref(), metadata: &doc.frontmatter,
         tags: doc.frontmatter.tags.join(" ") };
-    let meta_json = serde_json::json!({
-        "tags": doc.frontmatter.tags,
-        "status": doc.frontmatter.status,
-        "confidence": doc.frontmatter.confidence,
-        "source_type": doc.frontmatter.source_type,
-        "date": doc.frontmatter.date,
-        "updated": doc.frontmatter.updated,
-        "valid_from": doc.frontmatter.valid_from,
-        "valid_until": doc.frontmatter.valid_until,
-        "extra": doc.frontmatter.extra,
-    })
-    .to_string();
+    // Go through Value to keep the stored key order stable on old indexes.
+    let meta_json = serde_json::to_value(&doc.frontmatter)?.to_string();
 
     for chunk in chunks.iter() {
         written += 1;
@@ -1273,13 +1294,13 @@ fn write_document(
             params![rowid, chunk.chunk_id, vhash],
         )?;
 
-        if !force && plan.embed_enabled() {
+        if let Some((dims, quant)) = format.reuse.as_ref().filter(|_| !force) {
             // Look up identical content by hash, then check the stash of this
             // document's removed chunks. Without either, leave the map pending.
-            let existing = crate::vector::find_reusable(&tx, &vhash, plan.dims, plan.quant)
+            let existing = crate::vector::find_reusable(&tx, &vhash, *dims, quant)
                 .context("look up a reusable vector")?;
             if let Some(blob) = existing.as_ref().or_else(|| own_vectors.get(&vhash)) {
-                crate::vector::store_blob(&tx, rowid, blob, plan.quant)
+                crate::vector::store_blob(&tx, rowid, blob, quant)
                     .with_context(|| format!("copy vector for chunk {}", chunk.chunk_id))?;
                 reused += 1;
             }
@@ -1309,6 +1330,20 @@ impl IndexPlan<'_> {
             provider => provider,
         }
     }
+}
+
+/// Permission changes do not affect (mtime, size). Before budgeting a deferred
+/// embedding, check that we can still open its source without reading it again.
+fn pending_readable(root: &Path, rel: &str, report: &mut IndexReport) -> bool {
+    if let Err(err) = open_doc(&root.join(rel)) {
+        let why = format!("{err:#}");
+        report.first_error.get_or_insert(format!("{rel}: {why}"));
+        report.failed_paths.push((rel.to_owned(), why));
+        report.errors += 1;
+        report.unchanged -= 1;
+        return false;
+    }
+    true
 }
 
 /// Cheap backlog estimate. Orphaned `vec` rows can hide missing embeddings,
@@ -3812,6 +3847,67 @@ mod background_refresh_tests {
     fn failed_backlog_is_excluded_from_targeted_dispatch_and_budget() {
         failed_backlog(None, 1);
         failed_backlog(None, 0);
+    }
+
+    #[cfg(unix)]
+    fn check_unreadable_backlog(mode: Option<IndexMode>, limit: usize) {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("keen-w-chmod-{mode:?}-{}", std::process::id()));
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        let db = root.join("c.sqlite");
+        let (url, log) = start_stub();
+        let embedder = mock_embedder(&url);
+        let mut plan = legacy_blob_plan(&vault, &db, &embedder);
+        let mut pass = plan.embed.take().unwrap();
+        let bad = vault.join("bad.md");
+        fs::write(&bad, "private text").unwrap();
+        fs::write(vault.join("ok.md"), "healthy text").unwrap();
+        assert_eq!(index_collection(&plan, IndexMode::Manual).unwrap().pending_chunks, 2);
+        let perms = fs::metadata(&bad).unwrap().permissions();
+        fs::set_permissions(&bad, fs::Permissions::from_mode(0)).unwrap();
+        if File::open(&bad).is_ok() { // Root can bypass permission bits.
+            fs::remove_dir_all(root).unwrap();
+            return;
+        }
+        pass.max_pending = limit;
+        plan.embed = Some(pass);
+        let r = match mode {
+            Some(mode) => index_collection(&plan, mode),
+            None => index_paths(&plan, &["bad.md".into(), "ok.md".into()], false),
+        }.unwrap();
+        fs::set_permissions(&bad, perms).unwrap();
+        assert_eq!(*log.lock().unwrap(), ["healthy text"], "{r:?}");
+        assert_eq!((r.errors, r.unchanged, r.embedded, r.pending_chunks), (1, 1, 1, 0), "{r:?}");
+        assert!(load_failed_docs(&open_ro(&db).unwrap()).contains("bad.md"));
+        let retry = index_collection(&plan, IndexMode::Manual).unwrap();
+        assert_eq!((retry.errors, retry.embedded), (0, 1));
+        assert_eq!(*log.lock().unwrap(), ["healthy text", "private text"]);
+        assert!(load_failed_docs(&open_ro(&db).unwrap()).is_empty());
+
+        // Once embedded, an unchanged note needs no file open on idle refreshes.
+        fs::set_permissions(&bad, fs::Permissions::from_mode(0)).unwrap();
+        let idle = index_collection(&plan, IndexMode::Background).unwrap();
+        assert_eq!((idle.errors, idle.unchanged, idle.embedded), (0, 2, 0));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_backlog_full() {
+        check_unreadable_backlog(Some(IndexMode::Manual), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_backlog_targeted() {
+        check_unreadable_backlog(None, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_backlog_background_with_limit() {
+        check_unreadable_backlog(Some(IndexMode::Background), 1);
     }
 
     #[test]
