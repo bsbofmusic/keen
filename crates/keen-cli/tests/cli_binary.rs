@@ -666,15 +666,12 @@ fn search_strict_exact_fast_path_skips_dead_provider_while_explicit_hybrid_tries
     // strict-exact query answers from BM25F alone, so the dead provider is never
     // contacted and no `vector_unavailable` note appears. An explicit
     // `--mode hybrid` must actually try it and report the outage.
-    let dead = "http://127.0.0.1:1/v1";
-    let provider = format!(
-        "[provider]\nkind = \"openai-compatible\"\nbase_url = \"{dead}\"\nmodel = \"stub-embed\"\n\
-         native_dims = 8\nbatch_size = 2\ntimeout_secs = 1\nquery_timeout_secs = 1\n"
-    );
+    let stub = Stub::start();
     let body = "# Compiler errors\n\nWhen you see E0425 it means an unresolved name in Rust.\n";
-    let sb = described_sandbox("fastpath", &provider, &[("errors.md", body)]);
-    // Offline index so we never touch the dead provider while building.
-    sb.verb("index", &["--no-embed"]).assert_code(0);
+    let sb = Sandbox::with_stub("fastpath", &[("errors.md", body)], &stub.url);
+    // A hybrid request needs stored vectors before it can use the provider.
+    sb.index(&[]);
+    stub.unavailable.store(true, Ordering::SeqCst);
 
     // Default mode: strict-exact fast path, answered instantly, no degradation.
     let quick = sb.verb("search", &["--query", "E0425"]);
@@ -837,6 +834,37 @@ fn doctor_exits_1_until_the_collection_is_built() {
 
     // A smoke query that finds nothing fails the run.
     sb.verb("doctor", &["--smoke-query", "beer"]).assert_code(1);
+}
+
+#[test]
+fn doctor_and_search_agree_when_the_embedding_model_changes() {
+    let stub = Stub::start();
+    let sb = stub_sandbox("changed-model", &stub);
+    sb.index(&[]);
+    let original = std::fs::read_to_string(&sb.config).unwrap();
+    std::fs::write(&sb.config, original.replace("stub-embed", "replacement")).unwrap();
+    let before = stub.embedded();
+    for args in [&[][..], &["--smoke-query", "alpha"][..]] {
+        let report = sb.verb("doctor", args).json();
+        assert_eq!(report["status"], "degraded", "{report}");
+        assert!(report["checks"].as_array().unwrap().iter().any(|row|
+            row["component"] == "collection:wiki" && row["detail"].as_str().unwrap().contains("profile_mismatch")));
+        if !args.is_empty() {
+            assert_eq!(report["smoke"]["top_path"], "alpha.md");
+            assert!(report["checks"].as_array().unwrap().iter().any(|r| r["component"] == "smoke" && r["degraded"] == true));
+        }
+    }
+    let status = sb.verb("status", &[]).json();
+    assert_eq!(status["collections"][0]["profile_mismatch"], true);
+    assert!(status["capabilities"].as_array().unwrap().iter().any(|v|
+        v["name"] == "vectors" && v["state"] == "degraded"));
+    assert_eq!(stub.embedded(), before, "no compatible collection could use this query vector");
+    // The stored width still matches, but the new provider can't supply it.
+    let narrow = original.replace("native_dims = 8", "native_dims = 4");
+    std::fs::write(&sb.config, format!("{narrow}\nmrl_dimensions = 8\n")).unwrap();
+    assert_eq!(sb.verb("doctor", &[]).json()["status"], "failing");
+    std::fs::write(&sb.config, original).unwrap();
+    run_doctor_ok(&sb);
 }
 
 #[test]
@@ -1244,6 +1272,168 @@ fn stub_sandbox(tag: &str, stub: &Stub) -> Sandbox {
 }
 
 #[test]
+fn index_preflights_the_whole_selection_before_writing_or_spending() {
+    let stub = Stub::start();
+    let sb = stub_sandbox("preflight", &stub);
+    let cfg = std::fs::read_to_string(&sb.config).unwrap();
+    for (selection, extra, bad) in [
+        ("", "", "collection"),
+        (" , ", "", "collection"),
+        ("wiki,typo", "", "typo"),
+        ("all,typo", "", "typo"),
+        ("all", "path = 'missing'", "second"),
+        ("wiki,second", "path = 'vault'\nmrl_dimensions = 0", "second"),
+        ("wiki,second", "path = 'vault'\nmrl_dimensions = 16", "second"),
+    ] {
+        if !extra.is_empty() {
+            std::fs::write(&sb.config, format!("{cfg}[[collections]]\nname = 'second'\n{extra}\n")).unwrap();
+        }
+        let out = sb.verb("index", &["--collections", selection]);
+        assert!(out.assert_code(1).error().contains(bad), "{}", out.stderr);
+        assert_eq!(stub.embedded(), 0, "{selection}: {extra}");
+        assert!(!sb.index_dir.join("collections/wiki.sqlite").exists());
+        assert!(out.stdout.is_empty());
+    }
+}
+
+#[test]
+fn storage_limit_applies_to_the_selected_prefix_before_starting_a_batch() {
+    let stub = Stub::start();
+    let sb = stub_sandbox("vec-width", &stub);
+    let cfg = std::fs::read_to_string(&sb.config).unwrap().replace("native_dims = 8", "native_dims = 16384");
+    let cfg = format!("{cfg}mrl_dimensions=8192\n[[collections]]\nname='second'\npath='vault'\n");
+    std::fs::write(&sb.config, format!("{cfg}mrl_dimensions=8193\n")).unwrap();
+    let args = ["--collections", "all", "--no-embed"];
+    let error = sb.verb("index", &args).assert_code(1).error();
+    assert!(error.contains("second") && error.contains("8192"), "{error}");
+    assert!(!sb.index_dir.join("collections/wiki.sqlite").exists());
+    std::fs::write(&sb.config, format!("{cfg}embed=false\n")).unwrap();
+    let output = sb.verb("index", &args);
+    let batch = output.assert_code(0).json();
+    assert_eq!(batch["reports"].as_array().unwrap().len(), 2);
+    assert_eq!(batch["reports"][1]["pending_chunks"], 0);
+    assert_eq!(stub.embedded(), 0);
+}
+
+#[test]
+fn lexical_edits_keep_moved_vectors_in_the_original_encoding() {
+    let stub = Stub::start();
+    let section = |i| format!("# Week {i}\n\n{}\n\n", format!("第 {i} 周记录现金流的变化。 ").repeat(14));
+    let body: String = (1..=8).map(section).collect();
+    let sb = Sandbox::with_stub("move-disabled", &[("notes.md", &body)], &stub.url);
+    let cfg = std::fs::read_to_string(&sb.config).unwrap();
+    let original = format!("{cfg}chunking='markdown'\nmrl_dimensions=4\nquantization='f32'\n");
+    std::fs::write(&sb.config, &original).unwrap();
+    let n = sb.index(&[])["embedded"].as_u64().unwrap();
+    assert!(n >= 4);
+    let disabled = format!("{cfg}chunking='markdown'\nembed=false\n").replace("stub-embed", "other");
+    std::fs::write(&sb.config, disabled).unwrap();
+    std::fs::write(sb.root.join("vault/notes.md"), section(0) + &body).unwrap();
+    let report = sb.index(&[]);
+    assert_eq!(report["chunks_reused"], n, "{report}");
+    assert_eq!(stub.embedded(), n as usize);
+    std::fs::write(&sb.config, original).unwrap();
+    assert_eq!(sb.index(&["--embed-limit", "1"])["embedded"], 1);
+    assert_eq!(stub.embedded(), n as usize + 1);
+}
+
+#[test]
+fn index_rejects_impossible_mrl_without_pinning_a_bad_profile() {
+    let stub = Stub::start();
+    let sb = stub_sandbox("mrl", &stub);
+    let cfg = std::fs::read_to_string(&sb.config).unwrap();
+    std::fs::write(&sb.config, format!("{cfg}mrl_dimensions = 16\n")).unwrap();
+    let health = sb.verb("doctor", &[]).json();
+    assert!(health.to_string().contains("mrl_dimensions"), "{health}");
+    for flags in [&[][..], &["--no-embed"]] {
+        let out = sb.verb("index", flags);
+        let error = out.assert_code(1).error();
+        assert_eq!(stub.embedded(), 0);
+        assert!(error.contains("mrl_dimensions") && error.contains("native_dims"), "{error}");
+        assert!(!sb.index_dir.join("collections/wiki.sqlite").exists());
+    }
+    let fixed = format!("{cfg}mrl_dimensions = 4\n");
+    std::fs::write(&sb.config, &fixed).unwrap();
+    assert_eq!(sb.index(&[])["embedded"], 4);
+    // The native size may be unknown when a usable MRL width is supplied.
+    std::fs::write(&sb.config, fixed.replace("native_dims = 8", "")).unwrap();
+    assert_eq!(sb.index(&[])["unchanged"], 4);
+}
+
+#[test]
+fn index_preserves_completed_reports_on_later_database_failure() {
+    let sb = Sandbox::offline("partial-batch", &notes());
+    let cfg = std::fs::read_to_string(&sb.config).unwrap();
+    std::fs::write(&sb.config, format!("{cfg}[[collections]]\nname = 'second'\npath = 'vault'\n")).unwrap();
+    std::fs::create_dir_all(sb.index_dir.join("collections/second.sqlite")).unwrap();
+    let out = sb.verb("index", &["--collections", "all"]);
+    assert!(out.assert_code(1).error().contains("second"), "{}", out.stderr);
+    let result = out.json();
+    assert_eq!(result["ok"], false);
+    assert_eq!(result["partial"], true);
+    assert_eq!(result["failed_collection"], "second");
+    assert_eq!(result["reports"][0]["collection"], "wiki");
+    assert_eq!(result["reports"][0]["indexed"], 2);
+}
+
+#[test]
+fn index_background_isolates_unknown_and_unusable_collections() {
+    let stub = Stub::start();
+    let sb = stub_sandbox("bg-preflight", &stub);
+    let cfg = std::fs::read_to_string(&sb.config).unwrap();
+    std::fs::write(&sb.config, format!(
+        "{cfg}[[collections]]\nname = 'bad'\npath = 'vault'\nmrl_dimensions = 16\n\
+         [[collections]]\nname = 'gone'\npath = 'missing'\n"
+    )).unwrap();
+    let out = sb.verb("index", &["--background", "--collections", "typo,bad,gone,wiki"]);
+    out.assert_code(0);
+    assert!(out.stdout.is_empty() && out.stderr.is_empty());
+    for name in ["typo", "bad", "gone"] {
+        assert_eq!(diag_events_for(&sb, "index_refresh_error", name), 1, "{name}");
+        assert!(!sb.index_dir.join(format!("collections/{name}.sqlite")).exists());
+    }
+    assert_eq!(diag_events_for(&sb, "index_complete", "wiki"), 1);
+    assert_eq!(stub.embedded(), 4);
+
+    // If the config itself is unreadable, only valid names may identify sync files.
+    std::fs::write(&sb.config, "[broken").unwrap();
+    sb.verb("index", &["--background", "--collections", "../outside,wiki"]).assert_code(0);
+    assert_eq!(diag_events_for(&sb, "index_refresh_error", "wiki"), 1);
+    assert_eq!(diag_events_for(&sb, "index_refresh_error", "../outside"), 0);
+}
+
+#[test]
+fn index_lexical_collection_ignores_provider_key_and_model_changes() {
+    let stub = Stub::start();
+    let sb = stub_sandbox("lexical-index", &stub);
+    let cfg = std::fs::read_to_string(&sb.config).unwrap();
+    let lexical = format!("{cfg}embed = false\n[[collections]]\nname = 'paid'\npath = 'vault'\n");
+    std::fs::write(&sb.config, &lexical).unwrap();
+    let first = sb.index(&[]);
+    assert_eq!(first["pending_chunks"], 0, "{first}");
+    assert!(stamp_text(&sb).trim().parse::<u128>().is_ok(), "{}", stamp_text(&sb));
+    assert_eq!(stub.embedded(), 0);
+    std::fs::write(&sb.config, &cfg).unwrap();
+    assert_eq!(sb.index(&[])["embedded"], 4);
+
+    let changed = lexical.replace("stub-embed", "other-model")
+        .replace("native_dims = 8", "native_dims = 16\napi_key_file = 'missing.key'");
+    std::fs::write(&sb.config, changed).unwrap();
+    std::fs::write(sb.root.join("vault/new.md"), ZYMURGY).unwrap();
+    assert_eq!(sb.index(&["--collection", "wiki"])["indexed"], 1);
+    sb.verb("index", &["--background", "--collections", "paid,wiki"]).assert_code(0);
+    assert_eq!(diag_events_for(&sb, "index_refresh_error", "paid"), 1);
+    assert_eq!(diag_events_for(&sb, "index_complete", "wiki"), 4);
+
+    // Only the original model may reuse these vectors and fill the new gap.
+    std::fs::write(&sb.config, cfg.replace("stub-embed", "other-model")).unwrap();
+    assert!(sb.verb("index", &[]).assert_code(1).error().contains("profile"));
+    assert_eq!(stub.embedded(), 4);
+    std::fs::write(&sb.config, cfg).unwrap();
+    assert_eq!(sb.index(&[])["embedded"], 1);
+}
+
+#[test]
 fn no_embed_builds_the_keyword_index_without_calling_the_provider() {
     let stub = Stub::start();
     // The background gate is off here on purpose: this test counts exactly what
@@ -1370,8 +1560,15 @@ fn index_no_embed_is_a_structural_pass() {
 fn prune_lists_and_removes_orphans_only() {
     let s = Sandbox::offline("prune", &notes());
     s.index(&[]);
-    std::fs::write(s.index_dir.join("collections/old.sqlite"), b"x").unwrap();
-    std::fs::write(s.index_dir.join("collections/old.sqlite-wal"), b"wal").unwrap();
+    let cfg = std::fs::read_to_string(&s.config).unwrap();
+    std::fs::write(&s.config, cfg.replace("\"wiki\"", "\"old\"")).unwrap();
+    s.index(&[]);
+    std::fs::write(&s.config, cfg).unwrap();
+    assert!(stamp_path_of(&s, "old").exists());
+    let other = s.index_dir.join("collections/other.sqlite");
+    let lonely = s.index_dir.join("collections/lonely.sqlite-wal");
+    std::fs::write(&other, b"x").unwrap();
+    std::fs::write(&lonely, b"wal").unwrap();
 
     let listed = s.verb("prune", &[]);
     listed.assert_code(0);
@@ -1386,7 +1583,9 @@ fn prune_lists_and_removes_orphans_only() {
     let v = applied.json();
     assert_eq!(v["orphans"].as_array().unwrap().len(), 1, "{v}");
     assert!(!s.index_dir.join("collections/old.sqlite").exists());
-    assert!(!s.index_dir.join("collections/old.sqlite-wal").exists());
+    assert!(!stamp_path_of(&s, "old").exists());
+    assert_eq!(std::fs::read(&other).unwrap(), b"x");
+    assert_eq!(std::fs::read(&lonely).unwrap(), b"wal");
     assert!(s.index_dir.join("collections/wiki.sqlite").exists(), "the configured collection stays");
     let again = s.verb("prune", &[]);
     assert!(again.json()["orphans"].as_array().unwrap().is_empty(), "pruning is idempotent");

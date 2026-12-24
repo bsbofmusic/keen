@@ -687,11 +687,7 @@ impl Config {
         self.validate_numbers()?;
         let mut seen = std::collections::HashSet::new();
         for c in &self.collections {
-            if c.name.is_empty()
-                || c.name.contains(['/', '\\', ','])
-                || c.name.chars().any(char::is_whitespace)
-                || c.name == "all"
-            {
+            if !Self::valid_collection_name(&c.name) {
                 anyhow::bail!("collection name `{}` is not allowed", c.name);
             }
             if !seen.insert(c.name.as_str()) {
@@ -796,6 +792,13 @@ impl Config {
         Ok(())
     }
 
+    /// Also used to identify a detached refresh when the config cannot load.
+    pub fn valid_collection_name(name: &str) -> bool {
+        !name.is_empty() && name != "all" && !name.contains(['/', '\\', ','])
+            && !name.chars().any(char::is_whitespace)
+            && !(cfg!(windows) && name.contains(':'))
+    }
+
     pub fn collection(&self, name: &str) -> Option<&Collection> {
         self.collections.iter().find(|c| c.name == name)
     }
@@ -812,6 +815,32 @@ impl Config {
     /// Effective embedding dimension for a collection.
     pub fn dims_for(&self, c: &Collection) -> usize {
         c.mrl_dimensions.unwrap_or(self.provider.native_dims)
+    }
+
+    /// Check only selected vector collections. A bad width elsewhere must not
+    /// block lexical work or another collection's background refresh.
+    pub fn validate_embedding_dims(&self, c: &Collection) -> Result<()> {
+        if !c.embed || !self.vectors_enabled() {
+            return Ok(());
+        }
+        let dims = self.dims_for(c);
+        let native = self.provider.native_dims;
+        if dims == 0 {
+            anyhow::bail!(
+                "collection `{}` resolves to 0 dimensions: set provider.native_dims or collection.mrl_dimensions",
+                c.name
+            );
+        }
+        if native > 0 && dims > native {
+            anyhow::bail!(
+                "collection `{}`: mrl_dimensions ({dims}) exceeds provider.native_dims ({native})",
+                c.name
+            );
+        }
+        if dims > crate::schema::MAX_STORAGE_DIMS {
+            anyhow::bail!("collection `{}`: storage width {dims} exceeds sqlite-vec's limit of {}. Set a supported mrl_dimensions prefix", c.name, crate::schema::MAX_STORAGE_DIMS);
+        }
+        Ok(())
     }
 
     pub fn vectors_enabled(&self) -> bool {

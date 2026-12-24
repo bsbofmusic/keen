@@ -372,10 +372,10 @@ fn main() {
     if let Err(err) = run(command) {
         match detached {
             Some((index_dir, collections)) => {
-                // A child that died before its loop (bad credential, unreadable
-                // config) still failed every collection it was sent for: name
+                // A child that died before its loop (e.g. unreadable config)
+                // still failed every collection it was sent for: name
                 // them, and turn their `spawning:` ghosts into real backoffs.
-                let named: Vec<String> = collections.into_iter().filter(|c| c != "all").collect();
+                let named: Vec<_> = collections.into_iter().filter(|c| Config::valid_collection_name(c)).collect();
                 if named.is_empty() {
                     keen_core::diaglog::record(
                         &index_dir,
@@ -502,7 +502,11 @@ fn run_index(
 
     // `all` is a keyword, not a collection name; keep it spelled the same way
     // on every verb even though `search` has no use for it.
+    let use_defaults = args.collections.is_empty();
     let requested = distinct(args.collections);
+    if !use_defaults && requested.is_empty() {
+        bail!("--collection must name at least one collection");
+    }
     if !args.paths.is_empty() {
         if requested.is_empty() {
             bail!("--path requires an explicit single --collection <name>");
@@ -524,7 +528,10 @@ fn run_index(
     let names: Vec<String> = if requested.is_empty() {
         cfg.default_collections()
     } else if requested.iter().any(|n| n == "all") {
-        cfg.collections.iter().map(|c| c.name.clone()).collect()
+        // Expanding `all` must not hide a typo in another explicit name.
+        let mut all: Vec<_> = cfg.collections.iter().map(|c| c.name.clone()).collect();
+        all.extend(requested.into_iter().filter(|n| n != "all" && cfg.collection(n).is_none()));
+        all
     } else {
         requested
     };
@@ -532,120 +539,75 @@ fn run_index(
         bail!("no collections to index");
     }
 
-    let mode = if args.background {
-        keen_core::writer::IndexMode::Background
-    } else {
-        keen_core::writer::IndexMode::Manual
-    };
-    // `--no-embed` skips the pass, not the profile: it must never read a
-    // credential. `profile_has_vectors` keeps dims, model and provider id
-    // exactly what an embedding run would write, so the profile hash and the
-    // pending-vector lag behave identically.
-    let profile_has_vectors = cfg.vectors_enabled();
-    let embedder = if args.no_embed {
-        None
-    } else {
-        keen_core::provider::Embedder::from_config(cfg)?
-    };
-    let mut reports = Vec::new();
-
-    // A detached batch takes every collection's lock before it indexes any of
-    // them: otherwise a collection queued behind a slow one would sit unlocked
-    // past the spawning window, and a second search could detach a duplicate.
-    let prelocks: Vec<PreLock> = if args.background && args.paths.is_empty() {
-        names
-            .iter()
-            .map(|name| match cfg.collection(name) {
-                Some(c) => {
-                    let usable = helpers::storage_dims(cfg.dims_for(c), profile_has_vectors && c.embed, name)
-                        .is_ok()
-                        && PathBuf::from(&c.path).is_dir();
-                    if !usable {
-                        // Reported by the loop below, which owns the messages.
-                        return PreLock::None;
-                    }
-                    let db = index_dir.join("collections").join(format!("{name}.sqlite"));
-                    match keen_core::writer::try_acquire_background_lock(&db) {
-                        Ok(Some(lock)) => PreLock::Held(lock),
-                        Ok(None) => PreLock::SkippedBusy,
-                        Err(e) => PreLock::Err(format!("{e:#}")),
-                    }
-                }
-                None => PreLock::None,
-            })
-            .collect()
-    } else {
-        (0..names.len()).map(|_| PreLock::None).collect()
-    };
-
-    for (name, prelock) in names.iter().zip(prelocks) {
-        let held = match prelock {
-            PreLock::SkippedBusy => continue,
-            PreLock::Err(detail) => {
-                refresh_error(index_dir, name, detail);
-                continue;
-            }
-            PreLock::Held(lock) => Some(lock),
-            PreLock::None => None,
-        };
-        let Some(c) = cfg.collection(name) else {
-            bail!("unknown collection `{name}`");
-        };
-        // Offline mode (`[provider] kind = "none"`) and `embed = false` store
-        // no vectors, so they need no real dimension; only a collection that
-        // will actually be embedded must resolve one.
-        //
-        // A detached refresh must not abandon the rest of its batch because one
-        // collection is unusable: it records that collection by name and moves
-        // on, so every other collection still gets refreshed.
-        let dims = match helpers::storage_dims(cfg.dims_for(c), profile_has_vectors && c.embed, name) {
-            Ok(dims) => dims,
-            Err(e) if args.background => {
-                refresh_error(index_dir, name, format!("{e:#}"));
-                keen_core::autosync::mark_background_error(index_dir, name);
-                continue;
-            }
-            Err(e) => return Err(e),
-        };
-        let vault = PathBuf::from(&c.path);
-        if !vault.is_dir() {
-            if args.background {
-                refresh_error(
-                    index_dir,
-                    name,
-                    format!("collection `{name}` path is not a directory: {}", c.path),
-                );
-                keen_core::autosync::mark_background_error(index_dir, name);
-                continue;
-            }
+    // Check the entire foreground batch before opening a database or sending
+    // any text. Only a collection that needs embeddings may read the key.
+    let provider = std::cell::LazyCell::new(|| keen_core::provider::Embedder::from_config(cfg));
+    let prepare = |name: &str| -> Result<_> {
+        let c = cfg.collection(name).with_context(|| format!("unknown collection `{name}`"))?;
+        cfg.validate_embedding_dims(c)?;
+        if !std::path::Path::new(&c.path).is_dir() {
             bail!("collection `{name}` path is not a directory: {}", c.path);
         }
-        let db = index_dir.join("collections").join(format!("{name}.sqlite"));
-
-        let scan = ScanOptions::for_collection(c);
-        // `--no-embed` drops only the pass. `provider_id` and `model_id` below
-        // stay the real ones: they feed the profile hash, and changing them
-        // would make the next normal run treat the whole index as stale.
-        let embed_pass = match (&embedder, c.embed, args.no_embed) {
-            (Some(e), true, false) => Some(EmbedPass {
-                embedder: e,
-                concurrency: cfg.provider.concurrency,
-                max_pending,
-            }),
-            _ => None,
+        let embedder = if c.embed && !args.no_embed {
+            match &*provider {
+                Ok(e) => e.as_ref(),
+                Err(e) => bail!("collection `{name}`: {e:#}"),
+            }
+        } else {
+            None
         };
-        let model_owned = if profile_has_vectors { cfg.provider.model.clone() } else { String::new() };
+        // Lock the whole detached batch up front. A slow first collection must
+        // not leave later ones available for duplicate refreshes.
+        let db = index_dir.join("collections").join(format!("{name}.sqlite"));
+        let held = if args.background {
+            let Some(lock) = keen_core::writer::try_acquire_background_lock(&db)? else {
+                return Ok(None); // another refresh owns it
+            };
+            Some(lock)
+        } else {
+            None
+        };
+        Ok(Some((c, db, held, embedder)))
+    };
+    let mut ready = Vec::with_capacity(names.len());
+    for name in names {
+        match prepare(&name) {
+            Ok(Some(job)) => ready.push(job),
+            Ok(None) => continue,
+            Err(e) if args.background => {
+                refresh_error(index_dir, &name, format!("{e:#}"));
+                if cfg.collection(&name).is_some() {
+                    keen_core::autosync::mark_background_error(index_dir, &name);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    let mut reports = Vec::new();
+    for (c, db, held, embedder) in ready {
+        let name = &c.name;
+        let dims = match cfg.dims_for(c) {
+            d @ 1..=keen_core::schema::MAX_STORAGE_DIMS => d,
+            _ => helpers::PLACEHOLDER_DIMS, // offline or embed = false
+        };
         let plan = IndexPlan {
-            vault_root: &vault,
+            vault_root: std::path::Path::new(&c.path),
             db_path: &db,
             collection: name,
-            scan,
+            scan: ScanOptions::for_collection(c),
             chunk: ChunkOptions::for_collection(c),
             dims,
             quant: &c.quantization,
-            provider_id: if profile_has_vectors { "openai-compatible" } else { "none" },
-            model_id: &model_owned,
-            embed: embed_pass,
+            // `--no-embed` defers an enabled profile. `embed = false` tells
+            // the writer to preserve any existing profile without a backlog.
+            provider_id: if c.embed { &cfg.provider.kind } else { "disabled" },
+            model_id: if cfg.vectors_enabled() { &cfg.provider.model } else { "" },
+            embed: embedder.map(|embedder| EmbedPass {
+                embedder,
+                concurrency: cfg.provider.concurrency,
+                max_pending,
+            }),
         };
 
         let index_started = std::time::Instant::now();
@@ -653,7 +615,7 @@ fn run_index(
             (Some(lock), true) => keen_core::writer::index_collection_with_lock(&plan, lock),
             (None, true) => match manual_lock.as_deref_mut() {
                 Some(lock) => lock.index(&plan),
-                None => index_collection(&plan, mode),
+                None => index_collection(&plan, keen_core::writer::IndexMode::Manual),
             },
             (_, false) => index_paths(&plan, &args.paths, args.force),
         };
@@ -663,7 +625,15 @@ fn run_index(
                 refresh_error(index_dir, name, format!("{e:#}"));
                 continue;
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                if !reports.is_empty() {
+                    print_json(&json!({
+                        "ok": false, "partial": true, "errors": index_error_count(&reports) + 1,
+                        "reports": reports, "failed_collection": name,
+                    }));
+                }
+                return Err(e);
+            }
         };
         // A document the pass could not read is a failed refresh, not a
         // silent one: the stamp already says `backoff:error`, and this is the
@@ -697,7 +667,7 @@ fn run_index(
             && !report.skipped
             && report.errors == 0
             && report.embed_skipped.is_none()
-            && !(c.embed && profile_has_vectors && report.pending_chunks > 0)
+            && report.pending_chunks == 0
         {
             keen_core::diaglog::record(
                 index_dir,
@@ -767,7 +737,7 @@ fn print_index_result(mut output: Value, reports: Vec<Value>) -> Result<()> {
     output["ok"] = json!(errors == 0);
     output["partial"] = json!(errors > 0);
     output["errors"] = json!(errors);
-    output["reports"] = json!(reports);
+    output["reports"] = Value::Array(reports);
     print_json(&output);
     match errors {
         0 => Ok(()),
@@ -775,18 +745,6 @@ fn print_index_result(mut output: Value, reports: Vec<Value>) -> Result<()> {
         _ if errors > failed_documents as u64 => bail!("index: {errors} error(s), including {failed_documents} failed document(s); see reports[].failed_documents, reports[].first_error and reports[].embed_skipped"),
         _ => bail!("index: {failed_documents} document(s) could not be indexed; see reports[].failed_documents"),
     }
-}
-
-/// What a detached batch's pre-lock pass decided for one collection.
-enum PreLock {
-    /// The lock is ours and already stamped `running:`.
-    Held(keen_core::writer::BackgroundLock),
-    /// Another refresh owns it: skipped silently, and never reported as done.
-    SkippedBusy,
-    /// The lock itself failed; the detail is what the log records.
-    Err(String),
-    /// Not pre-locked: the loop decides (manual run, `--path`, unusable vault).
-    None,
 }
 
 /// A detached refresh has no console and no exit code to report: a collection
@@ -1174,6 +1132,7 @@ fn cmd_doctor(args: DoctorArgs) -> Result<()> {
             Ok(r) => {
                 let provider_errors: Vec<_> = r.notes.iter().filter(|note| {
                     note.starts_with("vector_unavailable:") || note.starts_with("rerank_unavailable:")
+                        || note.starts_with("profile_mismatch:")
                 }).map(String::as_str).collect();
                 let hits = r.hits.len();
                 let mut detail = format!("{hits} hits in {} ms", r.took_ms);
@@ -1626,9 +1585,12 @@ mod offline_tests {
     #[test]
     fn index_all_builds_every_configured_collection() {
         let f = fixture("index-all", &[("a.md", "# Alpha\n\nkeen offline indexing works\n")], true);
+        let cfg = std::fs::read_to_string(&f.config_path).unwrap();
+        std::fs::write(&f.config_path, format!("{cfg}mrl_dimensions = 512\n")).unwrap();
         run_ok(&f, "index", &["--collection", "all"]);
-        for name in ["wiki", "empty"] {
-            assert!(f.index_dir.join(format!("collections/{name}.sqlite")).exists(), "{name}");
+        for (name, dims) in [("wiki", helpers::PLACEHOLDER_DIMS), ("empty", 512)] {
+            let db = f.index_dir.join(format!("collections/{name}.sqlite"));
+            assert_eq!(keen_core::schema::detect_dims(&db), Some(dims), "{name}");
         }
     }
 

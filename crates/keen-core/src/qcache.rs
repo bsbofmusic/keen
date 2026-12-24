@@ -129,6 +129,20 @@ impl QueryCache {
         Ok(())
     }
 
+    /// Pruning requires a dedicated cache, not just a usable table in a
+    /// database that could also contain unrelated data.
+    pub(crate) fn owns_database(conn: &Connection) -> bool {
+        conn.prepare(
+            "SELECT k, v, dims, hits, created_at, last_used FROM query_cache INDEXED BY idx_qc_last_used",
+        ).is_ok() && conn.query_row(
+            "SELECT application_id = 0 AND user_version = 1 AND NOT EXISTS (
+                 SELECT 1 FROM sqlite_schema WHERE type = 'table'
+                   AND name <> 'query_cache' AND name NOT GLOB 'sqlite_*'
+             ) FROM pragma_application_id, pragma_user_version",
+            [], |r| r.get(0),
+        ).unwrap_or(false)
+    }
+
     pub fn get(&self, key: &str, dims: usize) -> Option<Vec<f32>> {
         let row: Option<(Vec<u8>, i64, i64)> = self
             .conn

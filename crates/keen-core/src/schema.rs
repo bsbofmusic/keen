@@ -8,31 +8,24 @@
 use anyhow::{anyhow, Context, Result};
 use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
-use std::sync::Once;
 use std::time::Duration;
 
 pub const SCHEMA_VERSION: &str = "1";
 /// `KEEN` in ASCII, stored in `PRAGMA application_id`.
 pub const APPLICATION_ID: i64 = 0x4B45_454E;
 
-static VEC_INIT: Once = Once::new();
+/// SQLITE_VEC_VEC0_MAX_DIMENSIONS in the pinned sqlite-vec 0.1.9 amalgamation.
+pub const MAX_STORAGE_DIMS: usize = 8192;
 
-fn register_sqlite_vec() {
-    VEC_INIT.call_once(|| unsafe {
-        // `libsqlite3-sys 0.40` (rusqlite 0.43) widens `pzErrMsg` to
-        // `*mut *mut c_char`. The extra layer of mutability is a bindgen
-        // correction, not an ABI change: the callback still receives the
-        // same three pointers.
-        type AutoExt = unsafe extern "C" fn(
-            *mut rusqlite::ffi::sqlite3,
-            *mut *mut std::ffi::c_char,
-            *const rusqlite::ffi::sqlite3_api_routines,
-        ) -> i32;
-        let f = std::mem::transmute::<*const (), AutoExt>(
-            sqlite_vec::sqlite3_vec_init as *const ()
-        );
-        rusqlite::ffi::sqlite3_auto_extension(Some(f));
-    });
+fn register_sqlite_vec() -> rusqlite::Result<()> {
+    use rusqlite::auto_extension::{register_auto_extension, RawAutoExtension};
+    // sqlite-vec declares the entry point without its SQLite callback arguments.
+    // SQLite deduplicates repeated registrations of the same function pointer.
+    unsafe {
+        register_auto_extension(std::mem::transmute::<*const (), RawAutoExtension>(
+            sqlite_vec::sqlite3_vec_init as *const (),
+        ))
+    }
 }
 
 /// The vec0 element type for a storage quantization.
@@ -54,7 +47,7 @@ pub fn open_rw(path: &Path, dims: usize, quant: &str) -> Result<Connection> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("mkdir {}", parent.display()))?;
     }
-    register_sqlite_vec();
+    register_sqlite_vec()?;
     let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
     // Fix an explicit 5 s busy timeout before the first probe. It does not rely
     // on any rusqlite default: a concurrent writer can hold the file at
@@ -130,7 +123,7 @@ pub fn open_rw(path: &Path, dims: usize, quant: &str) -> Result<Connection> {
 
 /// Open a collection database strictly read-only (search path).
 pub fn open_ro(path: &Path) -> Result<Connection> {
-    register_sqlite_vec();
+    register_sqlite_vec()?;
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,

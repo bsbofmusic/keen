@@ -181,19 +181,77 @@ pub fn write_embeddings(
 /// page; and a correlated point lookup into `vec` instead of
 /// `NOT IN (SELECT rowid FROM vec)`, which materialised every vector rowid of the
 /// collection on each call.
-pub const MISSING_VECTORS_SQL: &str = "SELECT c.id, c.chunk_id, c.text, COALESCE(v.vhash, c.text_hash)
+pub const MISSING_VECTORS_SQL: &str = "SELECT c.id, c.chunk_id, c.text, COALESCE(v.vhash, c.text_hash), c.path
          FROM chunks c
          LEFT JOIN vectors v ON v.chunk_id = c.chunk_id
          WHERE c.id > ?1
            AND (v.rowid IS NULL OR NOT EXISTS (SELECT 1 FROM vec e WHERE e.rowid = v.rowid))
          ORDER BY c.id ASC LIMIT ?2";
 
-/// Check the full dispatch set before spending a limited budget. Start at the
-/// same cursor as the first batch and lift the page limit inside SQLite.
-pub(crate) fn pending_embedding_totals(conn: &Connection) -> Result<(usize, i64)> {
-    let sql = format!("SELECT COUNT(*), COALESCE(SUM(length(text)), 0) FROM ({MISSING_VECTORS_SQL})");
-    let (count, chars): (i64, i64) = conn.query_row(&sql, [0, -1], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    Ok((usize::try_from(count)?, chars))
+/// Scope the same keyset query for the spend guard and every dispatch page.
+/// A single JSON parameter also works for lists larger than SQLite's bind limit.
+pub(crate) struct MissingVectors<'a> {
+    sql: std::borrow::Cow<'static, str>,
+    paths: Option<&'a str>,
+}
+
+impl<'a> MissingVectors<'a> {
+    pub(crate) fn excluding(failed: &'a str) -> Self {
+        if failed == "[]" {
+            Self { sql: MISSING_VECTORS_SQL.into(), paths: None }
+        } else {
+            Self::filtered("NOT IN", failed)
+        }
+    }
+
+    pub(crate) fn only(targets: &'a str) -> Self {
+        Self::filtered("IN", targets)
+    }
+
+    fn filtered(op: &str, paths: &'a str) -> Self {
+        let sql = format!("WITH chunks AS (SELECT * FROM main.chunks
+            WHERE path {op} (SELECT value FROM json_each(?3))) {MISSING_VECTORS_SQL}");
+        Self { sql: sql.into(), paths: Some(paths) }
+    }
+
+    fn params(&self, after: i64, limit: i64) -> impl rusqlite::Params + '_ {
+        use rusqlite::types::ValueRef;
+        let page = [ValueRef::Integer(after), ValueRef::Integer(limit)];
+        rusqlite::params_from_iter(page.into_iter().chain(self.paths.map(|p| ValueRef::Text(p.as_bytes()))))
+    }
+
+    /// Lift the page limit inside SQLite before spending any limited budget.
+    pub(crate) fn totals(&self, conn: &Connection) -> Result<(usize, i64)> {
+        let sql = format!("SELECT COUNT(*), COALESCE(SUM(length(text)), 0) FROM ({})", self.sql);
+        let (count, chars): (i64, i64) = conn.query_row(&sql, self.params(0, -1), |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok((usize::try_from(count)?, chars))
+    }
+
+    pub(crate) fn count(&self, conn: &Connection) -> Result<usize> {
+        let sql = format!("SELECT COUNT(*) FROM ({})", self.sql);
+        let count: i64 = conn.query_row(&sql, self.params(0, -1), |r| r.get(0))?;
+        Ok(usize::try_from(count)?)
+    }
+
+    pub(crate) fn pending_paths(&self, conn: &Connection) -> Result<Vec<String>> {
+        let sql = format!("SELECT DISTINCT path FROM ({})", self.sql);
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(self.params(0, -1), |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn page(
+        &self,
+        conn: &Connection,
+        after_id: i64,
+        limit: usize,
+    ) -> Result<Vec<(i64, String, String, String)>> {
+        let mut stmt = conn.prepare_cached(&self.sql)?;
+        let rows = stmt.query_map(self.params(after_id, limit as i64), |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
 }
 
 pub fn chunks_missing_vectors(
@@ -201,20 +259,7 @@ pub fn chunks_missing_vectors(
     after_id: i64,
     limit: usize,
 ) -> Result<Vec<(i64, String, String, String)>> {
-    let mut stmt = conn.prepare(MISSING_VECTORS_SQL)?;
-    let rows = stmt.query_map(rusqlite::params![after_id, limit as i64], |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-        ))
-    })?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r?);
-    }
-    Ok(out)
+    MissingVectors::excluding("[]").page(conn, after_id, limit)
 }
 
 /// Like [`chunks_missing_vectors`], restricted to chunks belonging to `paths`.
@@ -227,66 +272,12 @@ pub fn chunks_missing_vectors_for_paths(
     after_id: i64,
     limit: usize,
 ) -> Result<Vec<(i64, String, String, String)>> {
-    if paths.is_empty() {
-        return Ok(Vec::new());
-    }
-    let placeholders = (0..paths.len())
-        .map(|i| format!("?{}", i + 3))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let sql = format!(
-        "SELECT c.id, c.chunk_id, c.text, COALESCE(v.vhash, c.text_hash)
-           FROM chunks c
-           LEFT JOIN vectors v ON v.chunk_id = c.chunk_id
-          WHERE c.id > ?1
-            AND c.path IN ({placeholders})
-            AND (v.rowid IS NULL OR NOT EXISTS (SELECT 1 FROM vec e WHERE e.rowid = v.rowid))
-          ORDER BY c.id ASC LIMIT ?2"
-    );
-    let mut args: Vec<rusqlite::types::Value> = Vec::with_capacity(paths.len() + 2);
-    args.push(rusqlite::types::Value::Integer(after_id));
-    args.push(rusqlite::types::Value::Integer(limit as i64));
-    for p in paths {
-        args.push(rusqlite::types::Value::Text(p.clone()));
-    }
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(args.iter()), |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-        ))
-    })?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r?);
-    }
-    Ok(out)
+    MissingVectors::only(&serde_json::to_string(paths)?).page(conn, after_id, limit)
 }
 
 /// Count chunks without a stored vector among `paths` only.
 pub fn count_missing_for_paths(conn: &Connection, paths: &[String]) -> Result<usize> {
-    if paths.is_empty() {
-        return Ok(0);
-    }
-    let placeholders = (0..paths.len())
-        .map(|i| format!("?{}", i + 1))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let sql = format!(
-        "SELECT COUNT(*)
-           FROM chunks c
-           LEFT JOIN vectors v ON v.chunk_id = c.chunk_id
-          WHERE c.path IN ({placeholders})
-            AND (v.rowid IS NULL OR NOT EXISTS (SELECT 1 FROM vec e WHERE e.rowid = v.rowid))"
-    );
-    let args: Vec<rusqlite::types::Value> = paths
-        .iter()
-        .map(|p| rusqlite::types::Value::Text(p.clone()))
-        .collect();
-    let n: i64 = conn.query_row(&sql, rusqlite::params_from_iter(args.iter()), |r| r.get(0))?;
-    Ok(n.max(0) as usize)
+    MissingVectors::only(&serde_json::to_string(paths)?).count(conn)
 }
 
 /// Distinct document paths among `paths` that still have at least one chunk

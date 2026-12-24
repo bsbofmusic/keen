@@ -434,8 +434,9 @@ pub fn capabilities_with_switches(cfg: &Config, index_dir: &std::path::Path, sw:
         state: "on",
         detail: "SQLite FTS5, always available".into(),
     }];
-    out.push(if !sw.vectors {
-        Capability { name: "vectors", state: "off", detail: "provider.kind = none: pure BM25F".into() }
+    let vectors = sw.vectors && cfg.collections.iter().any(|c| c.embed);
+    out.push(if !vectors {
+        Capability { name: "vectors", state: "off", detail: "no collection configured to embed".into() }
     } else {
         match crate::provider::Embedder::from_config(cfg) {
             Ok(Some(e)) => Capability {
@@ -468,7 +469,7 @@ pub fn capabilities_with_switches(cfg: &Config, index_dir: &std::path::Path, sw:
             },
         }
     });
-    out.push(if !sw.query_cache {
+    out.push(if !sw.query_cache || !vectors {
         Capability {
             name: "query_cache",
             state: "off",
@@ -515,8 +516,10 @@ pub fn collections(cfg: &Config, stats: &[crate::model::CollectionStats]) -> Vec
             // once and then copied, not shared), so `chunks - vectors` is the
             // number of chunks still waiting for an embedding: fresh text or an
             // interrupted embed pass. `keen index --collection <name>` closes it.
-            "vectors_pending": if c.map(|c| c.embed).unwrap_or(false) { (s.chunks - s.vectors).max(0) } else { 0 },
+            "vectors_pending": if cfg.vectors_enabled() && c.is_some_and(|c| c.embed) { (s.chunks - s.vectors).max(0) } else { 0 },
             "profile_hash": s.profile_hash,
+            "profile_mismatch": s.profile_mismatch,
+            "failed_documents": s.failed_documents,
             "built_at": s.built_at,
             "built": !s.stale,
             "error": s.error,
@@ -718,7 +721,7 @@ native_dims = 8
     /// with the cache that is actually running.
     #[test]
     fn a_tiny_cache_budget_is_reported_at_its_effective_capacity() {
-        let cfg = wired_cfg("[search]\nquery_cache_max_entries = 4\n");
+        let cfg = wired_cfg("[search]\nquery_cache_max_entries = 4\n[[collections]]\nname='notes'\npath='/n'\n");
         let ms = global(&cfg);
         let m = find(&ms, "query_embedding_cache");
         assert!(m.enabled, "the cache runs");

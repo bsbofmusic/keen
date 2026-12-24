@@ -109,40 +109,12 @@ pub fn validate_get<'a>(
     Ok(GetRequest { ids, path, from_line, max_lines, max_bytes })
 }
 
-/// Vector width to create a collection with.
-///
-/// Offline mode (`[provider] kind = "none"`) and `embed = false` collections
-/// store no vectors, so a missing dimension is not an error for them.
-pub fn storage_dims(configured: usize, embeds: bool, name: &str) -> Result<usize> {
-    if configured > 0 {
-        return Ok(configured);
-    }
-    if !embeds {
-        return Ok(PLACEHOLDER_DIMS);
-    }
-    bail!(
-        "collection `{name}` resolves to 0 dimensions: set provider.native_dims \
-         or collection.mrl_dimensions"
-    )
-}
-
-/// One `doctor` check for one collection. A collection that is missing or
-/// unreadable fails, with the action that fixes it.
-/// One `doctor` row for a collection.
-///
-/// `embed_configured` is the collection's own `embed` switch, not whether a
-/// provider happens to be reachable: a collection built offline, or refreshed
-/// with `--no-embed`, is a valid configuration and must not be reported as
-/// broken. A collection that *is* configured to embed but has chunks without a
-/// stored vector has genuinely degraded recall — those hits can never come back
-/// from the vector arm — so the row says `vectors_pending=<n> (vector recall
-/// degraded)` and sets `degraded: true`. The top-level verdict treats degraded
-/// as not-green, which is the whole point: `doctor` used to report a collection
-/// with a 20k-chunk vector backlog as healthy.
+/// A readable collection can still miss results after a failed refresh, a
+/// profile change or an unfinished embed pass. Offline indexes need no vectors.
 pub fn collection_check(s: &CollectionStats, embed_configured: bool) -> Value {
     let pending = (s.chunks - s.vectors).max(0);
-    let (ok, detail) = if let Some(err) = &s.error {
-        (false, format!("unreadable: {err}"))
+    let (ok, mut detail) = if let Some(err) = &s.error {
+        (false, err.clone())
     } else if s.stale {
         (false, format!("not built: run keen index --collection {}", s.name))
     } else if embed_configured && pending > 0 {
@@ -163,7 +135,13 @@ pub fn collection_check(s: &CollectionStats, embed_configured: bool) -> Value {
             ),
         )
     };
-    let degraded = ok && embed_configured && pending > 0;
+    if s.profile_mismatch {
+        detail.push_str(" profile_mismatch (restore the embedding profile or rebuild in a fresh index directory)");
+    }
+    if s.failed_documents > 0 {
+        detail.push_str(&format!(" failed_documents={} (repair and re-index)", s.failed_documents));
+    }
+    let degraded = ok && (s.profile_mismatch || s.failed_documents > 0 || (embed_configured && pending > 0));
     json!({
         "component": format!("collection:{}", s.name),
         "ok": ok,
@@ -179,6 +157,13 @@ pub fn status_report(cfg: &Config, index_dir: &Path) -> Value {
     let engine = Engine::new(cfg, index_dir.to_path_buf());
     let stats = engine.status();
     let sw = keen_core::switches::Switches::resolve(cfg, None, keen_core::switches::Mode::Hybrid);
+    let mut capabilities = keen_core::mechanisms::capabilities_with_switches(cfg, index_dir, &sw);
+    if stats.iter().any(|s| s.profile_mismatch || (s.error.is_some() && !s.stale)) {
+        if let Some(v) = capabilities.iter_mut().find(|v| v.name == "vectors" && v.state == "on") {
+            v.state = "degraded";
+            v.detail = "incompatible embedding settings, check collection profiles or run keen doctor".into();
+        }
+    }
     json!({
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
@@ -188,7 +173,7 @@ pub fn status_report(cfg: &Config, index_dir: &Path) -> Value {
         "reranker_enabled": sw.rerank,
         "switches": sw.states,
         "mechanisms": keen_core::mechanisms::global_with_switches(cfg, &sw),
-        "capabilities": keen_core::mechanisms::capabilities_with_switches(cfg, index_dir, &sw),
+        "capabilities": capabilities,
         "collections": keen_core::mechanisms::collections(cfg, &stats),
         "orphans": engine.orphan_indexes_with_switches(&sw).unwrap_or_default(),
     })
@@ -318,8 +303,8 @@ pub fn doctor_verdict(checks: Vec<Value>, smoke: Option<Value>) -> (Value, usize
         "status": status,
         "failed": failed,
         "degraded": degraded,
-        "checks": checks,
     });
+    payload["checks"] = Value::Array(checks);
     if let Some(s) = smoke {
         payload["smoke"] = s;
     }
@@ -1087,15 +1072,12 @@ pub fn metadata(cfg: &Config, index_dir: &Path, name: &str, only_key: Option<&st
         let mut top: Vec<(String, usize)> = vals.into_iter().collect();
         top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         top.truncate(20);
-        out.insert(
-            k,
-            json!(top
-                .into_iter()
-                .map(|(v, n)| json!({ "value": v, "count": n }))
-                .collect::<Vec<_>>()),
-        );
+        out.insert(k, Value::Array(top.into_iter()
+            .map(|(v, n)| json!({ "value": v, "count": n })).collect()));
     }
-    Ok(json!({ "ok": true, "collection": name, "documents": documents, "fields": out }))
+    let mut payload = json!({ "ok": true, "collection": name, "documents": documents });
+    payload["fields"] = Value::Object(out);
+    Ok(payload)
 }
 
 /// Test fixtures shared by the CLI and MCP tests: a temp vault, an offline
@@ -1261,15 +1243,6 @@ mod tests {
         assert!(format!("{e:#}").contains("max_bytes must be >= 1, got 0"), "{e:#}");
         assert!(check(s(&["a"]), None, None, None, Some(1)).is_ok());
         assert!(check(vec![], Some("a.md"), None, None, Some(0)).is_err());
-    }
-
-    #[test]
-    fn offline_collections_get_placeholder_dims() {
-        assert_eq!(storage_dims(0, false, "wiki").unwrap(), PLACEHOLDER_DIMS);
-        assert_eq!(storage_dims(512, false, "wiki").unwrap(), 512);
-        assert_eq!(storage_dims(512, true, "wiki").unwrap(), 512);
-        let e = storage_dims(0, true, "wiki").unwrap_err();
-        assert!(format!("{e:#}").contains("0 dimensions"), "{e:#}");
     }
 
     #[test]

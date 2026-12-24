@@ -2,7 +2,7 @@
 
 `keen` reads Markdown and keeps a derived SQLite index for each collection. The CLI and the five read-only MCP tools share the same Rust search engine. SQLite FTS5 weighted BM25 works offline. An embedding provider adds exact vector search through `sqlite-vec`. A reranker can score passages from either source.
 
-**Upgrading from v0.6.1 to v0.6.2.** Keep your embedding profile and current `window` or `markdown` strategy. `FORMAT_REV` stays at `3`, `fts_rev` and `links_rev` at `2`. The upgrade preserves `profile_hash`, `text_hash` and `chunk_id`. Existing indexes and vectors work immediately. An unchanged file keeps its stored line ranges and links. If a note containing only YAML lost a `sources` link, [repair that note](#repair-a-missing-backlink). See the [changelog](../CHANGELOG.md#v062-2026-12-24) for the other changes.
+**Upgrading from v0.6.2 to v0.6.3.** Keep the current embedding profile and `window` or `markdown` strategy. `FORMAT_REV` stays at `3`, `fts_rev` and `links_rev` at `2`. Existing indexes and vectors work immediately. Unchanged notes retain their stored line ranges and links. If an older index split a structured source at a comma, [repair that note](#repair-a-missing-backlink). See the [changelog](../CHANGELOG.md#v063-2026-12-24) for the other changes.
 
 ## Install
 
@@ -281,13 +281,17 @@ After quotas, MMR considers up to `max(limit, 40)` survivors. It reuses passages
 
 The default `window` strategy targets 340 characters with 51 characters of overlap. `chunking = "markdown"` uses `text-splitter` for structural breaks at headings, lists, tables and fences. Changing strategy can change many text hashes and incur embedding costs. Test on a copy or use `--no-embed` first to inspect the backlog.
 
+Use a full collection pass to finish a strategy change. A partial or interrupted conversion leaves the format unconfirmed until a full pass, even if you switch back. If a pre-v0.6.3 index already has mixed boundaries under a matching strategy marker, force the affected paths or rebuild separately. The upgrade cannot infer how those files were originally split.
+
 The writer shares `doc_hash_of` and a CommonMark pass for headings and links. Inline and fenced code do not contribute wikilinks. Both chunkers fold long inline base64 image payloads and preserve source line numbering. `line_end` uses the last byte before trailing CR/LF, preventing an extra line without changing chunk text. Existing unchanged documents retain their stored ranges until processed again.
 
 ### Indexing and background refresh
 
 `keen index` compares file size and modification timestamps, then uses content hashes to avoid redundant work. `.gitignore`, `.ignore` and `.keenignore` apply inside the collection root when `respect_ignore` is enabled. `exclude_globs` always apply. A manual full index lists affected Markdown files in `ignored_by_ignore_files`. Background refreshes apply the same rules and log warnings but skip the extra walk to list ignored paths and the unused CLI report. An incomplete directory walk stops the update before unseen files can count as deletions.
 
-`failed_documents` records unreadable, invalid UTF-8 or oversized files (64 MiB limit) for retry. A partial manual pass reports `ok: false`, `partial: true` and exits nonzero. Repeated `--path` flags require one named collection and follow its scan rules. `--force` clears only the selected files’ chunks, links and vectors before rebuilding them.
+Manual batches check all selected names, directories and storage dimensions before starting the first collection. The stored prefix must fit both the known native width and sqlite-vec's limit of 8,192 dimensions. A wider model can still use a supported MRL prefix. While `embed = false`, local copies of moved passages retain the original vector encoding. Background refresh handles each collection independently. Writes are incremental across collections, so a runtime error can leave completed work in place.
+
+`failed_documents` records unreadable, invalid UTF-8 or oversized files (64 MiB limit) for retry. A partial manual pass reports `ok: false`, `partial: true` and exits nonzero. The previous indexed copy can remain searchable. Neither embedding dispatch nor the send limit includes that failed path until it is successfully refreshed. Repeated `--path` flags require one named collection and follow its scan rules. `--force` clears only the selected files’ chunks, links and vectors before rebuilding them.
 
 Keen ignores the old `auto_sync_pending_embed` path list. A targeted pass considers only the requested paths for embedding. `--no-embed` keeps the configured profile and skips embedding for this run. A later embedding pass can still fill the gaps.
 
@@ -295,13 +299,13 @@ Keen ignores the old `auto_sync_pending_embed` path list. A targeted pass consid
 
 Once the answer is ready, search closes collection readers before checking each built collection’s `.sqlite.sync` stamp and non-blocking lock. The default cooldown is 60 seconds. One detached `keen index --background` process handles eligible collections with null stdio, a separate session and best-effort `nice +10` on Unix, or no console window on Windows. An explicit lexical search passes `--no-embed` to the child. `auto_sync = false` or `KEEN_NO_BG_SPAWN=1` prevents spawning.
 
-The stamp records a clean timestamp, `spawning`, `running` or `backoff`. A live lock prevents a duplicate refresh. `notes` reports `index_refresh:<collection>:requested`, `:running` or `:skipped:<reason>`. Results reflect the index available to the foreground request. `keen prune` lists orphans, and `--apply` removes eligible ones while skipping locked collections.
+The stamp records a clean timestamp, `spawning`, `running` or `backoff`. A live lock prevents a duplicate refresh. `notes` reports `index_refresh:<collection>:requested`, `:running` or `:skipped:<reason>`. Results reflect the index available to the foreground request. `keen prune` previews recognized orphan indexes and a disabled query cache. `--apply` removes eligible groups while skipping locked collections. Files of uncertain ownership, including sidecars without their primary database, stay in place. Keep backups outside the index directory because a copy of a Keen index can still carry the Keen identifier.
 
 ### Repair a missing backlink
 
 Suppose `a.md` consists entirely of YAML frontmatter with `sources: b`, pointing to `b.md`. There is no paragraph to search in `a.md`, but the reference contributes to the backlink count for `b.md`. A fresh full or targeted index now resolves the targets collected while reading each note. It skips a second extraction pass that could lose links from notes without chunks.
 
-For `sources: [{resource: b, kind: msg}, {path: c.md}]`, keen links to `b.md` and `c.md`. With `resource` or `path` present, it ignores sibling attributes such as `kind`.
+For `sources: [{resource: b, kind: msg}, {path: "a,b.md"}]`, keen links to `b.md` and the single file `a,b.md`. With `resource` or `path` present, it ignores sibling attributes such as `kind`. Use separate entries for multiple paths. Plain `sources: "a,b"` still means two targets.
 
 `links_rev` stays at `2`. A v0.6.1 index missing such a link will keep skipping the unchanged source. **Only for an affected frontmatter-only source**, substitute its collection and relative path here.
 
@@ -309,11 +313,13 @@ For `sources: [{resource: b, kind: msg}, {path: c.md}]`, keen links to `b.md` an
 keen index --collection notes --path a.md --force --no-embed
 ```
 
-Select the file containing `sources`. The command sends no embedding request and leaves other files’ vectors intact. Avoid this repair on ordinary notes with body text because `--force` removes their stored vectors and `--no-embed` leaves replacements pending.
+Select the file containing `sources`. The command sends no embedding request and leaves other files’ vectors intact. For a note with a body, use `keen index --collection notes --path a.md --force` when ready to pay for replacement vectors. `--force` removes that file’s previous vectors and `--no-embed` would leave the replacements pending.
 
 ### Diagnostics
 
-`keen status` reports 34 mechanisms, the 18 switch states and capabilities (`bm25f`, `vectors`, `reranker`, `query_cache`). For collections configured to embed, `vectors_pending` estimates the backlog as `max(0, chunks - vectors)`. Stray vector rows can make this estimate too low. A backlog can make `doctor` report `degraded` with exit 0. A failed check yields `failing` and exit 1. `keen doctor --smoke-query <text>` runs a live query without the query cache, margin bypass or background refresh. It can incur model costs. A hit with a provider error counts as degraded. The check fails if there are no hits.
+`keen status` reports 34 mechanisms, 18 switch states and four capabilities (`bm25f`, `vectors`, `reranker`, `query_cache`). Each collection includes its `failed_documents` count and a `profile_mismatch` flag. For collections with embedding enabled, `vectors_pending` estimates the gap as `max(0, chunks - vectors)`. It can include stale copies of failed notes or undercount if there are stray vector rows. The indexer's `pending_chunks` excludes failed paths. With `embed = false` or no active provider the gap is reported as zero, even if the database retains old vectors. `--no-embed` defers a pass and leaves the gap visible.
+
+`keen doctor` and `keen_doctor` report degraded recall if a searchable collection has failed documents, a vector backlog or an incompatible profile. CLI `degraded` exits 0. Failed checks such as an impossible embedding width yield `failing` and exit 1. `keen doctor --smoke-query <text>` runs a live query without the query cache, margin bypass or background refresh. A hit with a provider error or a profile mismatch counts as degraded. No hits fail the check. Search skips query embedding if no selected collection has compatible vectors. A separately configured reranker can still incur costs.
 
 `diaglog` stores JSON lines in `keen.log` and one backup, `keen.log.1`, each capped at 1 MiB (2 MiB combined). Every append takes a non-blocking `try_lock` before checking size, including after rotation. Contention can drop an event. `doctor` scans up to 1 MiB **total** across both files, starting with the active log, to count refreshes and slow searches over 24 hours. `tail_bytes_scanned` reports coverage. If `counts_24h_truncated` is true, treat the counts as lower bounds.
 
@@ -349,7 +355,7 @@ Read `found`, `dropped_at`, `stages[].detail` and `notes`. A miss is a successfu
 
 ## Upstream dependencies
 
-Direct external dependencies from [Cargo.lock](../Cargo.lock) for v0.6.2, including target-specific crates. [Dependabot](../.github/dependabot.yml) checks Cargo and GitHub Actions weekly.
+Direct external dependencies from [Cargo.lock](../Cargo.lock) for v0.6.3, including target-specific crates. [Dependabot](../.github/dependabot.yml) checks Cargo and GitHub Actions weekly.
 
 | Crate | Locked version | Role |
 |---|---|---|
@@ -378,7 +384,7 @@ Direct external dependencies from [Cargo.lock](../Cargo.lock) for v0.6.2, includ
 
 ### Upgrade and retirement criteria
 
-See the [Keen roadmap](../README.md#keen-roadmap), [upstream candidates](../README.md#upstream-candidates) and [local workarounds](../README.md#when-to-remove-local-code) for current decisions. Use v0.6.2 as the baseline for future comparisons. The [bilingual questions](SEMANTIC-CHECK.md) isolate one failure mode. Include ordinary keyword matches and actual end-to-end searches when comparing releases.
+See the [Keen roadmap](../README.md#keen-roadmap), [upstream candidates](../README.md#upstream-candidates) and [local workarounds](../README.md#when-to-remove-local-code) for current decisions. Use v0.6.3 as the baseline for future comparisons. The [bilingual questions](SEMANTIC-CHECK.md) isolate one failure mode. Include ordinary keyword matches and actual end-to-end searches when comparing releases.
 
 | Change under evaluation | Hold constant | Compare before deciding |
 | --- | --- | --- |

@@ -295,27 +295,12 @@ pub fn bigram_pairs(token_stream: &str) -> Option<Vec<String>> {
     if toks.len() < 6 {
         return None;
     }
-    let single_char_tokens: Vec<&str> = toks
-        .iter()
-        .copied()
-        .filter(|t| t.chars().count() == 1 && t.chars().all(is_cjk_char))
-        .collect();
-    if single_char_tokens.len() != toks.len() {
+    if !toks.iter().all(|t| t.chars().count() == 1 && t.chars().all(is_cjk_char)) {
         // Mixed script or ASCII tokens: a bigram sweep would drop the ASCII
         // terms, which are usually the most specific part of the query.
         return None;
     }
-    if toks.len() < 2 {
-        return None;
-    }
-    let mut pairs = Vec::with_capacity(toks.len() - 1);
-    for w in toks.windows(2) {
-        pairs.push(format!("\"{} {}\"", w[0], w[1]));
-    }
-    if pairs.len() < 2 {
-        return None;
-    }
-    Some(pairs)
+    Some(toks.windows(2).map(|w| format!("\"{} {}\"", w[0], w[1])).collect())
 }
 
 #[cfg(test)]
