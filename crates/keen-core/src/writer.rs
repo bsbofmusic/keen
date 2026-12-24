@@ -39,10 +39,8 @@ pub struct IndexReport {
     /// only bumping `errors`, so a caller can see *which* notes are missing
     /// from the index rather than just how many failures happened.
     pub failed_paths: Vec<(String, String)>,
-    /// Markdown files an ignore file inside the collection root excluded. Only
-    /// non-empty when the root actually holds one (see `ScanReport::ignored`),
-    /// because honouring ignore rules is new in v0.2.0 and a stale rule would
-    /// otherwise remove notes with no trace.
+    /// Markdown files excluded by ignore rules. Only a manual full index
+    /// enumerates them. Background refreshes still apply the same rules.
     pub ignored_by_ignore_files: Vec<String>,
     /// Chunks that have no stored vector after this run (fresh text waiting for
     /// an embedding, or a backlog an interrupted run left behind).
@@ -157,7 +155,6 @@ pub const MAX_DOC_BYTES: u64 = 64 * 1024 * 1024;
 /// file both blocks the format revision (because the pass "had errors") and then
 /// hides behind the unchanged shortcut forever.
 pub(crate) const FAILED_DOCS_META: &str = "failed_docs";
-pub(crate) const PENDING_EMBED_META: &str = "auto_sync_pending_embed";
 const STAT_DOCS_META: &str = "stat_docs";
 const STAT_CHUNKS_META: &str = "stat_chunks";
 const STAT_VECTORS_META: &str = "stat_vectors";
@@ -170,7 +167,6 @@ const STAT_VECTORS_META: &str = "stat_vectors";
 pub const MAX_CONSECUTIVE_EMBED_FAILURES: usize = 3;
 
 const MTIME_BATCH_SIZE: usize = 64;
-const PATH_EMBED_BATCH: usize = 200;
 
 /// `meta` key holding how many seconds the last complete run took. The next
 /// background run publishes it as the `running:<start>:<est>` estimate.
@@ -193,7 +189,6 @@ pub(crate) struct Prescan {
     pub stat_errors: Vec<(String, String)>,
     pub ignored: Vec<String>,
     pub scan_warnings: Vec<String>,
-    pub pending_embed: Vec<String>,
     pub unchanged: usize,
     pub format_changed: bool,
 }
@@ -228,13 +223,6 @@ pub(crate) fn load_failed_docs(conn: &Connection) -> HashSet<String> {
         .unwrap_or_default()
         .into_iter()
         .collect()
-}
-
-/// Read the `auto_sync_pending_embed` path queue from `meta`.
-pub(crate) fn load_pending_embed(conn: &Connection) -> Vec<String> {
-    get_meta(conn, PENDING_EMBED_META)
-        .and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok())
-        .unwrap_or_default()
 }
 
 /// Read a regular document and its metadata from the same file descriptor.
@@ -314,6 +302,13 @@ fn prepare_db(plan: &IndexPlan<'_>) -> Result<(Connection, bool)> {
     for (k, v) in pairs {
         upsert_meta(&conn, k, v)?;
     }
+    // An empty index has no legacy targets to extract. Mark it before the
+    // first document commit so even an interrupted build only needs resolution.
+    conn.execute(
+        "INSERT INTO meta(k, v) SELECT ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM docs)
+         ON CONFLICT(k) DO NOTHING",
+        [crate::backlink::LINKS_META, crate::backlink::LINKS_DIRTY],
+    )?;
     Ok((conn, format_changed))
 }
 
@@ -328,20 +323,19 @@ pub fn resolve_target_path(
     raw: &str,
     collection: &str,
 ) -> Result<(String, PathBuf)> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if raw.trim().is_empty() {
         anyhow::bail!("--path must not be blank");
     }
-    let rel_input = Path::new(trimmed);
+    let rel_input = Path::new(raw);
     if rel_input.is_absolute() {
         anyhow::bail!(
-            "path `{trimmed}` must be relative to collection `{collection}`, not absolute"
+            "path `{raw}` must be relative to collection `{collection}`, not absolute"
         );
     }
     for comp in rel_input.components() {
         if matches!(comp, Component::ParentDir | Component::RootDir | Component::Prefix(_)) {
             anyhow::bail!(
-                "path traversal is not allowed in `{trimmed}` (collection `{collection}`)"
+                "path traversal is not allowed in `{raw}` (collection `{collection}`)"
             );
         }
     }
@@ -350,16 +344,16 @@ pub fn resolve_target_path(
         .with_context(|| format!("collection `{collection}` root {}", vault_root.display()))?;
     let candidate = root_canon.join(rel_input);
     let file_canon = candidate.canonicalize().with_context(|| {
-        format!("path `{trimmed}` does not exist inside collection `{collection}`")
+        format!("path `{raw}` does not exist inside collection `{collection}`")
     })?;
     if !file_canon.starts_with(&root_canon) {
         anyhow::bail!(
-            "path `{trimmed}` escapes collection `{collection}` root {}",
+            "path `{raw}` escapes collection `{collection}` root {}",
             vault_root.display()
         );
     }
     if !file_canon.is_file() {
-        anyhow::bail!("path `{trimmed}` is not a regular file in collection `{collection}`");
+        anyhow::bail!("path `{raw}` is not a regular file in collection `{collection}`");
     }
     let rel = file_canon
         .strip_prefix(&root_canon)
@@ -594,24 +588,6 @@ pub fn index_paths(
         }
     }
     report.pending_chunks = if plan.embed_enabled() { pending_chunks(&conn)? } else { 0 };
-    if plan.embed.is_some() && report.embed_skipped.is_none() {
-        let mut pending = load_pending_embed(&conn);
-        if !pending.is_empty() {
-            let target_set: HashSet<&str> = target_rels.iter().map(String::as_str).collect();
-            let mut still_missing_targets = HashSet::new();
-            for slice in target_rels.chunks(PATH_EMBED_BATCH) {
-                for p in crate::vector::paths_missing_vectors(&conn, slice)? {
-                    still_missing_targets.insert(p);
-                }
-            }
-            let before_len = pending.len();
-            pending.retain(|p| !target_set.contains(p.as_str()) || still_missing_targets.contains(p));
-            if pending.len() != before_len {
-                let json = serde_json::to_string(&pending).unwrap_or_else(|_| "[]".into());
-                upsert_meta(&conn, PENDING_EMBED_META, &json)?;
-            }
-        }
-    }
 
     if report.indexed + report.updated + report.embedded > 0 || get_meta(&conn, "built_at").is_none()
     {
@@ -703,7 +679,7 @@ fn index_collection_locked(
     // its turn begins.
     write_stamp(lock, &stamp_running(now_millis(), last_sync_secs(plan.db_path)))?;
 
-    let outcome = run_full_index(plan);
+    let outcome = run_full_index(plan, mode);
     let stamp = match &outcome {
         Ok((report, conn)) => {
             let text = match backoff_reason(plan, report) {
@@ -757,8 +733,8 @@ fn checkpoint(conn: &Connection, mode: IndexMode) {
 /// Scan, diff and write one collection. Returns the report together with the
 /// open connection so the caller can record `sync_last_secs` and checkpoint
 /// before the stamp is published.
-fn run_full_index(plan: &IndexPlan<'_>) -> Result<(IndexReport, Connection)> {
-    let scan_report = crate::scan::scan_report(plan.vault_root, &plan.scan);
+fn run_full_index(plan: &IndexPlan<'_>, mode: IndexMode) -> Result<(IndexReport, Connection)> {
+    let scan_report = crate::scan::scan_report_in(plan.vault_root, &plan.scan, None, mode == IndexMode::Manual);
     if let Some(err) = &scan_report.walk_error {
         anyhow::bail!("incomplete vault scan: {err}");
     }
@@ -768,7 +744,6 @@ fn run_full_index(plan: &IndexPlan<'_>) -> Result<(IndexReport, Connection)> {
         refresh_fts_if_needed(&conn)?;
     }
     let remaining_retry = load_failed_docs(&conn);
-    let raw_pending_embed = load_pending_embed(&conn);
     let mut known = HashMap::new();
     {
         let mut stmt = conn.prepare(
@@ -833,12 +808,6 @@ fn run_full_index(plan: &IndexPlan<'_>) -> Result<(IndexReport, Connection)> {
         .collect();
     vanished.sort();
 
-    let mut pending_seen = HashSet::new();
-    let pending_embed: Vec<String> = raw_pending_embed
-        .into_iter()
-        .filter(|p| seen.contains(p) && pending_seen.insert(p.clone()))
-        .collect();
-
     let prescan = Prescan {
         scanned: total_files,
         known,
@@ -849,7 +818,6 @@ fn run_full_index(plan: &IndexPlan<'_>) -> Result<(IndexReport, Connection)> {
         stat_errors,
         ignored: scan_report.ignored,
         scan_warnings: scan_report.warnings,
-        pending_embed,
         unchanged,
         format_changed,
     };
@@ -899,7 +867,6 @@ fn run_prescan_plan(
         report.failed_paths.push((rel.clone(), why.clone()));
     }
 
-    let mut touched_paths: Vec<String> = Vec::new();
     let mut mtime_batch = Vec::new();
 
     // Verify same-size mtime changes last so a stamp storm cannot delay edits.
@@ -948,7 +915,6 @@ fn run_prescan_plan(
                 }
                 report.chunks_written += written;
                 report.chunks_reused += reused;
-                touched_paths.push(f.rel.clone());
             }
             Err(e) => {
                 report.errors += 1;
@@ -973,25 +939,18 @@ fn run_prescan_plan(
     let failed_json = serde_json::to_string(&failed_names).unwrap_or_else(|_| "[]".into());
     upsert_meta(conn, FAILED_DOCS_META, &failed_json)?;
 
-    let vanished_set: HashSet<&str> = prescan.vanished.iter().map(String::as_str).collect();
-    let mut embed_targets: Vec<String> = Vec::new();
-    let mut embed_seen: HashSet<String> = HashSet::new();
-    for p in prescan.pending_embed.iter().chain(touched_paths.iter()) {
-        if !vanished_set.contains(p.as_str()) && embed_seen.insert(p.clone()) {
-            embed_targets.push(p.clone());
-        }
-    }
-
     if let Some(pass) = &plan.embed {
-        let waiting = pending_chunks(conn)?;
+        let estimate = pending_chunks(conn)?;
+        let (waiting, chars) = if pass.max_pending > 0 && estimate > 0 {
+            crate::vector::pending_embedding_totals(conn)?
+        } else {
+            (estimate, 0)
+        };
         if pass.max_pending > 0 && waiting > pass.max_pending {
-            let avg: f64 = conn
-                .query_row("SELECT COALESCE(AVG(length(text)), 0) FROM chunks", [], |r| r.get(0))
-                .context("estimate chunk size")?;
+            report.pending_chunks = waiting;
             report.embed_skipped = Some(format!(
-                "{waiting} chunks are waiting for a vector (about {} characters), above the limit of {}; \
+                "{waiting} chunks are waiting for a vector (about {chars} characters), above the limit of {}; \
                  nothing was sent to the provider. Re-run with the embed limit raised or removed to confirm.",
-                (waiting as f64 * avg) as u64,
                 pass.max_pending
             ));
         } else if waiting > 0 {
@@ -1004,34 +963,10 @@ fn run_prescan_plan(
                 true,
                 &mut report,
             )?;
+            report.pending_chunks = pending_chunks(conn)?;
         }
-    }
-    // Offline (no provider) a chunk never waits for a vector.
-    report.pending_chunks = if plan.embed_enabled() { pending_chunks(conn)? } else { 0 };
-    if !plan.embed_enabled() || report.pending_chunks == 0 {
-        upsert_meta(conn, PENDING_EMBED_META, "[]")?;
-    } else {
-        // `--no-embed` (`plan.embed.is_none()`) is an explicit user choice not to
-        // embed, so it must not enqueue new paths for a later run to embed
-        // behind the user's back.
-        let candidates: Vec<String> = if plan.embed.is_some() {
-            embed_targets
-        } else {
-            prescan
-                .pending_embed
-                .iter()
-                .filter(|p| !vanished_set.contains(p.as_str()))
-                .cloned()
-                .collect()
-        };
-        if !candidates.is_empty() || !prescan.pending_embed.is_empty() {
-            let mut still_missing = Vec::new();
-            for slice in candidates.chunks(PATH_EMBED_BATCH) {
-                still_missing.extend(crate::vector::paths_missing_vectors(conn, slice)?);
-            }
-            let json = serde_json::to_string(&still_missing).unwrap_or_else(|_| "[]".into());
-            upsert_meta(conn, PENDING_EMBED_META, &json)?;
-        }
+    } else if plan.embed_enabled() {
+        report.pending_chunks = pending_chunks(conn)?;
     }
 
     // `built_at` is the time the index content last changed, not the time a
@@ -1053,6 +988,15 @@ fn run_prescan_plan(
     }
 
     Ok(report)
+}
+
+/// Commit the need to resolve edges with each document change. Missing and
+/// older revisions must still trigger a full target backfill.
+fn mark_links_dirty(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    use crate::backlink::{LINKS_DIRTY, LINKS_META, LINKS_REV};
+    tx.prepare_cached("UPDATE meta SET v = ?1 WHERE k = ?2 AND v = ?3")?
+        .execute([LINKS_DIRTY, LINKS_META, LINKS_REV])?;
+    Ok(())
 }
 
 /// Resolve the backlink edge table once per run when anything changed or the
@@ -1312,7 +1256,7 @@ fn write_document(
     // raw targets are stored here; resolving them needs the full document set
     // and happens once per index run (`rebuild_links`).
     crate::backlink::write_document_targets_with_wikilinks(&tx, &doc.path, &wikilinks, &meta_json)?;
-
+    mark_links_dirty(&tx)?;
     clear_cached_stats(&tx)?;
     tx.commit()?;
     Ok((written, reused))
@@ -1324,8 +1268,8 @@ impl IndexPlan<'_> {
     }
 }
 
-/// Chunks without a stored vector. Every chunk owns exactly one `vec` row and
-/// deletes propagate, so the difference of the two counts is the backlog.
+/// Cheap backlog estimate. Orphaned `vec` rows can hide missing embeddings,
+/// so a positive spend limit must be checked against the dispatch query.
 pub(crate) fn pending_chunks(conn: &Connection) -> Result<usize> {
     let chunks: i64 = conn.query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0))?;
     let vectors = crate::vector::count_vectors(conn)?;
@@ -1682,6 +1626,7 @@ fn delete_document(conn: &Connection, path: &str) -> Result<()> {
     // delete can no longer fail with a missing table.
     tx.execute("DELETE FROM link_targets WHERE src_path = ?1", [path])
         .with_context(|| format!("delete link targets of {path}"))?;
+    mark_links_dirty(&tx)?;
     clear_cached_stats(&tx)?;
     tx.commit()?;
     Ok(())
@@ -2768,37 +2713,23 @@ mod mock_embedding_tests {
     /// failure streak so a single transient error does not trip the breaker.
     #[test]
     fn consecutive_provider_failures_trip_circuit_breaker() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
 
-        fn start_flaky_stub(fail_predicate: impl Fn(usize) -> bool + Send + Sync + 'static) -> (String, Arc<AtomicUsize>) {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = listener.local_addr().unwrap();
+        fn start_flaky_stub(fail_predicate: impl Fn(usize) -> bool + Send + 'static) -> (String, Arc<AtomicUsize>) {
             let hits = Arc::new(AtomicUsize::new(0));
             let hits_bg = Arc::clone(&hits);
-            std::thread::spawn(move || {
-                for stream in listener.incoming().flatten() {
-                    let mut stream = stream;
-                    let mut buf = vec![0u8; 4096];
-                    let _ = stream.read(&mut buf);
-                    let n = hits_bg.fetch_add(1, Ordering::SeqCst) + 1;
-                    if fail_predicate(n) {
-                        let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail";
-                        let _ = stream.write_all(resp.as_bytes());
-                    } else {
-                        let body = r#"{"data":[{"index":0,"embedding":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}]}"#;
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        );
-                        let _ = stream.write_all(resp.as_bytes());
-                    }
+            let url = crate::testutil::start_stub_with_status(move |req| {
+                assert!(req["input"][0].as_str().unwrap().contains("end of breaker probe"));
+                let n = hits_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                if fail_predicate(n) {
+                    ("500 Internal Server Error", "fail".into())
+                } else {
+                    let body = r#"{"data":[{"index":0,"embedding":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}]}"#;
+                    ("200 OK", body.into())
                 }
             });
-            (format!("http://{addr}/v1"), hits)
+            (url, hits)
         }
 
         // Case 1: always 500 on 6 distinct files (batch_size=1, concurrency=1).
@@ -2814,8 +2745,10 @@ mod mock_embedding_tests {
         let _ = fs::remove_dir_all(&root);
         let vault = root.join("vault");
         fs::create_dir_all(&vault).unwrap();
+        // Force a request larger than a single 4 KiB read, even on loopback.
+        let padding = "x".repeat(5000);
         for i in 0..6 {
-            fs::write(vault.join(format!("n{i}.md")), format!("# Note {i}\n\nDistinct body number {i} for breaker test.\n")).unwrap();
+            fs::write(vault.join(format!("n{i}.md")), format!("# Note {i}\n\n{padding} end of breaker probe\n")).unwrap();
         }
         let db = root.join("c.sqlite");
         let plan = IndexPlan {
@@ -2823,7 +2756,7 @@ mod mock_embedding_tests {
             db_path: &db,
             collection: "c",
             scan: ScanOptions::default(),
-            chunk: ChunkOptions::default(),
+            chunk: ChunkOptions { target_chars: 8192, ..ChunkOptions::default() },
             dims: 8,
             quant: "int8",
             provider_id: embedder.provider_id(),
@@ -2841,7 +2774,7 @@ mod mock_embedding_tests {
 
         // Case 2: fail only the first batch (HTTP calls 1..=3), then succeed on
         // the rest -> streak resets on batch 2 and the remaining 5 chunks embed.
-        let (url2, _) = start_flaky_stub(|n| n <= 3);
+        let (url2, calls2) = start_flaky_stub(|n| n <= 3);
         let cfg2: crate::config::Config = toml::from_str(&format!(
             "[provider]\nkind = \"openai-compatible\"\nbase_url = \"{url2}\"\nmodel = \"mock-embed\"\nnative_dims = 8\nbatch_size = 1\ntimeout_secs = 2\n"
         ))
@@ -2852,7 +2785,7 @@ mod mock_embedding_tests {
             db_path: &db,
             collection: "c",
             scan: ScanOptions::default(),
-            chunk: ChunkOptions::default(),
+            chunk: plan.chunk,
             dims: 8,
             quant: "int8",
             provider_id: embedder2.provider_id(),
@@ -2864,6 +2797,7 @@ mod mock_embedding_tests {
         assert_eq!(r2.embedded, 5, "transient 1-batch error must not abort remaining batches: {r2:?}");
         assert!(r2.embed_skipped.is_none(), "{r2:?}");
         assert_eq!(r2.pending_chunks, 1);
+        assert_eq!(calls2.load(Ordering::SeqCst), 3 + 5);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -2921,11 +2855,16 @@ mod mock_embedding_tests {
         let c_before = doc_row("c.md");
 
         // Invalid / traversal / missing paths fail explicitly before touching DB.
-        for bad in ["", "../outside.md", "/etc/passwd", "no-such-file.md"] {
+        for bad in ["", "  ", "../outside.md", "/etc/passwd", "no-such-file.md", " a.md"] {
             assert!(
                 index_paths(&mk(true), &[bad.to_string()], true).is_err(),
                 "expected error for `{bad}`"
             );
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&db, vault.join(" a.md")).unwrap();
+            assert!(resolve_target_path(&vault, " a.md", "c").unwrap_err().to_string().contains("escapes"));
         }
 
         // Incremental `--path a.md` without `--force` skips unchanged file.
@@ -3298,6 +3237,136 @@ mod background_refresh_tests {
         parse_stamp(&fs::read_to_string(sync_lock_path(db)).unwrap())
     }
 
+    fn links_fixture(name: &str) -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("keen-w-links-{name}-{}", std::process::id()));
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        fs::write(vault.join("a.md"), "---\nsources: b\n---\n").unwrap();
+        fs::write(vault.join("b.md"), "target").unwrap();
+        fs::write(vault.join("c.md"), "---\nsources: b\n---\nbody").unwrap();
+        (vault, root.join("c.sqlite"))
+    }
+
+    #[test]
+    fn fresh_links_keep_frontmatter_sources_even_without_chunks() {
+        let (vault, db) = links_fixture("full");
+        fs::write(vault.join("a.md"), "---\nsources: [{resource: b, kind: msg}]\n---\n").unwrap();
+        fs::write(vault.join("msg.md"), "not a source").unwrap();
+        let plan = plan_for(&vault, &db);
+        let first = index_collection(&plan, IndexMode::Manual).unwrap();
+        assert_eq!((first.chunks_written, first.links_resolved), (3, 2));
+        assert_eq!(crate::backlink::indegrees(&open_existing(&db).unwrap()).get("b.md"), Some(&2));
+        assert_eq!(index_collection(&plan, IndexMode::Manual).unwrap().links_resolved, 2);
+        fs::remove_dir_all(vault.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn fresh_links_from_targeted_index_skip_backfill() {
+        let (vault, db) = links_fixture("paths");
+        // A schema-only DB is empty too. Fail if an upgrade pass tries to
+        // discard and re-extract the targets just written by the path indexer.
+        open_rw(&db, 8, "int8").unwrap().execute_batch(
+            "CREATE TRIGGER reject_backfill BEFORE DELETE ON link_targets
+             BEGIN SELECT RAISE(ABORT, 'unexpected backfill'); END;",
+        ).unwrap();
+        let plan = plan_for(&vault, &db);
+        let paths = ["a.md".into(), "b.md".into(), "c.md".into()];
+        let first = index_paths(&plan, &paths, false).unwrap();
+        assert_eq!((first.errors, first.links_resolved), (0, 2), "{first:?}");
+        fs::remove_dir_all(vault.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn legacy_links_backfill_preserves_chunkless_targets_and_retries_resolution() {
+        use crate::backlink::{LINKS_DIRTY, LINKS_META, LINKS_REV};
+        let (vault, db) = links_fixture("legacy");
+        let plan = plan_for(&vault, &db);
+        index_collection(&plan, IndexMode::Manual).unwrap();
+        let conn = open_rw(&db, 8, "int8").unwrap();
+        conn.execute_batch(
+            "DELETE FROM meta WHERE k = 'links_rev';
+             DELETE FROM links;
+             DELETE FROM link_targets;
+             INSERT INTO link_targets VALUES ('a.md', 'b'), ('c.md', 'a');
+             CREATE TRIGGER fail_resolution BEFORE INSERT ON links
+             BEGIN SELECT RAISE(ABORT, 'resolution failed'); END;",
+        ).unwrap();
+        // A document commit must not turn a missing revision into a finished backfill.
+        fs::write(vault.join("b.md"), "edited target").unwrap();
+        let failed = index_collection(&plan, IndexMode::Manual).unwrap();
+        assert_eq!((failed.errors, failed.updated), (1, 1));
+        assert_eq!(get_meta(&conn, LINKS_META).as_deref(), Some(LINKS_DIRTY));
+        conn.execute_batch(
+            "DROP TRIGGER fail_resolution;
+             CREATE TRIGGER reject_backfill BEFORE DELETE ON link_targets
+             BEGIN SELECT RAISE(ABORT, 'unexpected second backfill'); END;",
+        ).unwrap();
+        let retry = index_collection(&plan, IndexMode::Manual).unwrap();
+        assert_eq!((retry.errors, retry.chunks_written, retry.links_resolved), (0, 0, 2));
+        assert_eq!(crate::backlink::indegrees(&conn).get("b.md"), Some(&2));
+        assert_eq!(get_meta(&conn, LINKS_META).as_deref(), Some(LINKS_REV));
+        drop(conn);
+        fs::remove_dir_all(vault.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn idle_index_resolves_links_after_an_interrupted_edit_or_deletion() {
+        let (vault, db) = links_fixture("interrupted");
+        let plan = plan_for(&vault, &db);
+        assert_eq!(index_collection(&plan, IndexMode::Manual).unwrap().links_resolved, 2);
+        let conn = open_rw(&db, 8, "int8").unwrap();
+        // Stop after the document commit but before finalize_links.
+        conn.execute_batch(
+            "CREATE TRIGGER interrupt BEFORE INSERT ON meta WHEN NEW.k = 'built_at'
+             BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
+        ).unwrap();
+        fs::write(vault.join("a.md"), "no link").unwrap();
+        assert!(index_paths(&plan, &["a.md".into()], false).unwrap_err().to_string().contains("interrupted"));
+        let retry = index_collection(&plan, IndexMode::Manual).unwrap();
+        assert_eq!((retry.unchanged, retry.links_resolved), (3, 1));
+        fs::remove_file(vault.join("b.md")).unwrap();
+        assert!(index_collection(&plan, IndexMode::Manual).unwrap_err().to_string().contains("interrupted"));
+        let retry = index_collection(&plan, IndexMode::Manual).unwrap();
+        assert_eq!((retry.unchanged, retry.links_resolved), (2, 0));
+        drop(conn);
+        fs::remove_dir_all(vault.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn forced_path_repairs_lost_links_without_reembedding_other_notes() {
+        let (vault, db) = links_fixture("force");
+        let (url, log) = start_stub();
+        let cfg: crate::config::Config = toml::from_str(&format!(
+            "[provider]\nkind = 'openai-compatible'\nbase_url = '{url}'\nmodel = 'mock-embed'\nnative_dims = 8\n"
+        )).unwrap();
+        let embedder = Embedder::from_config(&cfg).unwrap().unwrap();
+        let mut plan = IndexPlan {
+            provider_id: embedder.provider_id(),
+            model_id: embedder.model_id(),
+            embed: Some(EmbedPass { embedder: &embedder, concurrency: 1, max_pending: 0 }),
+            ..plan_for(&vault, &db)
+        };
+        assert_eq!(index_collection(&plan, IndexMode::Manual).unwrap().embedded, 2);
+        let conn = open_rw(&db, 8, "int8").unwrap();
+        conn.execute_batch(
+            "DELETE FROM link_targets WHERE src_path = 'a.md';
+             DELETE FROM links WHERE src_path = 'a.md';",
+        ).unwrap();
+        plan.embed = None;
+        let target = ["a.md".into()];
+        assert_eq!(index_paths(&plan, &target, false).unwrap().links_resolved, 1);
+        let restored = index_paths(&plan, &target, true).unwrap();
+        assert_eq!((restored.updated, restored.chunks_written, restored.links_resolved), (1, 0, 2));
+        // A leading space distinguishes this source from its embedded neighbour.
+        fs::write(vault.join(" b.md"), "---\nsources: b\n---\n").unwrap();
+        let spaced = index_paths(&plan, &[" b.md".into()], true).unwrap();
+        assert_eq!(crate::vector::count_vectors(&conn).unwrap(), 2);
+        assert_eq!((spaced.indexed, spaced.links_resolved), (1, 3));
+        assert_eq!(log.lock().unwrap().len(), 2);
+        drop(conn);
+        fs::remove_dir_all(vault.parent().unwrap()).unwrap();
+    }
+
     #[test]
     fn refresh_detects_same_size_edits_within_the_same_second() {
         let root = std::env::temp_dir().join(format!("keen-w-subsec-{}", std::process::id()));
@@ -3477,7 +3546,7 @@ mod background_refresh_tests {
 
         // The spend guard: the backlog is reported, never sent, and the stamp
         // keeps the next search from re-triggering it on every query.
-        let (url, _log) = start_stub();
+        let (url, log) = start_stub();
         let cfg: crate::config::Config = toml::from_str(&format!(
             "[provider]\nkind = \"openai-compatible\"\nbase_url = \"{url}\"\nmodel = \"mock-embed\"\nnative_dims = 8\nbatch_size = 32\n"
         ))
@@ -3499,6 +3568,23 @@ mod background_refresh_tests {
             "{:?}",
             stamp(&db)
         );
+        assert!(log.lock().unwrap().is_empty());
+
+        // An old queue misses b.md and names a vanished file. A targeted run
+        // may embed only a.md, then the full run must still discover b.md.
+        let conn = open_rw(&db, 8, "int8").unwrap();
+        let legacy = r#"["a.md","gone.md"]"#;
+        upsert_meta(&conn, "auto_sync_pending_embed", legacy).unwrap();
+        let one = index_paths(&guarded, &["a.md".into()], false).unwrap();
+        assert_eq!((one.unchanged, one.embedded, one.pending_chunks), (1, 1, 1));
+        assert!(log.lock().unwrap()[0].contains("first note"));
+        assert_eq!(get_meta(&conn, "auto_sync_pending_embed").as_deref(), Some(legacy));
+        let rest = index_collection(&guarded, IndexMode::Background).unwrap();
+        assert_eq!((rest.unchanged, rest.embedded, rest.pending_chunks), (2, 1, 0));
+        assert!(log.lock().unwrap()[1].contains("second note"));
+        assert!(matches!(stamp(&db), Some(SyncStamp::Clean(_))));
+        assert_eq!(get_meta(&conn, "auto_sync_pending_embed").as_deref(), Some(legacy));
+        drop(conn);
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -3547,7 +3633,8 @@ mod background_refresh_tests {
         let report = index_collection(&plan, IndexMode::Manual).unwrap();
         assert_eq!((report.embedded, report.errors, report.pending_chunks), (1, 1, 1), "{report:?}");
         let conn = crate::schema::open_ro(&db).unwrap();
-        assert_eq!(load_pending_embed(&conn), ["a.md"]);
+        assert_eq!(crate::vector::count_missing_for_paths(&conn, &["a.md".into()]).unwrap(), 1);
+        assert_eq!(get_meta(&conn, "auto_sync_pending_embed"), None);
         drop(conn);
 
         fail.store(false, Ordering::Relaxed);
@@ -3569,6 +3656,69 @@ mod background_refresh_tests {
             }),
             ..plan_for(vault, db)
         }
+    }
+
+    #[test]
+    fn embed_limit_counts_a_missing_mapping_before_sending() {
+        let root = std::env::temp_dir().join(format!("keen-w-map-limit-{}", std::process::id()));
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        let db = root.join("c.sqlite");
+        let (url, log) = start_stub();
+        let cfg: crate::config::Config = toml::from_str(&format!(
+            "[provider]\nkind = 'openai-compatible'\nbase_url = '{url}'\nmodel = 'mock-embed'\nnative_dims = 8\n"
+        )).unwrap();
+        let embedder = Embedder::from_config(&cfg).unwrap().unwrap();
+        let mut plan = legacy_blob_plan(&vault, &db, &embedder);
+        plan.embed.as_mut().unwrap().max_pending = 1;
+        fs::write(vault.join("a.md"), "first note").unwrap();
+        assert_eq!(index_collection(&plan, IndexMode::Manual).unwrap().embedded, 1);
+        log.lock().unwrap().clear();
+        let idle = index_collection(&plan, IndexMode::Manual).unwrap();
+        assert_eq!((idle.unchanged, idle.embedded, idle.pending_chunks), (1, 0, 0));
+        assert!(idle.embed_skipped.is_none() && log.lock().unwrap().is_empty());
+
+        let conn = open_rw(&db, 4, "f32").unwrap();
+        conn.execute("DELETE FROM vectors", []).unwrap(); // The stored vec row survives.
+        fs::write(vault.join("b.md"), "second note").unwrap();
+        let result = index_collection(&plan, IndexMode::Manual);
+        assert_eq!(log.lock().unwrap().len(), 0, "{result:?}");
+        let report = result.unwrap();
+        assert_eq!((report.errors, report.embedded, report.pending_chunks), (0, 0, 2));
+        assert!(report.embed_skipped.unwrap().contains("2 chunks"));
+        assert_eq!(crate::vector::count_vectors(&conn).unwrap(), 1);
+        drop(conn);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn embed_limit_blocks_the_first_batch_when_orphans_hide_later_batches() {
+        let root = std::env::temp_dir().join(format!("keen-w-orphan-limit-{}", std::process::id()));
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        for i in 1..=3 {
+            fs::write(vault.join(format!("{i}.md")), format!("note {i}")).unwrap();
+        }
+        let db = root.join("c.sqlite");
+        let (url, log) = start_stub();
+        let cfg: crate::config::Config = toml::from_str(&format!(
+            "[provider]\nkind = 'openai-compatible'\nbase_url = '{url}'\nmodel = 'mock-embed'\nnative_dims = 8\nbatch_size = 1\n"
+        )).unwrap();
+        let embedder = Embedder::from_config(&cfg).unwrap().unwrap();
+        let mut plan = legacy_blob_plan(&vault, &db, &embedder);
+        plan.embed.as_mut().unwrap().max_pending = 1;
+        let conn = open_rw(&db, 4, "f32").unwrap();
+        for orphan in [101, 102] {
+            crate::vector::store_blob(&conn, orphan, &crate::vector::f32_blob(&[1.0; 4]), "f32").unwrap();
+        }
+        let report = index_collection(&plan, IndexMode::Background).unwrap();
+        assert_eq!(log.lock().unwrap().len(), 0, "{report:?}");
+        assert_eq!((report.errors, report.embedded, report.pending_chunks), (0, 0, 3));
+        assert!(report.embed_skipped.unwrap().contains("3 chunks"));
+        assert!(matches!(stamp(&db), Some(SyncStamp::Backoff { phase, .. }) if phase == "embed_limit"));
+        assert_eq!(crate::vector::count_vectors(&conn).unwrap(), 2);
+        drop(conn);
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn seed_legacy_blob(conn: &Connection, path: &str, seq: i64) -> Vec<u8> {
@@ -4000,12 +4150,26 @@ mod background_refresh_tests {
         };
         let report = index_collection(&plan, IndexMode::Manual).unwrap();
         assert_eq!(report.indexed, 1);
+        assert_eq!(report.ignored_by_ignore_files, ["ignored.md"]);
         assert_eq!(report.scan_warnings.len(), 1, "{:?}", report.scan_warnings);
         assert!(
             report.scan_warnings[0].contains(".gitignore"),
             "{:?}",
             report.scan_warnings
         );
+        let bg = index_collection(&plan, IndexMode::Background).unwrap();
+        assert_eq!((bg.scanned, bg.unchanged, bg.removed), (1, 1, 0));
+        assert_eq!(bg.scan_warnings, report.scan_warnings);
+        assert!(bg.ignored_by_ignore_files.is_empty());
+
+        // If the next walk cannot even open the root, absence is not a deletion.
+        fs::rename(&vault, root.join("away")).unwrap();
+        let err = index_collection(&plan, IndexMode::Background).unwrap_err();
+        assert!(err.to_string().contains("incomplete vault scan"));
+        let conn = open_ro(&db).unwrap();
+        let kept: String = conn.query_row("SELECT path FROM docs WHERE active = 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, "keep.md");
+        drop(conn);
         let _ = fs::remove_dir_all(&root);
     }
 }

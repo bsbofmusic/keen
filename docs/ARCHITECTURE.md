@@ -2,7 +2,7 @@
 
 `keen` reads Markdown and keeps a derived SQLite index for each collection. The CLI and the five read-only MCP tools share the same Rust search engine. SQLite FTS5 weighted BM25 works offline. An embedding provider adds exact vector search through `sqlite-vec`. A reranker can score passages from either source.
 
-**Upgrading from v0.6.0 to v0.6.1.** Keep the same embedding profile and chunking strategy (`window` or `markdown`). `FORMAT_REV` stays at `3`, and the FTS and link revisions are unchanged. The upgrade preserves `profile_hash`, `text_hash` and `chunk_id`. A normal `keen index` skips unchanged documents, including their stored line ranges. No migration or re-embedding is required. See the [changelog](../CHANGELOG.md) for release history.
+**Upgrading from v0.6.1 to v0.6.2.** Keep your embedding profile and current `window` or `markdown` strategy. `FORMAT_REV` stays at `3`, `fts_rev` and `links_rev` at `2`. The upgrade preserves `profile_hash`, `text_hash` and `chunk_id`. Existing indexes and vectors work immediately. An unchanged file keeps its stored line ranges and links. If a note containing only YAML lost a `sources` link, [repair that note](#repair-a-missing-backlink). See the [changelog](../CHANGELOG.md#v062-2026-12-24) for the other changes.
 
 ## Install
 
@@ -25,7 +25,7 @@ CFLAGS_x86_64_unknown_linux_musl="-include $PWD/scripts/musl-compat.h" \
 | Config | `~/.config/keen/config.toml` | `%APPDATA%\keen\config.toml` | `--config` or `KEEN_CONFIG` |
 | Index directory | `~/.local/state/keen` | `%LOCALAPPDATA%\keen` | `--index-dir` or `KEEN_INDEX_DIR` |
 
-`keen init --path ~/notes` creates an offline config (`kind = "none"`, `embed = false`) and builds the keyword index. To start a new hybrid collection, supply `--base-url`, `--model`, `--dims` and, if needed, `--api-key-file` at initialization. `init` still skips embedding. Run `keen index` to fill the vectors.
+`keen init --path ~/notes` creates an offline config (`kind = "none"`, `embed = false`) and builds the keyword index. To start a new hybrid collection, supply `--base-url`, `--model`, `--dims` and, if needed, `--api-key-file` at initialization. `init` still skips embedding. Run `keen index` to fill the vectors. Repeating `init` for the same collection accepts a provider URL with or without trailing slashes. A different endpoint, model, dimension or key file still prevents config reuse.
 
 Here is a hybrid example. Omit `[reranker]` and its subtable to run without a reranker. Use a separate key file for each service. On Unix, group or other permissions on a key file are rejected. Use mode `0600`. Omit the key for local services that need no authentication.
 
@@ -117,14 +117,24 @@ dir_descriptions = { policy = "Current decisions" }
 
 ### Two layers of switches
 
-Model settings determine which capabilities are available. `[search].full_blood` defaults to `true` and enables available mechanisms, subject to the exceptions below. A configured reranker URL and model can activate reranking even with `[reranker].enabled = false`. Use `full_blood = false` to follow individual settings, or override the master switch for one call with `--full-blood on|off` or MCP `full_blood`.
+Model settings determine which capabilities are available. `[search].full_blood` defaults to `true` and enables available mechanisms, subject to the exceptions below. Use `full_blood = false` to follow individual settings. Override it for one call with `--full-blood on|off` or MCP `full_blood`.
 
-`keen status` shows 18 `switches` with `configured`, `effective`, `overridden` and `available` values. `search --explain` reports the request’s states under `routing.switches`. Unqualified keys below belong to `[search]`.
+With a reranker `base_url` and `model` configured, the following settings control automatic reranking. A remote reranker receives the query and selected passages and may charge per request.
+
+| `[reranker].enabled` | `full_blood = true` (default) | `full_blood = false` |
+|---|---|---|
+| Omitted | On | Off |
+| `false` | Off | Off |
+| `true` | On | On |
+
+`--rerank on` or MCP `rerank: true` requests reranking for one hybrid search even when automatic reranking is off. `--rerank off` or `rerank: false` skips it. `--mode lexical` rejects a request to rerank. `keen doctor` skips the key check for a disabled reranker and reports an explicitly enabled one with a missing URL or model as misconfigured.
+
+`keen status` shows 18 `switches` with `configured`, `effective`, `overridden` and `available` values. `search --explain` reports the current request’s settings under `routing.switches`, including the rerank override. Check `score_breakdown.rerank_applied` to see whether the model scored a hit. Unqualified keys below belong to `[search]`.
 
 | State | Setting or prerequisite |
 |---|---|
 | `vectors` | `[provider]` with an embedding model. Only collections with `embed = true` can use it. |
-| `rerank` | `[reranker].enabled` defaults to `false`. Requires `base_url` and `model`. |
+| `rerank` | Requires `base_url` and `model`. Only an omitted `[reranker].enabled` follows `full_blood`. |
 | `margin_bypass` | `[reranker.margin_bypass].enabled` defaults to `true`. Requires the reranker. |
 | `query_cache` | `query_cache_enabled` requires vectors. Explicit `false` wins. |
 | `proximity_boost` | `proximity_boost` enables FTS5 NEAR evidence. |
@@ -164,18 +174,18 @@ keen mcp
 
 `--collection` and `--collections` are aliases for `search`, `miss`, `get` and `index`. Repeat the flag or pass comma-separated names. By default `search`, `miss` and `index` use collections with `include_by_default = true`. `get` searches all configured collections by default. `index --collection all` includes every configured collection.
 
-CLI data goes to stdout as JSON. Top-level argument parsing errors exit 2. Runtime errors exit 1 and normally emit JSON on stderr. `doctor` and partial `index` runs still print reports on stdout. The MCP command uses stdout for JSON-RPC.
+CLI data goes to stdout as JSON. Top-level argument parsing errors such as `--limit abc` exit 2. A parsed request outside its bounds, such as `--limit 0`, exits 1. Runtime failures, including invalid arguments forwarded to `keen mcp`, also exit 1. Read JSON errors on stderr. `doctor` and partial `index` runs still print reports on stdout. The MCP server uses stdout for JSON-RPC.
 
 | Input | Bound |
 |---|---|
-| Query and `--lex` | 2,048 UTF-8 bytes per query, up to 8 hints of 512 bytes each |
+| Query and `--lex` | 2,048 UTF-8 bytes per query, up to 8 hints of 512 bytes each. Repeated hints count toward the input limit. |
 | Search | `limit` 1–50, `min_score` 0–1, `context_chunks` 0–3 |
 | Operators and filters | Up to 16 exclusions, filter nesting depth 64 |
-| Get | At most 50 IDs, `from_line` ≥ 1, `max_lines` 1–2,000 (default 400), `max_bytes` ≥ 1 when supplied |
+| Get | At most 50 distinct IDs, `from_line` ≥ 1, `max_lines` 1–2,000 (default 400), `max_bytes` ≥ 1 when supplied |
 
 ### Reading under a byte budget
 
-`keen get --ids <chunk_id>` returns indexed text. `--path` alone returns overlapping indexed chunks. Add `--from-line` or `--max-lines` to read a window from the current Markdown file. Only indexed paths are eligible. `stale: true` indicates a change since indexing.
+`keen get` and MCP `keen_get` validate each lookup once. Choose IDs or a path. Keen trims IDs, discards blanks and keeps the first occurrence of each ID. `keen get --ids <chunk_id>` returns indexed text. `--path` alone returns overlapping indexed chunks. Add `--from-line` or `--max-lines` to a path to read a window from the current Markdown file. Only indexed paths are eligible. `stale: true` indicates a change since indexing.
 
 `--max-bytes` bounds the compact UTF-8 JSON response, including the CLI newline and excluding the MCP envelope. A partial response keeps whole lines or chunks and supplies `truncated: true` with `next_line` or `next_id`. Resume with `--from-line` or the remaining IDs. If a single line cannot fit, raise the budget to `next_chunk_bytes` or use the search hit’s `chunk_id` with `--ids`. Reducing `max_lines` cannot split a line. A budget too small even for the minimal response produces an error. The reader reuses open connections and avoids repeatedly serializing the entire response to size it.
 
@@ -187,7 +197,7 @@ With mode omitted, pure quoted phrases, error codes like `E0425`, paths like `a/
 
 SQLite FTS5 uses `bm25(fts, 0.0, 3.0, 4.0, 2.0, 1.0, 0.5)` over `chunk_id` (unindexed), path, title, heading, body and tags. The leading zero keeps the weights aligned. Lower raw scores rank higher. The normalized score is `abs(raw) / (1 + abs(raw))`. The status key `bm25f` is the existing API name for this weighted SQLite function. The contentless FTS index holds tokens. Rust builds snippets from `chunks.text`.
 
-An FTS match for `a/b/c` can also find `a b c`. The lexical arm verifies strict tokens and single ASCII tokens ending in `+` or `#` against original fields. Bare `C++` remains eligible for semantic retrieval. Quote `"C++"` to require literal spelling across both arms. Each pass of a quoted lookup ranks IDs and scores in a single query, then streams rows for field verification until enough survive. This avoids re-sorting every page.
+An FTS match for `a/b/c` can also find `a b c`. The lexical arm verifies strict tokens and single ASCII tokens ending in `+` or `#` against original fields. Bare `C++` remains eligible for semantic retrieval. Quote `"C++"` to require the symbols in both searches. Quoted phrases preserve punctuation, ignore case and collapse whitespace. Spaces between CJK characters are optional. Each pass of a quoted lookup ranks IDs and scores in a single query, then streams rows for field verification until enough survive. This avoids re-sorting every page.
 
 Quoted phrases and exclusions use **path, title, heading, body and tags**. Lexical, vector and proximity searches share the exclusion checks. Safe bare exclusions can run before KNN selection. A generated breadcrumb label such as `path`, `status` or `source` alone cannot exclude a chunk. The original fields still count. `--lex` and `[synonyms].groups` supply additional, damped lexical evidence.
 
@@ -212,7 +222,7 @@ Reciprocal rank fusion (RRF) merges lists by `(collection, chunk_id)`. The base 
 1. **Choose the pool.** Rank by relevance before bonuses. Automatic `margin_bypass` requires a direct main-query lexical match in first place, a score of at least `floor` (0.60) and a lead of at least `margin` (0.15). A single direct hit with `min_score = 0` can also skip an optional call. `--rerank on` bypasses both shortcuts. An optional call can be skipped when its time budget runs out.
 2. **Reserve a place per collection.** The ordinary pool starts with `candidates` (default 40) and can grow to accommodate the requested limit or collection count. Reserve the highest-ranked hit from each collection while space remains, then fill by relevance. Keep initial ranks for blending.
 3. **Prepare inputs.** Read `docs.title`, `chunks.heading` and `chunks.text` from SQLite without opening source files. Prepend `Title:` and a distinct `Section:` when available, followed by the passage. Long inline `data:image` base64 payloads are folded during chunking and in rendered titles and headings. Identical rendered inputs are scored once and mapped back to the original candidates. Collection descriptions never enter this text.
-4. **Blend scores.** For direct lexical matches the QMD-style rerank weight is 0.25 at ranks 1–3, 0.40 at 4–10 and 0.60 afterwards. A candidate lacking direct evidence or scoring below 0.20 on rerank uses 0.75. Below 0.20 it receives no bonuses. A successful rerank admits only judged hits to normal results. The diagnostic pool keeps judged hits ahead of the unjudged tail.
+4. **Blend scores.** For direct lexical matches the QMD-style rerank weight is 0.25 at ranks 1–3, 0.40 at 4–10 and 0.60 afterwards. A candidate lacking direct evidence or scoring below 0.20 on rerank uses 0.75. Below 0.20 it receives no bonuses. After a successful rerank, only scored hits remain eligible. `keen miss` observes that same decision.
 5. **Apply bonuses.** Add bounded recency, proximity and backlink contributions after reranking. Empty `links` tables skip per-path in-degree queries. The `[[wikilink]]` and frontmatter `sources` graph contributes at most 0.05. `--explain` shows `rerank_applied`, `rerank_weight`, the individual boosts and final score.
 
 **Zero lexical hits.** With the default confidence signal, `vector_only_no_lexical_support` identifies a vector-only pool. A best cosine below `[provider.off_topic].low` (default 0.35) stops the search with `vector_only_low_cosine`. Otherwise, with lexical grounding enabled, at most 16 candidates go to the reranker. This check can admit cross-language matches and paraphrases. It uses rerank scores alone, with no bonuses.
@@ -223,7 +233,9 @@ Reciprocal rank fusion (RRF) merges lists by `(collection, chunk_id)`. The base 
 | Best score at least 0.55 | Emit `vector_only_rerank_verified` and keep only judged hits scoring at least 0.35 before normal pruning. `off_topic` is `medium` or, from 0.70, `high`. |
 | Only fallback or hint matches, no direct lexical hit, best rerank score below 0.35 | With both signal and grounding enabled, suppress these weak matches with `suppressed:low_confidence_fallback`. |
 
-`off_topic` appears at the top level when available, even without `--explain`. Setting `off_topic_lexical_grounding = false` disables the rerank verification requirement. The low-cosine guard still applies while `off_topic_signal` is enabled. `keen miss` distinguishes low cosine from missing lexical support without a successful rerank.
+`off_topic` appears at the top level when available, even without `--explain`. The `high` setting (default 0.62) labels cosine similarity. It cannot establish that a passage answers the question. In the [bilingual test](SEMANTIC-CHECK.md), a cutoff of 0.62 would have kept one correct BGE answer out of 32 answerable queries. E5 would have returned hits on all 96 unanswerable queries, including a weight limit for a question about bag dimensions.
+
+If you want to inspect unverified matches, set `off_topic_lexical_grounding = false` under `[search]`. This can return irrelevant hits and also relaxes the fallback check. With `off_topic_signal` active the `low` guard still applies. Ordinary reranking can still run. To avoid reranking costs, turn it off separately.
 
 ### Recency uses a business date
 
@@ -237,7 +249,9 @@ Omit the half-life or set it to zero to disable decay. `--explain` includes `rec
 
 ### Diversity and result views
 
-For multiple chunk results with MMR enabled and `mmr_lambda < 1`, keep the first candidate per `chunks.text_hash`. Apply the score floor, adjacent deduplication and per-document quota in order. Two hits from the same collection and path count as adjacent when their `seq` values differ by at most one. This protects nonadjacent windows sharing a single long source line.
+Keen drops hits below `min_score`, then checks candidates in score order. Only a passage that passes all active filters can occupy a slot for its file, block an adjacent passage or reserve a `chunks.text_hash`. Adjacency means the same collection and path with `seq` values at most one apart. Identical bodies collapse across files when MMR is enabled, `mmr_lambda < 1` and `limit > 1`.
+
+For example, two files each contain paragraphs A and B. With one result per file, keeping A from the first file rules out B there. B is still eligible in the second file. Rejecting its copy of A leaves the second file’s slot free.
 
 After quotas, MMR considers up to `max(limit, 40)` survivors. It reuses passages read for reranking and loads only missing bodies. Similarity is the Jaccard index of character trigram sets. Each selection weighs relevance against maximum similarity to passages already chosen. AutoCut trims at a score cliff. Only the remaining hits need snippets and neighbour windows.
 
@@ -255,7 +269,7 @@ After quotas, MMR considers up to `max(limit, 40)` survivors. It reuses passages
 | `keen_doctor` | Local configuration, credentials, collection health and diagnostic log summary |
 | `keen_metadata` | Frontmatter fields and value distributions for a required `collection` and optional `key` |
 
-`collections` accepts an array or a comma-separated string. `collection` is an alias on search and get. A result carries one text `content` item and matching `structuredContent`. Tool failures use `isError: true` and a JSON error object. For parameterless calls omit `arguments` or pass `{}`. Explicit `arguments: null` fails at the JSON-RPC layer with `-32602`.
+`collections` accepts an array or a comma-separated string. `collection` is an alias on search and get. A result carries one text `content` item and matching `structuredContent`. Invalid tool inputs and failed lookups return `isError: true` and `{"ok": false, "error": "..."}`. Oversized queries and hints report `invalid params`. A lookup that finds no requested IDs reports `not_found`. For `keen_status` and `keen_doctor` omit `arguments` or pass `{}`. Explicit `arguments: null` fails at the JSON-RPC layer with `-32602`. A live smoke query and a miss trace are CLI operations.
 
 ## Design invariants
 
@@ -271,22 +285,63 @@ The writer shares `doc_hash_of` and a CommonMark pass for headings and links. In
 
 ### Indexing and background refresh
 
-`keen index` compares file size and modification timestamps, then uses content hashes to avoid redundant work. `.gitignore`, `.ignore` and `.keenignore` apply inside the collection root when `respect_ignore` is enabled. `exclude_globs` always apply. `ignored_by_ignore_files` reports affected Markdown files. `failed_documents` records unreadable, invalid UTF-8 or oversized files (64 MiB limit) for retry. A partial pass reports `ok: false`, `partial: true` and exits nonzero.
+`keen index` compares file size and modification timestamps, then uses content hashes to avoid redundant work. `.gitignore`, `.ignore` and `.keenignore` apply inside the collection root when `respect_ignore` is enabled. `exclude_globs` always apply. A manual full index lists affected Markdown files in `ignored_by_ignore_files`. Background refreshes apply the same rules and log warnings but skip the extra walk to list ignored paths and the unused CLI report. An incomplete directory walk stops the update before unseen files can count as deletions.
 
-`--no-embed` keeps the configured profile and skips the embedding pass. A positive `[index].embed_limit` or `--embed-limit N` skips that pass when more than N chunks are waiting. The default 0 is unlimited. `--embed-all` overrides the cap. Check `embed_skipped` and `pending_chunks`. Same-run vector reuse and a three-consecutive-failure circuit breaker bound repeated requests. Repeated `--path` flags require one named collection. `--force` clears and rebuilds only those files’ chunks, links and vectors.
+`failed_documents` records unreadable, invalid UTF-8 or oversized files (64 MiB limit) for retry. A partial manual pass reports `ok: false`, `partial: true` and exits nonzero. Repeated `--path` flags require one named collection and follow its scan rules. `--force` clears only the selected files’ chunks, links and vectors before rebuilding them.
+
+Keen ignores the old `auto_sync_pending_embed` path list. A targeted pass considers only the requested paths for embedding. `--no-embed` keeps the configured profile and skips embedding for this run. A later embedding pass can still fill the gaps.
+
+`[index].embed_limit` defaults to `0` (unlimited). A positive limit in the config or `--embed-limit N` applies **per collection**. Before sending the first batch, keen checks how many chunks in scope lack vectors. If more than N are waiting, it skips embedding for that collection. Two collections with N each can send 2N chunks in one run. `--embed-all` overrides the cap. Check `embed_skipped` and `pending_chunks`. Keen reuses identical vectors within a run and stops scheduling batches after three consecutive embedding failures.
 
 Once the answer is ready, search closes collection readers before checking each built collection’s `.sqlite.sync` stamp and non-blocking lock. The default cooldown is 60 seconds. One detached `keen index --background` process handles eligible collections with null stdio, a separate session and best-effort `nice +10` on Unix, or no console window on Windows. An explicit lexical search passes `--no-embed` to the child. `auto_sync = false` or `KEEN_NO_BG_SPAWN=1` prevents spawning.
 
 The stamp records a clean timestamp, `spawning`, `running` or `backoff`. A live lock prevents a duplicate refresh. `notes` reports `index_refresh:<collection>:requested`, `:running` or `:skipped:<reason>`. Results reflect the index available to the foreground request. `keen prune` lists orphans, and `--apply` removes eligible ones while skipping locked collections.
 
+### Repair a missing backlink
+
+Suppose `a.md` consists entirely of YAML frontmatter with `sources: b`, pointing to `b.md`. There is no paragraph to search in `a.md`, but the reference contributes to the backlink count for `b.md`. A fresh full or targeted index now resolves the targets collected while reading each note. It skips a second extraction pass that could lose links from notes without chunks.
+
+For `sources: [{resource: b, kind: msg}, {path: c.md}]`, keen links to `b.md` and `c.md`. With `resource` or `path` present, it ignores sibling attributes such as `kind`.
+
+`links_rev` stays at `2`. A v0.6.1 index missing such a link will keep skipping the unchanged source. **Only for an affected frontmatter-only source**, substitute its collection and relative path here.
+
+```bash
+keen index --collection notes --path a.md --force --no-embed
+```
+
+Select the file containing `sources`. The command sends no embedding request and leaves other files’ vectors intact. Avoid this repair on ordinary notes with body text because `--force` removes their stored vectors and `--no-embed` leaves replacements pending.
+
 ### Diagnostics
 
-`keen status` reports 34 mechanisms, the 18 switch states and capabilities (`bm25f`, `vectors`, `reranker`, `query_cache`). `vectors_pending` indicates missing vector rows for collections configured to embed. A backlog can make `doctor` report `degraded` with exit 0. A failed check yields `failing` and exit 1. `keen doctor --smoke-query <text>` runs a live query without the query cache, margin bypass or background refresh and requires a hit.
+`keen status` reports 34 mechanisms, the 18 switch states and capabilities (`bm25f`, `vectors`, `reranker`, `query_cache`). For collections configured to embed, `vectors_pending` estimates the backlog as `max(0, chunks - vectors)`. Stray vector rows can make this estimate too low. A backlog can make `doctor` report `degraded` with exit 0. A failed check yields `failing` and exit 1. `keen doctor --smoke-query <text>` runs a live query without the query cache, margin bypass or background refresh. It can incur model costs. A hit with a provider error counts as degraded. The check fails if there are no hits.
 
 `diaglog` stores JSON lines in `keen.log` and one backup, `keen.log.1`, each capped at 1 MiB (2 MiB combined). Every append takes a non-blocking `try_lock` before checking size, including after rotation. Contention can drop an event. `doctor` scans up to 1 MiB **total** across both files, starting with the active log, to count refreshes and slow searches over 24 hours. `tail_bytes_scanned` reports coverage. If `counts_24h_truncated` is true, treat the counts as lower bounds.
 
+### Diagnosing a missing note
+
+```bash
+keen miss --collection notes --path cashflow.md --query 'cashflow -draft' --filter "status == 'stable'"
+```
+
+Give the expected collection-relative path, the original query and any filter. `keen miss` checks indexed chunks and the filter before spending a model request. If the file is eligible, it traces one search with the configured defaults, including `limit` and `min_score`. It does not inherit flags from an earlier search or launch a background refresh. An exclusion can require extra local retrieval without the exclusion, reusing the query vector when available. The diagnosis adds no repeat model call.
+
+Read `found`, `dropped_at`, `stages[].detail` and `notes`. A miss is a successful diagnosis. The file survives a stage if any of its chunks survives. In `notes`, `rerank_skipped:soft_budget_exhausted` indicates there was too little time to start optional reranking. A `rerank_unavailable` error indicates a problem preparing or running the request.
+
+| `dropped_at` | What happened |
+|---|---|
+| `index_presence` or `metadata_filter` | No indexed chunks for that path in the selected collections, or none matched the filter. |
+| `query_exclusion` | Removing an exclusion revealed a matching chunk. The detail identifies the exclusion. |
+| `rrf_fusion` | Neither keyword nor vector retrieval returned a chunk of this file. |
+| `off_topic_suppression` | The entire batch was hidden. Check the detail for low cosine, unavailable or failed verification, or weak scores. |
+| `rerank_window` | The file had candidates, but none reached the reranker. |
+| `vector_verification` | The vector-only batch passed. This file’s best rerank score fell below 0.35. |
+| `relevance_floor` | The best eligible score fell below `min_score`. |
+| `prune_or_limit` | The detail distinguishes duplicate and quota filtering from missing the final selection. |
+| `autocut` | The file made the selection but fell below a sharp score drop. |
+
 ## Measured numbers
 
+- **v0.6.2 miss trace.** In an uncached two-candidate vector-only test, the reranker returned 0.90 and 0.25. v0.6.1 made three embedding requests and three reranking requests and blamed the ten-result limit, although only one hit survived. v0.6.2 made one request to each model and reported `vector_verification` for the second file. The counts apply to this test.
 - **v0.6.1 document filtering.** On a 157,933-chunk reference collection, one metadata filter selected 9,122 chunks. Four alternating runs of the old and new SQL with the same query vector reduced median filtered KNN time from 1,618 to 201 ms (about 8×). All 80 row IDs and distances matched in order each time. This measures the filtered KNN step only.
 - **[v0.6.1 Linux assets](https://github.com/bsbofmusic/keen/releases/tag/v0.6.1).** Unpacked static binaries measured 17,066,432 bytes (16.28 MiB) on x86-64 and 14,096,856 bytes (13.44 MiB) on ARM64.
 - **[Historical benchmark, 2026-12-02](https://github.com/bsbofmusic/keen/blob/38c266eb6fe9cd334a181ffe12a17361dd4ba9b1/README.md#measured-production-benchmarks).** On a 2-vCPU host with 21,073 documents and 458,872 chunks, a single lexical query took 17 ms. Hybrid search with reranking measured 556 ms median over 16 queries at four-way concurrency. Reported peak RSS was 16.1 MB. These timings depend on the corpus, hardware and provider.
@@ -294,7 +349,7 @@ The stamp records a clean timestamp, `spawning`, `running` or `backoff`. A live 
 
 ## Upstream dependencies
 
-Direct external dependencies from [Cargo.lock](../Cargo.lock) for v0.6.1, including target-specific crates. [Dependabot](../.github/dependabot.yml) checks Cargo and GitHub Actions weekly.
+Direct external dependencies from [Cargo.lock](../Cargo.lock) for v0.6.2, including target-specific crates. [Dependabot](../.github/dependabot.yml) checks Cargo and GitHub Actions weekly.
 
 | Crate | Locked version | Role |
 |---|---|---|
@@ -323,7 +378,7 @@ Direct external dependencies from [Cargo.lock](../Cargo.lock) for v0.6.1, includ
 
 ### Upgrade and retirement criteria
 
-See the [Keen roadmap](../README.md#keen-roadmap), [upstream candidates](../README.md#upstream-candidates) and [local workarounds](../README.md#when-to-remove-local-code) for current decisions. Use v0.6.1 as the baseline.
+See the [Keen roadmap](../README.md#keen-roadmap), [upstream candidates](../README.md#upstream-candidates) and [local workarounds](../README.md#when-to-remove-local-code) for current decisions. Use v0.6.2 as the baseline for future comparisons. The [bilingual questions](SEMANTIC-CHECK.md) isolate one failure mode. Include ordinary keyword matches and actual end-to-end searches when comparing releases.
 
 | Change under evaluation | Hold constant | Compare before deciding |
 | --- | --- | --- |

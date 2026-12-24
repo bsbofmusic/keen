@@ -135,7 +135,7 @@ fn is_markdown_path(path: &Path) -> bool {
 /// Silent convenience wrapper over [`scan_report`]; call [`scan_report`]
 /// directly when you also want scan warnings and ignored paths as data.
 pub fn scan(root: &Path, opts: &ScanOptions) -> Vec<ScannedFile> {
-    scan_report(root, opts).files
+    scan_report_in(root, opts, None, false).files
 }
 
 /// Walk `root` and return markdown files together with structured warnings and
@@ -147,7 +147,7 @@ pub fn scan(root: &Path, opts: &ScanOptions) -> Vec<ScannedFile> {
 /// have seen the whole vault, otherwise a missing file would look like a
 /// deletion.
 pub fn scan_report(root: &Path, opts: &ScanOptions) -> ScanReport {
-    scan_report_in(root, opts, None)
+    scan_report_in(root, opts, None, true)
 }
 
 fn base_walk(root: &Path, respect_ignore: bool, excludes: Override) -> WalkBuilder {
@@ -168,7 +168,14 @@ fn base_walk(root: &Path, respect_ignore: bool, excludes: Override) -> WalkBuild
     builder
 }
 
-fn scan_report_in(root: &Path, opts: &ScanOptions, subtree: Option<PathBuf>) -> ScanReport {
+/// Listing ignored paths costs a second walk. The first walk always applies
+/// the configured rules and records warnings and incomplete traversal.
+pub(crate) fn scan_report_in(
+    root: &Path,
+    opts: &ScanOptions,
+    subtree: Option<PathBuf>,
+    list_ignored: bool,
+) -> ScanReport {
     let mut report = ScanReport::default();
     if root.file_name().is_some_and(is_skip_dir_name) {
         return report;
@@ -184,7 +191,7 @@ fn scan_report_in(root: &Path, opts: &ScanOptions, subtree: Option<PathBuf>) -> 
     // ignore file. `WalkBuilder::filter_entry` does not run on depth-0 `root`,
     // so seed the flag from `root` and set it for nested directories during
     // traversal.
-    let track_ignored = subtree.is_none() && opts.respect_ignore;
+    let track_ignored = list_ignored && opts.respect_ignore;
     let saw_ignore_file = Arc::new(AtomicBool::new(track_ignored && has_ignore_file(root)));
     let flag = Arc::clone(&saw_ignore_file);
     builder.filter_entry(move |e| {
@@ -351,7 +358,7 @@ pub fn validate_target_file(
             // Keep the collection root for relative filters and ancestor ignore
             // rules. Only the release subtree is needed to select a version.
             let releases_dir = root.join(base).join("releases");
-            let report = scan_report_in(root, opts, Some(releases_dir));
+            let report = scan_report_in(root, opts, Some(releases_dir), false);
             if let Some(err) = report.walk_error {
                 bail!("incomplete release scan: {err}");
             }

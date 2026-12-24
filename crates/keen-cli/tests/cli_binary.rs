@@ -400,6 +400,8 @@ fn well_formed_requests_that_fail_are_exit_1_with_json_on_stderr() {
     sb.index(&[]);
     let cases: &[(&str, &[&str], &str)] = &[
         ("search", &["--query", "x", "--collection", "nosuch"], "nosuch"),
+        ("search", &["--query", &"字".repeat(683)], "query must be at most 2048 bytes, got 2049"),
+        ("search", &["--query", "x", "--lex", &"词".repeat(171)], "lex hint 0 must be at most 512 bytes, got 513"),
         ("search", &["--query", "x", "--limit", "0"], "limit"),
         ("search", &["--query", "x", "--limit", "51"], "limit"),
         ("search", &["--query", "x", "--context-chunks", "4"], "context_chunks"),
@@ -515,10 +517,12 @@ fn lex_hint_recalls_a_note_the_query_alone_misses() {
     twice.assert_code(0);
     assert_eq!(hit_paths(&twice.json())[0], "zym.md");
 
-    // More than eight hints is a range error, reported by helpers::validate_search.
-    let many: Vec<String> = (0..9).flat_map(|i| ["--lex".to_string(), format!("h{i}")]).collect();
+    // The byte limits are inclusive and the CLI counts raw hints, even duplicates.
+    sb.verb("search", &["--query", &"a".repeat(2048), "--lex", &"b".repeat(512)]).assert_code(0);
     let mut args = vec!["--query", "beer"];
-    args.extend(many.iter().map(String::as_str));
+    for _ in 0..9 {
+        args.extend(["--lex", "zymurgy"]);
+    }
     let out = sb.verb("search", &args);
     out.assert_code(1);
     assert!(out.error().contains("lex"), "{}", out.stderr);
@@ -866,9 +870,9 @@ fn doctor_smoke_reports_a_provider_outage_with_cold_and_warm_queries() {
         assert!(check["detail"].as_str().unwrap().contains("HTTP 503"), "{check}");
     }
 
-    // Full blood normally enables this wired reranker even with enabled=false.
+    // Full blood automatically enables a wired reranker when enabled is omitted.
     let mut config = std::fs::read_to_string(&sb.config).unwrap();
-    config.push_str(&format!("\n[reranker]\nenabled = false\nbase_url = {:?}\nmodel = \"stub-rerank\"\n", stub.url));
+    config.push_str(&format!("\n[reranker]\nbase_url = {:?}\nmodel = \"stub-rerank\"\n", stub.url));
     std::fs::write(&sb.config, config).unwrap();
     let out = sb.verb("doctor", &["--smoke-query", "ledger"]);
     out.assert_code(0);
@@ -896,7 +900,6 @@ full_blood = true
 enabled = false
 groups = [["corvidprobe", "bluejay"]]
 [reranker]
-enabled = false
 base_url = {:?}
 model = "stub-rerank"
 "#, stub.url),
@@ -2028,8 +2031,7 @@ fn a_background_refresh_names_the_collection_it_could_not_index() {
 
 #[test]
 fn an_explicit_auto_sync_false_stays_silent_under_default_full_blood() {
-    // `full_blood` defaults to true and forces every retrieval mechanism on;
-    // the background gate spawns processes, so an explicit `false` survives it.
+    // The background gate spawns processes, so full_blood respects an explicit opt-out.
     let sb = Sandbox::build(
         "bg-kill-switch",
         &notes(),
@@ -2478,12 +2480,20 @@ fn init_validates_provider_completeness_and_inputs() {
     assert_eq!(ok.json()["reports"][0]["pending_chunks"], 1);
     assert_eq!(ok.json()["reports"][0]["embedded"], 0);
     sb.run(&init).assert_code(0);
-    let mut mismatch = init;
-    mismatch[6] = "incompatible-model";
     let config = std::fs::read(&cfg_path).unwrap();
-    let refused = sb.run(&mismatch);
-    refused.assert_code(1);
-    assert!(refused.error().contains("provider differs"));
+    let mut equivalent = init;
+    equivalent[4] = "http://127.0.0.1:1/v1//";
+    sb.run(&equivalent).assert_code(0);
+    for (index, value) in [(4, "http://127.0.0.1:1/v2/"), (6, "incompatible-model"), (8, "512")] {
+        let mut mismatch = equivalent;
+        mismatch[index] = value;
+        let refused = sb.run(&mismatch);
+        refused.assert_code(1);
+        assert!(refused.error().contains("provider differs"));
+    }
+    let mut changed_key = equivalent.to_vec();
+    changed_key.extend(["--api-key-file", "another-key"]);
+    assert!(sb.run(&changed_key).assert_code(1).error().contains("provider differs"));
     assert_eq!(std::fs::read(&cfg_path).unwrap(), config);
 }
 

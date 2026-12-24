@@ -156,6 +156,18 @@ pub const MAX_QUERY_BYTES: usize = 2048;
 /// each hint becomes its own BM25F sub-query.
 pub const MAX_LEX_HINT_BYTES: usize = 512;
 
+/// Lets callers classify a byte limit violation without rechecking the input.
+#[derive(Debug)]
+pub struct SearchTextTooLong(String);
+
+impl std::fmt::Display for SearchTextTooLong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SearchTextTooLong {}
+
 /// How many nearest neighbours to fetch when query operators require checking
 /// the original fields after KNN.
 const OPERATOR_KNN_K: usize = 400;
@@ -240,11 +252,7 @@ pub struct OrphanIndex {
 
 enum SearchKind<'a> {
     Normal,
-    Replay(Option<&'a crate::query::Operators>),
-    /// Miss-analysis pool run: same scoring as `Replay`, but keeps *every* fused
-    /// candidate instead of pruning to `req.limit`, so one search answers the
-    /// whole question and no second run with a bigger limit is needed.
-    Pool(Option<&'a crate::query::Operators>),
+    Diagnose(Option<&'a crate::query::Operators>, &'a mut crate::miss::Trace),
     Smoke,
 }
 
@@ -306,27 +314,14 @@ impl<'a> Engine<'a> {
         self.search_inner(req, SearchKind::Smoke)
     }
 
-    /// Diagnostic entry point for [`crate::miss`]: replays the exact same
-    /// retrieval pipeline without mutating the index via `auto_sync` mid-trace.
-    pub(crate) fn search_no_sync(
+    /// Observe a configured search without scheduling a background refresh.
+    pub(crate) fn search_for_miss(
         &self,
         req: &SearchRequest<'_>,
-        ops_override: Option<&crate::query::Operators>,
+        ops: Option<&crate::query::Operators>,
+        diagnostic: &mut crate::miss::Trace,
     ) -> Result<SearchResponse> {
-        self.search_inner(req, SearchKind::Replay(ops_override))
-    }
-
-    /// Miss-analysis pool entry point: one scoring pass that keeps *all* fused
-    /// candidates (`req.limit` is not a prune cap here). `hydrate_and_prune`
-    /// skips the limit so the returned hit set is the full fused order, letting
-    /// [`crate::miss`] answer in a single search instead of re-running when the
-    /// fused count exceeded some pool size.
-    pub(crate) fn search_pool_no_sync(
-        &self,
-        req: &SearchRequest<'_>,
-        ops_override: Option<&crate::query::Operators>,
-    ) -> Result<SearchResponse> {
-        self.search_inner(req, SearchKind::Pool(ops_override))
+        self.search_inner(req, SearchKind::Diagnose(ops, diagnostic))
     }
 
     fn search_inner(
@@ -334,43 +329,48 @@ impl<'a> Engine<'a> {
         req: &SearchRequest<'_>,
         kind: SearchKind<'_>,
     ) -> Result<SearchResponse> {
-        let (allow_auto_sync, live_probe, ops_override, keep_all) = match kind {
-            SearchKind::Normal => (true, false, None, false),
-            SearchKind::Replay(ops) => (false, false, ops, false),
-            SearchKind::Pool(ops) => (false, false, ops, true),
-            SearchKind::Smoke => (false, true, None, false),
+        let (allow_auto_sync, live_probe, ops_override, miss) = match kind {
+            SearchKind::Normal => (true, false, None, None),
+            SearchKind::Diagnose(ops, miss) => (false, false, ops, Some(miss)),
+            SearchKind::Smoke => (false, true, None, None),
         };
-        let mut trace = SearchTrace::new();
+        let mut trace = SearchTrace::new(miss);
 
         let prep = match self.prepare_search(req, ops_override, live_probe, &mut trace)? {
             PrepareOutcome::Ready(prep) => prep,
             PrepareOutcome::Empty(resp) => return Ok(resp),
         };
 
-        let mut recalled = self.recall_candidates(&prep, req.explain, &mut trace);
+        let mut recalled = self.recall_candidates(&prep, req.explain, &mut trace)?;
         let Some(mut scored) = self.fuse_and_score(&recalled, &prep, &mut trace)
         else {
             drop(recalled.open_conns);
             return Ok(self.finalize_response(req, prep, Vec::new(), trace, allow_auto_sync));
         };
 
+        if let Some(m) = trace.diagnostic() { m.fused(&scored); }
         let best = self.maybe_rerank(req, &prep, &mut recalled, &mut scored, live_probe, &mut trace)
             .unwrap_or_else(|err| {
                 trace.notes.push(format!("rerank_unavailable: {err:#}"));
                 None
             });
+        const VECTOR_BATCH_FLOOR: f32 = 0.55;
+        const VECTOR_HIT_FLOOR: f32 = 0.35;
         if recalled.verify_vector_only {
             if let Some(rs) = best {
-                trace.notes.push(format!("vector_only_rerank_max:{rs:.4}"));
+                trace.notes.push(format!("vector_only_rerank_max:{rs:?}"));
             }
             match best {
-                Some(rs) if rs >= 0.55 => {
+                Some(rs) if rs >= VECTOR_BATCH_FLOOR => {
                     trace.routing.off_topic = Some(if rs >= 0.70 { "high" } else { "medium" }.into());
                     trace.notes.push("vector_only_rerank_verified".into());
                 }
                 _ => {
                     trace.notes.push("suppressed:low_confidence_vector_only".into());
-                    if !keep_all { scored.clear(); }
+                    if let Some(m) = trace.diagnostic() {
+                        m.ungrounded(best, VECTOR_BATCH_FLOOR, prep.sw.rerank);
+                    }
+                    scored.clear();
                 }
             }
         } else if prep.sw.off_topic_signal && prep.sw.off_topic_lexical_grounding
@@ -379,14 +379,18 @@ impl<'a> Engine<'a> {
             // An OR-only match can be as accidental as a vector neighbour.
             trace.notes.push("suppressed:low_confidence_fallback".into());
             trace.routing.off_topic = Some("low".into());
-            if !keep_all { scored.clear(); }
+            if let Some(m) = trace.diagnostic() {
+                m.suppressed(best, "Only weak lexical matches were found and reranking rejected the entire batch.".into());
+            }
+            scored.clear();
         }
+        let judged = trace.diagnostic().and_then(|m| m.best_rerank(&scored));
         // A successful rerank pool covers the request. Never let its unjudged
         // tail back in through the score floor, quotas, MMR or AutoCut.
         scored.retain_mut(|h| {
             let bd = h.score_breakdown.as_mut().unwrap();
-            if !keep_all && ((recalled.verify_vector_only && bd.rerank < 0.35)
-                || (best.is_some() && !bd.rerank_applied)) {
+            if (recalled.verify_vector_only && bd.rerank < VECTOR_HIT_FLOOR)
+                || (best.is_some() && !bd.rerank_applied) {
                 return false;
             }
             if !bd.rerank_applied || bd.rerank >= 0.20 {
@@ -399,7 +403,8 @@ impl<'a> Engine<'a> {
         scored.sort_by(|a, b| b.score_breakdown.as_ref().unwrap().rerank_applied
             .cmp(&a.score_breakdown.as_ref().unwrap().rerank_applied)
             .then_with(|| b.score.total_cmp(&a.score)));
-        let mut hits = self.hydrate_and_prune(req, &prep, &mut recalled, scored, keep_all, &mut trace);
+        if let Some(m) = trace.diagnostic() { m.scored(&scored, req.min_score, judged, VECTOR_HIT_FLOOR); }
+        let mut hits = self.hydrate_and_prune(req, &prep, &mut recalled, scored, &mut trace);
         if !req.explain {
             for h in &mut hits { h.score_breakdown = None; }
         }
@@ -425,30 +430,21 @@ impl<'a> Engine<'a> {
 
         // Bound the input before any stage can spend work on it.
         if req.query.len() > MAX_QUERY_BYTES {
-            anyhow::bail!(
+            anyhow::bail!(SearchTextTooLong(format!(
                 "query must be at most {MAX_QUERY_BYTES} bytes, got {}",
                 req.query.len()
-            );
+            )));
         }
         for (i, hint) in req.lex_hints.iter().enumerate() {
             if hint.len() > MAX_LEX_HINT_BYTES {
-                anyhow::bail!(
+                anyhow::bail!(SearchTextTooLong(format!(
                     "lex hint {i} must be at most {MAX_LEX_HINT_BYTES} bytes, got {}",
                     hint.len()
-                );
+                )));
             }
         }
 
         let names = self.resolve_collections(&req.collections)?;
-        if names.is_empty() {
-            trace.notes.push("no collections selected".into());
-            return Ok(PrepareOutcome::Empty(self.empty(
-                req,
-                names,
-                std::mem::take(&mut trace.notes),
-                trace.started,
-            )));
-        }
 
         // Resolve every switch once, here. Nothing below reads `cfg.search.*`
         // directly: a switch with two readers is a switch with two meanings.
@@ -477,21 +473,6 @@ impl<'a> Engine<'a> {
             crate::query::Operators::literal(req.query)
         };
         ops.ensure_quote_anchor()?;
-        if ops.text.trim().is_empty() && ops.phrases.is_empty() {
-            // Preserve the historical routing record on this early return: the
-            // caller asked for a mode and a master switch, so report them even
-            // though nothing was searched.
-            trace.routing.full_blood = base_sw.full_blood;
-            trace.routing.mode = base_sw.mode.as_str().to_string();
-            trace.notes.push("nothing_to_search_for".into());
-            return Ok(PrepareOutcome::Empty(self.empty_routed(
-                req,
-                names,
-                std::mem::take(&mut trace.notes),
-                trace.started,
-                std::mem::take(&mut trace.routing),
-            )));
-        }
 
         // Strict-exact lexical fast path: an unambiguous exact query under the
         // default (omitted) mode, with no explicit rerank, answers from BM25F
@@ -505,7 +486,7 @@ impl<'a> Engine<'a> {
             && req.mode == crate::switches::Mode::Hybrid
             && req.rerank != Some(true)
             && fuse::is_strict_exact_query(&ops);
-        let sw = if fast_path_exact {
+        let mut sw = if fast_path_exact {
             crate::switches::Switches::resolve_for(
                 self.cfg,
                 req.full_blood,
@@ -515,18 +496,22 @@ impl<'a> Engine<'a> {
         } else {
             base_sw.clone()
         };
+        sw.apply_request(req.rerank, &mut trace.notes);
         trace.routing.full_blood = sw.full_blood;
         trace.routing.mode = sw.mode.as_str().to_string();
         if req.explain {
             trace.routing.switches = Some(sw.states.clone());
         }
-        let overridden = sw.overridden_names();
-        if !overridden.is_empty() {
-            trace.notes.push(format!("full_blood_override:{}", overridden.join(",")));
-        }
-        let unavailable = sw.unavailable_names();
-        if !unavailable.is_empty() {
-            trace.notes.push(format!("unavailable:{}", unavailable.join(",")));
+        if names.is_empty() || (ops.text.trim().is_empty() && ops.phrases.is_empty()) {
+            let reason = if names.is_empty() { "no collections selected" } else { "nothing_to_search_for" };
+            trace.notes.push(reason.into());
+            return Ok(PrepareOutcome::Empty(self.empty_routed(
+                req,
+                names,
+                std::mem::take(&mut trace.notes),
+                trace.started,
+                std::mem::take(&mut trace.routing),
+            )));
         }
         if !ops.is_plain() {
             trace.notes.push(format!(
@@ -611,7 +596,7 @@ impl<'a> Engine<'a> {
         prep: &PreparedSearch,
         explain: bool,
         trace: &mut SearchTrace,
-    ) -> RecalledCandidates {
+    ) -> Result<RecalledCandidates> {
         let mut cands = CandidatePool::default();
 
         // A query embedding is only worth paying for when some selected
@@ -949,7 +934,60 @@ impl<'a> Engine<'a> {
         trace.routing.alpha = alpha;
 
         let verify_vector_only = prep.sw.off_topic_lexical_grounding && cands.combined.keyword.is_empty();
-        RecalledCandidates { cands, open_conns, alpha, verify_vector_only, passages: HashMap::new() }
+        if let Some(m) = trace.diagnostic() {
+            let best = |arm: &[(ChunkKey, usize)], scores: &HashMap<ChunkKey, f32>| {
+                arm.iter().filter(|(key, _)| cands.chunk_identity[key].key.1 == m.target)
+                    .min_by_key(|(_, rank)| *rank).map(|(key, rank)| (*rank, scores[key]))
+            };
+            let keyword = best(&cands.combined.keyword, &cands.bm25_norm);
+            let vector = best(&cands.combined.vector, &cands.vec_sim);
+            let excluded = if keyword.is_none() && vector.is_none()
+                && !(prep.ops.excluded.is_empty() && prep.ops.excluded_phrases.is_empty()) {
+                self.find_exclusion(m, phase_ctx, &slots, query_vec.as_deref())?
+            } else {
+                None
+            };
+            if let Some(term) = excluded {
+                m.excluded(term);
+            } else {
+                m.candidates(keyword, vector, !cands.combined.keyword.is_empty(),
+                    !cands.combined.vector.is_empty(), prep.sw.vectors);
+            }
+        }
+        Ok(RecalledCandidates { cands, open_conns, alpha, verify_vector_only, passages: HashMap::new() })
+    }
+
+    /// Prove that a matching chunk would have reached either arm without the
+    /// exclusion. Keep parsed phrases and reuse the query vector and empty slots.
+    fn find_exclusion(
+        &self,
+        miss: &crate::miss::Trace,
+        ctx: PhaseCtx<'_>,
+        slots: &[Mutex<CollectionSlot>],
+        query_vec: Option<&[f32]>,
+    ) -> Result<Option<String>> {
+        let ops = ctx.ops;
+        let mut positive = ops.clone();
+        positive.excluded.clear();
+        positive.excluded_phrases.clear();
+        let ctx = PhaseCtx { ops: &positive, ..ctx };
+        for (idx, name) in ctx.names.iter().enumerate() {
+            if !miss.homes.contains(name) { continue; }
+            self.run_phase1_slot(idx, &ctx, slots);
+            if query_vec.is_some() { self.run_phase2_slot(idx, &ctx, query_vec, slots); }
+            let slot = slots[idx].lock().unwrap_or_else(|e| e.into_inner());
+            let Some(conn) = &slot.conn else { continue };
+            let chunks = slot.lex_hits.iter().chain(&slot.hint_hits).flatten()
+                .map(|h| (&h.path, &h.chunk_id))
+                .chain(slot.vec_rows.iter().map(|h| (&h.path, &h.chunk_id)));
+            for (path, id) in chunks {
+                if path != &miss.target { continue; }
+                if let Some(term) = crate::miss::matching_exclusion(conn, id, ops, ctx.tok_opts)? {
+                    return Ok(Some(term));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Stage 3: rank on pure relevance. Bonuses only affect the final order.
@@ -983,6 +1021,12 @@ impl<'a> Engine<'a> {
             if prep.sw.off_topic_signal && top_vec_sim.is_some_and(|v| v < self.cfg.provider.off_topic.low) {
                 trace.notes.push("vector_only_low_cosine".into());
                 trace.notes.push("suppressed:low_confidence_vector_only".into());
+                if let Some(m) = trace.diagnostic() {
+                    m.suppressed(top_vec_sim, format!(
+                        "No keyword matches. The best cosine similarity was below {}, so search suppressed all vector candidates before reranking.",
+                        self.cfg.provider.off_topic.low
+                    ));
+                }
                 return None;
             }
         }
@@ -1075,10 +1119,17 @@ impl<'a> Engine<'a> {
         live_probe: bool,
         trace: &mut SearchTrace,
     ) -> Result<Option<f32>> {
-        if !req.rerank.unwrap_or(prep.sw.rerank) {
-            if prep.sw.rerank { trace.notes.push("rerank_disabled_by_request".into()); }
+        if !prep.sw.rerank {
             return Ok(None);
         }
+        let mut skip = |reason: String| {
+            if trace.miss.is_some() {
+                trace.notes.push(format!("rerank_skipped:{reason}"));
+            }
+            trace.routing.rerank_skipped = true;
+            trace.routing.rerank_skip_reason = Some(reason);
+            Ok(None)
+        };
         let gate = recalled.verify_vector_only;
         let optional = !live_probe && req.rerank != Some(true);
         if optional && scored.first().is_some_and(|h| {
@@ -1090,10 +1141,8 @@ impl<'a> Engine<'a> {
             } else if scored.len() >= 2 {
                 fuse::margin_bypass(&[scored[0].score, scored[1].score], prep.sw.margin_bypass, mb.margin, mb.floor)
             } else { None };
-            if reason.is_some() {
-                trace.routing.rerank_skipped = true;
-                trace.routing.rerank_skip_reason = reason;
-                return Ok(None);
+            if let Some(reason) = reason {
+                return skip(reason);
             }
         }
         let Some(client) = crate::provider::RerankerClient::from_config_forced(self.cfg, true)? else {
@@ -1101,9 +1150,7 @@ impl<'a> Engine<'a> {
         };
         let cap = client.timeout().min(Duration::from_secs(self.cfg.provider.query_timeout_secs.max(1)));
         let Some(timeout) = rerank_timeout_budget(trace.started.elapsed(), SOFT_RERANK_WALL, cap, optional) else {
-            trace.routing.rerank_skipped = true;
-            trace.routing.rerank_skip_reason = Some("soft_budget_exhausted".into());
-            return Ok(None);
+            return skip("soft_budget_exhausted".into());
         };
 
         let capacity = if gate {
@@ -1167,10 +1214,8 @@ impl<'a> Engine<'a> {
         prep: &PreparedSearch,
         recalled: &mut RecalledCandidates,
         mut scored: Vec<Hit>,
-        keep_all: bool,
         trace: &mut SearchTrace,
     ) -> Vec<Hit> {
-        if keep_all { return scored; }
         // The files projection only needs a quota of one. It never reads
         // bodies for diversity or deduplicates different files by content.
         let files_view = req.view == crate::model::SearchView::Files;
@@ -1196,17 +1241,16 @@ impl<'a> Engine<'a> {
                 dedup_adjacent: prep.sw.dedup_adjacent,
             }
         };
-        // Read stored hashes during recall so copies past the 40-body MMR
-        // window cannot fill vacancies left by quota or adjacency pruning.
-        if opts.mmr_lambda < 1.0 && req.limit > 1 {
-            let mut seen = HashSet::new();
-            scored.retain(|h| {
-                let id = &recalled.cands.chunk_identity[&(h.collection.clone(), h.chunk_id.clone())];
-                seen.insert(&id.text_hash)
-            });
-        }
-        let mut kept = prune::filter_hits(scored, &opts);
-        if opts.mmr_lambda < 1.0 && req.limit > 1 && kept.len() > 1 {
+        // Deduplicate eligible bodies before truncating the MMR window.
+        let diversify = opts.mmr_lambda < 1.0 && req.limit > 1;
+        let identities = &recalled.cands.chunk_identity;
+        let mut seen = HashSet::new();
+        prune::filter_hits(&mut scored, &opts, move |h| {
+            !diversify || seen.insert(&identities[&(h.collection.clone(), h.chunk_id.clone())].text_hash)
+        });
+        let mut kept = scored;
+        if let Some(m) = trace.diagnostic() { m.filtered(&kept); }
+        if diversify && kept.len() > 1 {
             kept.truncate(req.limit.max(40));
             let t = Instant::now();
             let missing = kept.iter().filter(|h| {
@@ -1217,6 +1261,7 @@ impl<'a> Engine<'a> {
             trace.hydrate_elapsed += t.elapsed();
         }
         let mut pruned = prune::mmr(kept, req.limit, opts.mmr_lambda, &recalled.passages);
+        if let Some(m) = trace.diagnostic() { m.selected(&pruned, req.limit); }
 
         // AutoCut: drop the tail when the score curve falls off a cliff.
         let autocut = crate::autocut::AutoCutOptions {
@@ -1227,6 +1272,7 @@ impl<'a> Engine<'a> {
         let dropped = apply_autocut(&mut pruned, &autocut);
         if dropped > 0 {
             trace.notes.push(format!("autocut:{dropped}"));
+            if let Some(m) = trace.diagnostic() { m.autocut(&pruned, dropped); }
         }
 
         // Files view: `prune` already returned one chunk per
@@ -1343,7 +1389,7 @@ impl<'a> Engine<'a> {
     /// already built here, so starting the refresh later costs the caller
     /// nothing at all.
     ///
-    /// `allow_auto_sync == false` (the `crate::miss` replay path) must not touch
+    /// `allow_auto_sync == false` (diagnostic searches) must not touch
     /// the index, so it returns no notes.
     fn refresh_notes(
         &self,
@@ -1388,20 +1434,7 @@ impl<'a> Engine<'a> {
         );
     }
 
-    fn empty(
-        &self,
-        req: &SearchRequest<'_>,
-        collections: Vec<String>,
-        notes: Vec<String>,
-        started: Instant,
-    ) -> SearchResponse {
-        self.empty_routed(req, collections, notes, started, Routing::default())
-    }
-
-    /// Same as [`Engine::empty`], but keeps the routing record so `--explain`
-    /// can still report *why* nothing came back. An empty response without a
-    /// routing block is the one case where "no results" and "no diagnostics"
-    /// become indistinguishable to the caller.
+    /// Keep the resolved switches in `--explain` even when recall never runs.
     fn empty_routed(
         &self,
         req: &SearchRequest<'_>,
@@ -1853,27 +1886,33 @@ impl<'a> Engine<'a> {
 }
 
 fn should_log_slow_search(allow_auto_sync: bool, took_ms: u128) -> bool {
-    // A miss trace replays the pipeline and must not double-count the query.
+    // Exclude diagnostic searches from ordinary search telemetry.
     allow_auto_sync && took_ms >= 3000
 }
 
 /// Per-search timing, routing telemetry, and diagnostic notes threaded across
 /// the pipeline stages of [`Engine::search_inner`].
-struct SearchTrace {
+struct SearchTrace<'a> {
     started: Instant,
     routing: Routing,
     notes: Vec<String>,
     hydrate_elapsed: Duration,
+    miss: Option<&'a mut crate::miss::Trace>,
 }
 
-impl SearchTrace {
-    fn new() -> Self {
+impl<'a> SearchTrace<'a> {
+    fn new(miss: Option<&'a mut crate::miss::Trace>) -> Self {
         Self {
             started: Instant::now(),
             routing: Routing::default(),
             notes: Vec::new(),
             hydrate_elapsed: Duration::ZERO,
+            miss,
         }
+    }
+
+    fn diagnostic(&mut self) -> Option<&mut crate::miss::Trace> {
+        self.miss.as_deref_mut().filter(|t| t.dropped_at.is_none())
     }
 }
 
@@ -2350,6 +2389,9 @@ include_by_default = true
         assert_eq!(r.hits.first().map(|h| h.path.as_str()), Some("b.md"), "{:?}", r.notes);
         let bd = r.hits[0].score_breakdown.as_ref().unwrap();
         assert!(bd.keyword_rank.is_some(), "a hint hit is lexical evidence");
+        // Direct callers are limited by distinct hints, unlike the CLI and MCP.
+        r0.lex_hints = vec!["检索底座".into(); MAX_LEX_HINTS + 1];
+        assert_eq!(e.search(&r0).unwrap().hits[0].path, "b.md");
         r0.lex_hints = (0..=MAX_LEX_HINTS).map(|i| format!("词{i}")).collect();
         assert!(e.search(&r0).is_err(), "more than MAX_LEX_HINTS must be refused");
     }
@@ -2558,6 +2600,37 @@ include_by_default = true
         let r = run(&cfg, idx, "现金流", 5);
         assert!(!r.hits.is_empty(), "notes={:?}", r.notes);
         assert_eq!(r.hits[0].path, "a.md");
+    }
+
+    #[test]
+    fn only_kept_hits_reserve_bodies_and_file_slots() {
+        // The path match ranks both chunks of needle.md above their copies.
+        // Its second chunk loses on file rules. The copy's first loses on
+        // content, so its second must still be eligible under both rules.
+        let body = format!("needle needle {}\nneedle {}", "x".repeat(240), "y".repeat(240));
+        let (idx, mut cfg) = build("mmr-copies", &[("needle.md", &body), ("copy.md", &body)]);
+        cfg.search.full_blood = false;
+        cfg.search.autocut_enabled = false;
+        for (adjacent, quota) in [(true, 0), (false, 1)] {
+            cfg.search.dedup_adjacent = adjacent;
+            cfg.search.max_per_path = quota;
+            let r = run(&cfg, idx.clone(), "needle", 2);
+            let kept: Vec<_> = r.hits.iter().map(|h| (h.path.as_str(), h.seq)).collect();
+            assert_eq!(kept, [("needle.md", 0), ("copy.md", 1)], "adjacent={adjacent}, quota={quota}");
+        }
+    }
+
+    #[test]
+    fn exact_copies_do_not_fill_the_mmr_window() {
+        let paths: Vec<_> = (0..45).map(|i| format!("copy{i}.md")).collect();
+        let mut docs: Vec<_> = paths.iter().map(|p| (p.as_str(), "needle needle needle")).collect();
+        docs.push(("distinct.md", "needle and a completely different topic"));
+        let (idx, mut cfg) = build("mmr-window", &docs);
+        cfg.search.autocut_min_keep = 3;
+        let r = run(&cfg, idx, "needle", 3);
+        assert_eq!(r.hits.len(), 2);
+        assert_eq!(r.hits[1].path, "distinct.md");
+        assert_eq!(r.hits[1].score_breakdown.as_ref().unwrap().keyword_rank, Some(46));
     }
 
     #[test]
@@ -4506,7 +4579,7 @@ recency_half_life_days = 3650.0
 }
 
 /// Item 29 (zero embedding when every selected collection has `embed=false`) and
-/// Item 34 (the rerank soft-budget helper), plus the Item 41 `keep_all` pool path.
+/// Item 34 (the rerank soft-budget helper).
 #[cfg(test)]
 mod dynamic_caps {
     use super::*;
@@ -4830,70 +4903,6 @@ embed = true
         let _ = fs::remove_dir_all(&root);
     }
 
-    // ---- Item 41: search_pool_no_sync keeps every fused candidate ----------
-
-    #[test]
-    fn search_pool_no_sync_returns_every_fused_candidate_past_the_limit() {
-        let (url, _log) = start_stub();
-        let root = std::env::temp_dir().join(format!("keen-pool-all-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let vault = root.join("vault");
-        fs::create_dir_all(&vault).unwrap();
-        for i in 0..5 {
-            fs::write(
-                vault.join(format!("d{i}.md")),
-                format!("# 现金流 {i}\n\n现金流是资金流入与流出的时间序列，第{i}篇。\n"),
-            )
-            .unwrap();
-        }
-        let idx = root.join("state");
-        index("wiki", &vault, &idx, false, &url);
-
-        let cfg: Config = toml::from_str(&format!(
-            r#"
-[provider]
-kind = "none"
-
-[search]
-full_blood = false
-autocut_enabled = false
-per_document_quota = false
-dedup_adjacent = false
-mmr = false
-
-[[collections]]
-name = "wiki"
-path = {}
-include_by_default = true
-embed = false
-"#,
-            serde_json::json!(vault)
-        ))
-        .unwrap();
-        let engine = Engine::new(&cfg, idx.clone());
-
-        // A normal search honours the limit.
-        let normal = {
-            let mut r = req("现金流", &["wiki"], crate::switches::Mode::Hybrid);
-            r.limit = 10;
-            engine.search(&r).unwrap()
-        };
-        assert!(normal.hits.len() >= 5, "five matching docs: {}", normal.hits.len());
-
-        // A normal search with a small limit is capped, but the pool search
-        // returns every fused candidate in a single pass.
-        let mut pool_req = req("现金流", &["wiki"], crate::switches::Mode::Hybrid);
-        pool_req.limit = 3;
-        let capped = engine.search(&pool_req).unwrap();
-        assert_eq!(capped.hits.len(), 3, "normal search must respect req.limit");
-        let pool = engine.search_pool_no_sync(&pool_req, None).unwrap();
-        assert!(
-            pool.hits.len() > pool_req.limit,
-            "pool must return more than req.limit: {}",
-            pool.hits.len()
-        );
-        let _ = fs::remove_dir_all(&root);
-    }
 }
 
 // ---- Wave 2: files view, strict-exact fast path, contexts, rerank dedup -----
@@ -5604,27 +5613,39 @@ include_by_default = true
         let _ = fs::remove_dir_all(&root);
     }
 
-    fn verification_fixture(name: &str) -> (PathBuf, Config) {
+    fn verification_fixture(name: &str) -> (PathBuf, Config, Arc<[AtomicUsize; 2]>) {
         let root = fresh_root(name);
         let vault = root.join("vault");
         fs::create_dir_all(&vault).unwrap();
         for i in 0..20 {
             fs::write(vault.join(format!("{i}.md")), format!("# evidence {i}\n\npassage {i}")).unwrap();
         }
-        let embed = crate::testutil::start_stub_response(|req| {
-            let data: Vec<_> = (0..req["input"].as_array().unwrap().len())
-                .map(|i| serde_json::json!({"index":i,"embedding":[1,0,0,0,0,0,0,0]})).collect();
+        let calls = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+        let embeds = calls.clone();
+        let embed = crate::testutil::start_stub_response(move |req| {
+            embeds[0].fetch_add(1, Ordering::SeqCst);
+            let data: Vec<_> = req["input"].as_array().unwrap().iter().enumerate().map(|(i, text)| {
+                let text = text.as_str().unwrap();
+                let (x, y) = if text.contains("passage 19") { (0, 1) }
+                    else if text.contains("passage ") && !text.contains("passage 0") { (1, 1) }
+                    else if text == "distant" { (-1, 0) } else { (1, 0) };
+                serde_json::json!({"index":i,"embedding":[x,y,0,0,0,0,0,0]})
+            }).collect();
             serde_json::json!({"data":data}).to_string()
         });
-        let rr = crate::testutil::start_stub_response(|req| {
+        let reranks = calls.clone();
+        let rr = crate::testutil::start_stub_response(move |req| {
+            reranks[1].fetch_add(1, Ordering::SeqCst);
             let n = req["documents"].as_array().unwrap().len();
+            let other = if req["query"] == "cliff" { 0.40 } else { 0.25 };
             let best = match req["query"].as_str() {
                 Some("paraphrase") if n == 16 => 0.71,
-                Some("unrelated") => 0.54,
+                Some("cliff") => 0.90,
+                Some("unrelated") => 0.54999,
                 _ => 0.25,
             };
             let results: Vec<_> = (0..n)
-                .map(|i| serde_json::json!({"index":i,"relevance_score":if i == 15 { best } else { 0.25 }})).collect();
+                .map(|i| serde_json::json!({"index":i,"relevance_score":if i == 15 { best } else { other }})).collect();
             serde_json::json!({"results": results}).to_string()
         });
         let cfg: Config = toml::from_str(&format!(r#"
@@ -5642,12 +5663,131 @@ path = {}
 "#, serde_json::json!(vault))).unwrap();
         let idx = root.join("state");
         index_coll("wiki", &vault, &idx, Some(&embed));
-        (root, cfg)
+        calls[0].store(0, Ordering::SeqCst);
+        (root, cfg, calls)
+    }
+
+    #[test]
+    fn no_default_collections_still_validates_and_explains_without_model_calls() {
+        let (root, cfg, calls) = verification_fixture("no-defaults");
+        let engine = Engine::new(&cfg, root.join("state"));
+        let mut req = request("paraphrase", &[], 10);
+        req.rerank = Some(true);
+        req.mode = crate::switches::Mode::Lexical;
+        assert!(engine.search(&req).unwrap_err().to_string().contains("cannot be combined"));
+        req.mode = crate::switches::Mode::Hybrid;
+        req.full_blood = Some(false);
+        let response = engine.search(&req).unwrap();
+        assert!(response.hits.is_empty() && has_note(&response, "no collections selected"));
+        let routing = response.routing.unwrap();
+        assert_eq!(routing.mode, "hybrid");
+        assert!(routing.switches.unwrap().iter().any(|s| s.name == "rerank" && s.effective));
+        assert_eq!(calls.each_ref().map(|n| n.load(Ordering::SeqCst)), [0, 0]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn miss_distinguishes_content_dedup_from_a_full_limit() {
+        let root = fresh_root("miss-dedup");
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        for path in ["a.md", "b.md"] {
+            fs::write(vault.join(path), "# evidence\n\nidentical passage").unwrap();
+        }
+        let idx = root.join("state");
+        index_coll("wiki", &vault, &idx, None);
+        let cfg: Config = toml::from_str(&format!(
+            "[provider]\nkind = 'none'\n[[collections]]\nname = 'wiki'\npath = {}", serde_json::json!(vault)
+        )).unwrap();
+        let result = Engine::new(&cfg, idx.clone()).search(&request("evidence", &["wiki"], 10)).unwrap();
+        assert_eq!(result.hits.len(), 1);
+        let other = if result.hits[0].path == "a.md" { "b.md" } else { "a.md" };
+        let report = crate::miss::analyze(&cfg, &idx, &crate::miss::MissRequest {
+            query: "evidence", target_path: other, collections: vec!["wiki".into()], filter: None,
+        }).unwrap();
+        assert_eq!(report.dropped_at.as_deref(), Some("prune_or_limit"));
+        let reason = &report.stages.last().unwrap().detail;
+        assert!(reason.contains("duplicate") && !reason.contains("filled"), "{reason}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn miss_keeps_the_rerank_skip_reason_when_the_soft_budget_expires() {
+        let (root, cfg, calls) = verification_fixture("miss-rerank-budget");
+        let engine = Engine::new(&cfg, root.join("state"));
+        let req = SearchRequest { rerank: None, explain: false, ..request("paraphrase", &["wiki"], 10) };
+        let mut miss = crate::miss::Trace::new(&crate::miss::MissRequest {
+            query: req.query, target_path: "0.md", collections: req.collections.clone(), filter: None,
+        });
+        let mut trace = SearchTrace::new(Some(&mut miss));
+        let PrepareOutcome::Ready(prep) = engine.prepare_search(&req, None, false, &mut trace).unwrap() else { panic!() };
+        let mut recalled = engine.recall_candidates(&prep, false, &mut trace).unwrap();
+        let mut hits = engine.fuse_and_score(&recalled, &prep, &mut trace).unwrap();
+        trace.started -= SOFT_RERANK_WALL;
+        engine.maybe_rerank(&req, &prep, &mut recalled, &mut hits, false, &mut trace).unwrap();
+        assert_eq!(calls[1].load(Ordering::SeqCst), 0);
+        assert_eq!(trace.routing.rerank_skip_reason.as_deref(), Some("soft_budget_exhausted"));
+        assert!(trace.notes.iter().any(|n| n == "rerank_skipped:soft_budget_exhausted"), "{:?}", trace.notes);
+        drop(recalled);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn miss_distinguishes_an_inactive_reranker_from_failed_or_weak_verification() {
+        let (root, mut cfg, _) = verification_fixture("miss-verification");
+        for (url, detail) in [
+            (cfg.reranker.base_url.clone(), "0.54999 was below 0.55"),
+            (String::new(), "off_topic_lexical_grounding"),
+            (crate::testutil::start_stub_response(|_| "{}".to_string()), "failed"),
+        ] {
+            cfg.reranker.base_url = url;
+            let report = crate::miss::analyze(&cfg, &root.join("state"), &crate::miss::MissRequest {
+                query: "unrelated", target_path: "0.md", collections: vec!["wiki".into()], filter: None,
+            }).unwrap();
+            assert_eq!(report.dropped_at.as_deref(), Some("off_topic_suppression"));
+            assert!(report.stages.last().unwrap().detail.contains(detail), "{report:#?}");
+            if report.stages.last().unwrap().score.is_some() {
+                assert!(report.notes.iter().any(|n| n == "vector_only_rerank_max:0.54999"));
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn miss_traces_real_vector_decisions_without_repeating_model_requests() {
+        let (root, mut cfg, calls) = verification_fixture("miss-vectors");
+        cfg.search.query_cache_enabled = false;
+        for (query, path, reason, reranks) in [
+            ("paraphrase", "0.md", "vector_verification", 1),
+            ("paraphrase", "19.md", "rerank_window", 1),
+            ("unrelated", "0.md", "off_topic_suppression", 1),
+            ("distant", "0.md", "off_topic_suppression", 0),
+            ("evidence absent", "0.md", "off_topic_suppression", 1),
+            ("cliff", "0.md", "autocut", 1),
+            ("paraphrase -0", "0.md", "query_exclusion", 1),
+        ] {
+            cfg.search.limit = if query == "cliff" { 20 } else { 10 };
+            let report = crate::miss::analyze(&cfg, &root.join("state"), &crate::miss::MissRequest {
+                query, target_path: path, collections: vec!["wiki".into()], filter: None,
+            }).unwrap();
+            let counts = calls.each_ref().map(|n| n.swap(0, Ordering::SeqCst));
+            assert_eq!((report.dropped_at.as_deref(), counts), (Some(reason), [1, reranks]), "{report:#?}");
+            if reason != "query_exclusion" {
+                assert!(report.stages.iter().any(|s| s.stage == "vector_candidates" && s.survived), "{report:#?}");
+            }
+            if reason == "vector_verification" {
+                let stage = report.stages.last().unwrap();
+                assert_eq!(stage.score, Some(0.25));
+                assert!(stage.detail.contains("0.35"));
+            }
+            assert!(!report.notes.iter().any(|n| n.starts_with("index_refresh:")));
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn vector_only_needs_a_verified_small_pool_even_with_a_high_cosine() {
-        let (root, cfg) = verification_fixture("verify");
+        let (root, cfg, _) = verification_fixture("verify");
         let engine = Engine::new(&cfg, root.join("state"));
         for (query, rerank, count) in [("paraphrase", None, 1), ("unrelated", None, 0), ("paraphrase", Some(false), 0)] {
             let r = engine.search(&SearchRequest {rerank, ..request(query, &["wiki"], 10)}).unwrap();
@@ -5660,17 +5800,12 @@ path = {}
                 assert!(has_note(&r, "suppressed:low_confidence_vector_only"));
             }
         }
-        for query in ["unrelated", "paraphrase"] {
-            let req = SearchRequest { rerank: None, ..request(query, &["wiki"], 10) };
-            let pool = engine.search_pool_no_sync(&req, None).unwrap();
-            assert_eq!(pool.hits.len(), 20, "miss needs every candidate for {query}");
-        }
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn fallback_suppression_respects_grounding_and_signal_opt_outs() {
-        let (root, mut cfg) = verification_fixture("or-gate");
+        let (root, mut cfg, _) = verification_fixture("or-gate");
         let req = SearchRequest { rerank: Some(true), ..request("evidence absent", &["wiki"], 10) };
         for (signal, grounding) in [(true, true), (true, false), (false, true)] {
             cfg.search.full_blood = signal;

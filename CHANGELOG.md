@@ -4,6 +4,52 @@ All notable changes to `keen` are documented here, ordered from newest to oldest
 
 Future work · [Keen roadmap](README.md#keen-roadmap) · [Upstream candidates](README.md#upstream-candidates) · [Code we can retire](README.md#when-to-remove-local-code)
 
+## [v0.6.2](https://github.com/bsbofmusic/keen/releases/tag/v0.6.2) (2026-12-24)
+
+**Upgrading from v0.6.1.** Keep your embedding profile and your current `window` or `markdown` strategy. The index format, `profile_hash`, `text_hash` and `chunk_id` are unchanged. You can search the existing index and reuse its vectors immediately.
+
+### Search and diagnostics
+
+| Situation | v0.6.1 | v0.6.2 |
+| --- | --- | --- |
+| You set `enabled = false` under `[reranker]` | With `full_blood = true`, a configured URL and model could still trigger a paid request. | Automatic reranking stays off. `keen status` and `keen doctor` respect that choice. Omit `enabled` to allow automatic reranking with `full_blood = true`. Use `--rerank on` or MCP `rerank: true` for one hybrid search. |
+| You ask why a note was missing | `keen miss` could repeat model calls and blame the result limit for a failed verification. | Trace one search with the configured defaults. `rerank_window` means the model never scored the file. `vector_verification` means it scored too low in a batch that passed. Exclusions can require another local lookup with the same query vector. |
+| Two files share the same two paragraphs | Rejecting the second paragraph in one file could also hide the copy in the other. | Only passages that pass filtering reserve a text hash, an adjacent position or a file slot. With one slot per file, both different paragraphs can appear. `--files` still keeps distinct files. |
+
+In an uncached `keen miss` test, two vector-only candidates scored 0.90 and 0.25 on rerank. v0.6.1 made three embedding and three reranking requests and reported that one result filled ten slots. v0.6.2 made one of each. The first score cleared the batch minimum of 0.55. The second fell below the individual minimum of 0.35. These counts describe this test only.
+
+`keen search --explain` shows the current request’s rerank settings in `routing.switches`. In a `keen miss` report, `rerank_skipped:soft_budget_exhausted` means there was too little time left to start an optional rerank request.
+
+**Why keep verification on?** In the [bilingual test](https://github.com/bsbofmusic/keen/blob/v0.6.2/docs/SEMANTIC-CHECK.md), a hypothetical cosine cutoff of 0.62 kept just one correct BGE answer. E5 returned hits for all 96 questions without answers. By default, a keyword miss needs reranker verification even at high similarity. To allow unverified matches, set `off_topic_lexical_grounding = false` under `[search]`. This can admit irrelevant hits. With `off_topic_signal` active, a best cosine below `[provider.off_topic].low` (default 0.35) still stops a vector-only search.
+
+### Indexing, CLI and MCP
+
+| Operation | v0.6.1 | v0.6.2 |
+| --- | --- | --- |
+| Build a fresh index | A second pass reread notes for backlinks and could lose `sources` from notes containing only YAML frontmatter. | Full and single-file builds use links collected on the first pass. A note can contribute a backlink even when it has no searchable body. |
+| Refresh in the background | A second walk could collect ignored paths for a report that nobody saw. | Apply the same ignore rules, keep warnings and log the outcome. Skip the extra walk and the unused JSON report. A manual full `keen index` still lists ignored Markdown files. |
+| Fill missing vectors | Stray vector rows in an older index could make the backlog look smaller than it was. | With a positive embedding limit, keen rechecks each collection’s missing vectors before sending its first batch. The limit applies per collection and defaults to `0` (unlimited). |
+| Repeat hybrid `keen init` | A trailing slash on the same provider URL could look like a change. | Reuse the config when only trailing slashes differ. A different endpoint, model, dimension or key file still fails the check. |
+| Read indexed text | CLI and MCP repeated validation for the same lookup. | `keen get` and `keen_get` validate the request once. The limit of 50 distinct IDs, line and byte budgets and resume cursors are unchanged. |
+
+Indexing no longer maintains a redundant list of paths awaiting vectors. File access checks, failure handling and protection against incomplete scans still apply.
+
+`keen index --path` preserves spaces in filenames, so `--force` targets the intended note. If indexing stops after a document update or deletion, the next pass resolves pending backlinks even when no files have changed.
+
+The CLI and MCP share the search engine’s UTF-8 limits of 2,048 bytes per query and 512 bytes per hint. Both accept up to eight hints, counting repeats. Oversized input still gives a CLI error with exit 1 or an MCP tool error with `isError: true`.
+
+**Repair only a missing link from a frontmatter-only note.** If `a.md` contains only YAML with `sources: b` and the v0.6.1 index lost its link to `b.md`, rebuild the source `a.md` once. `links_rev` stays at `2`, so an unchanged note will otherwise be skipped. Replace `notes` and `a.md` with the collection and relative source path.
+
+```bash
+keen index --collection notes --path a.md --force --no-embed
+```
+
+This sends no embedding request. Avoid applying it to ordinary notes with body text. `--force` clears the selected file’s vectors and `--no-embed` leaves them pending.
+
+The Docker build defaults to `v0.6.2`. No external dependency versions changed.
+
+**Rust library users.** `Reranker.enabled` remains a `bool`. If you construct `Reranker { ... }` with every field, add `inherit_full_blood: false` or use `..Default::default()`. Keen tracks omitted `enabled` values internally. TOML configurations need no new key and reject `inherit_full_blood`.
+
 ## [v0.6.1](https://github.com/bsbofmusic/keen/releases/tag/v0.6.1) (2026-12-23)
 
 **Upgrading from v0.6.0.** Keep your embedding profile and current chunking strategy (`window` or `markdown`). The next `keen index` skips unchanged notes and reuses their vectors. No re-embedding is required. `FORMAT_REV`, `profile_hash`, `text_hash` and `chunk_id` are unchanged.

@@ -9,8 +9,8 @@
 //! they are pure engineering and always help.
 //!
 //! **`full_blood` enables available mechanisms.** Explicit opt-outs for
-//! `query_cache_enabled`, `off_topic_lexical_grounding` and `auto_sync` still
-//! apply. Missing credentials still cause visible degradation (`vector_unavailable`,
+//! `reranker.enabled`, `query_cache_enabled`, `off_topic_lexical_grounding` and
+//! `auto_sync` still apply. Missing credentials cause visible degradation (`vector_unavailable`,
 //! `degraded` in `doctor`). See [`crate::switches`] for the resolution rule.
 //!
 //! Every switch accepts `true`/`false` and the integers `1`/`0`, and so does
@@ -75,7 +75,7 @@ fn bool01<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool, D
 pub struct Config {
     #[serde(default)]
     pub provider: Provider,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_reranker")]
     pub reranker: Reranker,
     #[serde(default)]
     pub index: IndexDefaults,
@@ -198,6 +198,9 @@ pub struct QueryInstruction {
 pub struct Reranker {
     #[serde(default, deserialize_with = "bool01")]
     pub enabled: bool,
+    /// Only a configured reranker with `enabled` omitted inherits `full_blood`.
+    #[serde(skip)]
+    pub inherit_full_blood: bool,
     #[serde(default)]
     pub base_url: String,
     #[serde(default)]
@@ -222,10 +225,26 @@ pub struct Reranker {
     pub margin_bypass: MarginBypass,
 }
 
+// Preserve the public bool and let the usual field deserializers validate every value.
+fn deserialize_reranker<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Reranker, D::Error> {
+    let table = toml::Table::deserialize(d)?;
+    let inherit_full_blood = !table.contains_key("enabled");
+    let mut reranker: Reranker = table.try_into().map_err(serde::de::Error::custom)?;
+    reranker.inherit_full_blood = inherit_full_blood;
+    Ok(reranker)
+}
+
+impl Reranker {
+    pub(crate) fn has_endpoint(&self) -> bool {
+        !self.base_url.trim().is_empty() && !self.model.trim().is_empty()
+    }
+}
+
 impl Default for Reranker {
     fn default() -> Self {
         Self {
             enabled: false,
+            inherit_full_blood: false,
             base_url: String::new(),
             model: String::new(),
             instruct: None,
@@ -264,13 +283,7 @@ impl Default for MarginBypass {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SearchDefaults {
-    /// Master switch: turn every mechanism that *can* run on this box on,
-    /// ignoring the individual sub-switch's off state.
-    ///
-    /// It cannot invent a credential. A provider with no key, or no provider at
-    /// all, still degrades visibly instead of failing the query — "full blood"
-    /// means "use everything that is actually wired up", not "pretend the rest
-    /// is".
+    /// Enable available mechanisms subject to the opt-outs in [`crate::switches`].
     #[serde(default = "d_true", deserialize_with = "bool01")]
     pub full_blood: bool,
     #[serde(default = "d_limit")]
@@ -324,8 +337,7 @@ pub struct SearchDefaults {
     /// Report the absolute-similarity band of the top vector hit.
     #[serde(default = "d_true", deserialize_with = "bool01")]
     pub off_topic_signal: bool,
-    /// Force band `low` when the keyword arm found nothing, whatever the cosine
-    /// says.
+    /// Require reranker verification when the keyword search finds no matches.
     #[serde(default = "d_true", deserialize_with = "bool01")]
     pub off_topic_lexical_grounding: bool,
     /// Attach neighbouring chunks around each hit.
@@ -917,6 +929,13 @@ mrl_dimensions = 512
         assert_eq!(cfg.reranker.margin_bypass.margin, 0.20);
         let cfg: Config = toml::from_str("[reranker.margin_bypass]\nenabled = 0\n").unwrap();
         assert!(!cfg.reranker.margin_bypass.enabled);
+    }
+
+    #[test]
+    fn invalid_reranker_settings_are_not_treated_as_omitted() {
+        for bad in ["enabled = 2", "enabled = 'auto'", "enable = false", "inherit_full_blood = true"] {
+            assert!(toml::from_str::<Config>(&format!("[reranker]\n{bad}")).is_err(), "{bad}");
+        }
     }
 
     #[test]

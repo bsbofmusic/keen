@@ -23,7 +23,17 @@
 
 只要是存放 `.md` 文件的目录就能搜，比如 Obsidian 笔记库、项目文档或导出的聊天记录。**默认离线**，不用密钥就能搜关键词、短语和 YAML 属性。按意思搜需要接入兼容 OpenAI 的嵌入服务，还可以选配兼容 Cohere 的重排服务。
 
-**从 v0.6.0 升到 v0.6.1**，沿用原来的嵌入配置和分块方式（`window` 或 `markdown`）即可。下次 `keen index` 会跳过未改动的文档，复用原有向量。详见[更新日志](CHANGELOG.md#v061-2026-12-23)。
+**从 v0.6.1 升到 v0.6.2**，沿用原来的嵌入配置和分块方式（`window` 或 `markdown`）即可。索引格式和配置指纹都没变，原有向量可以直接接着用，升级后就能搜。详见[更新日志](CHANGELOG.md#v062-2026-12-24)。
+
+| 变化 | v0.6.1 | v0.6.2 |
+| :--- | :--- | :--- |
+| 关闭自动重排 | 开了 `full_blood`，即使在 `[reranker]` 里写了 `enabled = false`，也可能调用重排模型。 | 明确写 `false` 就关掉。省略 `enabled` 时，默认的 `full_blood = true` 会自动启用配好地址和模型的重排服务。 |
+| 排查漏检 | 一次未命中缓存的测试中，`keen miss` 调了 3 次嵌入、3 次重排，还误报结果名额已满。 | 同一测试中，两种模型各调 1 次。没找到的那篇重排只得了 0.25 分，低于 0.35 分的门槛。 |
+| 两个文件都有相同的段落 | 一段话在第一个文件里被筛掉，第二个文件里的副本也可能跟着消失。 | 只有通过筛选的段落才参与去重、占用文件名额。 |
+
+在 `[reranker]` 下设好 `enabled = false` 后，重启正在运行的 `keen mcp` 进程才能读到新配置。想让当次搜索立即跳过重排，传 `rerank: false` 即可。
+
+如果一篇笔记只有 YAML 文件头，v0.6.1 的索引又丢了它的 `sources` 链接，就用 `keen index --collection notes --path a.md --force --no-embed` [单独修复这篇笔记](docs/ARCHITECTURE.md#repair-a-missing-backlink)。把 `notes` 和 `a.md` 换成写有 `sources` 的笔记所属集合和相对路径。别对有正文的笔记这样操作，否则会清掉它的向量。新建索引会保留这类链接。
 
 ## 设计信条
 
@@ -41,19 +51,19 @@ Linux、macOS、Windows 都无需 Docker 或常驻服务。[v0.6.1 的 Linux x86
 
 ### 1. 安装
 
-macOS / Linux：
+**macOS / Linux**
 
 ```bash
 curl --proto '=https' --tlsv1.2 -fsSL https://github.com/bsbofmusic/keen/releases/latest/download/keen-cli-installer.sh | sh
 ```
 
-Windows（x86-64 PowerShell）：
+**Windows（x86-64 PowerShell）**
 
 ```powershell
 irm https://github.com/bsbofmusic/keen/releases/latest/download/keen-cli-installer.ps1 | iex
 ```
 
-Linux（`x86_64` / `aarch64` 静态 musl）、macOS（Intel / Apple Silicon）与 Windows 五端原生包及 SHA-256 校验文件均在 [最新 Release 页面](https://github.com/bsbofmusic/keen/releases/latest)。源码编译：`cargo install --locked --path crates/keen-cli`（需 Rust 1.90+ 与 C 工具链）。
+Linux（`x86_64` / `aarch64` 静态 musl）、macOS（Intel / Apple Silicon）与 Windows（`x86_64`）的安装包及 SHA-256 校验文件均在[最新发布页](https://github.com/bsbofmusic/keen/releases/latest)。从源码安装可运行 `cargo install --locked --path crates/keen-cli`（需 Rust 1.90+ 与 C 工具链）。
 
 ### 2. 建索引并开搜
 
@@ -100,7 +110,7 @@ keen search --query "现金流" --limit 3
 | MCP 工具 | 用途 |
 | :--- | :--- |
 | `keen_search` | 跨集合检索，返回片段、路径与行号。结果就绪后按需触发后台刷新。传 `view="files"` 每个文件只返回一条。 |
-| `keen_get` | 按 ID/路径取切片或直读磁盘行范围（`from_line` / `max_lines`，文件变更标 `stale: true`）。`max_bytes` 限制紧凑 JSON 负载字节数（不含 MCP 外层）。 |
+| `keen_get` | 用 `ids`（最多 50 个不同 ID）或 `path` 取索引里的切片。给路径加上 `from_line` 或 `max_lines` 就能按行读磁盘原文，文件有变更会标出 `stale: true`。`max_bytes` 限制紧凑 JSON 的字节数，不含 MCP 外层。 |
 | `keen_metadata` | 探查集合中实际的 YAML 文件头字段与取值分布，避免 Agent 盲猜过滤条件。 |
 | `keen_status` | 查看生效开关、各集合的文档数、切片数、向量数与嵌入配置指纹。 |
 | `keen_doctor` | 检查密钥文件、模型配置、索引健康和近期诊断。实际发起查询用命令行 `keen doctor --smoke-query <词>`。 |
@@ -147,12 +157,18 @@ dir_descriptions = { policy = "当前有效决策" }  # 可选：按目录一句
 
 指纹兼容时，增量索引自动复用未变动的向量。集合与目录说明只在 `contexts` 中展示，具体子目录优先。
 
+**怎么控制模型费用？** 远程嵌入服务会收到要转成向量的文本，远程重排服务会收到查询和候选段落。想离线搜一次，用 `--mode lexical`，这次搜索触发的后台刷新也不会调用嵌入服务。`keen index --no-embed` 只跳过本次嵌入，后续混合检索触发的刷新仍可能补齐向量。[嵌入上限按集合分别计算](docs/ARCHITECTURE.md#indexing-and-background-refresh)。
+
 **重排指令。** 省略 `[reranker]` 下的 `instruct` 时，只有模型名含 `qwen3`（忽略大小写）才自动带检索指令。任意模型都可填自定义指令。设 `instruct = ""` 就不发送该字段，适用于不接受此参数的接口。
+
+**关键词一条都没命中怎么办？** 你问登机箱的尺寸，排第一的可能是限重。[用 32 篇模拟笔记和 128 个问题实测](docs/SEMANTIC-CHECK.md)，假设余弦相似度达到 0.62 就放行，BGE 只留下 1 个正确答案。换成 E5，连库里答不了的 96 个问题也全都返回了结果。
+
+默认情况下，只有向量命中时，结果要通过重排模型复核才会显示。可以用 `--lex` 补一个笔记里的原词，或者配置重排服务。如果想看未经复核的结果，也能接受误报风险，就在 `[search]` 下设 `off_topic_lexical_grounding = false`。只要 `off_topic_signal` 生效，纯向量结果的最高余弦相似度低于 `[provider.off_topic].low`（默认 0.35）时，仍然不返回结果。放宽复核要求不会关掉已启用的自动重排。
 
 <details>
 <summary>展开查看 <code>full_blood</code> 如何决定 <code>keen status</code> 的 18 个开关状态</summary>
 
-`[search].full_blood` 默认 `true`。只要配了重排地址和模型，即使 `enabled = false`，也可能启用重排。单次关闭用 `--rerank off`，长期按各项配置执行用 `full_blood = false`。`--mode lexical` 跳过嵌入和重排。
+`[search].full_blood` 默认 `true`，设为 `false` 就按各项配置执行。配好重排地址和模型后，省略 `[reranker].enabled` 时跟随 `full_blood`，明确填了 `true` 或 `false` 就以填写的值为准。单次混合检索可以用 `--rerank on` 或 `--rerank off` 覆盖（MCP 传 `rerank: true` 或 `false`）。`--mode lexical` 跳过嵌入和重排，不能和 `--rerank on` 同用。
 
 | 状态名 | `full_blood = true` 时的行为 |
 | :--- | :--- |
@@ -175,7 +191,7 @@ dir_descriptions = { policy = "当前有效决策" }  # 可选：按目录一句
 | `keen search --query <词>` | 检索集合（`--mode`、`--filter`、`--lex`、`--collections`、`--context-chunks`、`--explain`、`--files`）。 |
 | `keen get` | 按 ID/路径取切片或按行直读原文（`--from-line`、`--max-lines`、`--max-bytes`）。 |
 | `keen index` | 建立或刷新索引（`--collection all`，单文件重建用 `--collection notes --path <文件> --force`）。 |
-| `keen miss` | 解释某篇笔记为何未命中（被过滤、被排除、未入索引或分数低于截断线）。 |
+| `keen miss` | 按当前配置搜一次，跟踪某篇笔记。沿用原查询的 `--query`、`--collection` 和 `--filter`，加上预期命中的 `--path`。 |
 | `keen status` | 查看各集合文档数、切片数、向量数与配置指纹。 |
 | `keen doctor` | 检查配置、凭证、索引和日志。加 `--smoke-query <词>` 实测查询。 |
 | `keen prune` | 列出（加 `--apply` 清理）已删除集合遗留的孤儿 SQLite 文件。 |
@@ -188,7 +204,7 @@ keen search --query "架构" --filter "status == 'stable' && has:tags"
 # 轻量按文件视图（每文件只返一条，跳过片段与邻接块）
 keen search --query "架构" --files
 
-# 原文精确短语与排除（对照原文校验，搜 "C++" 绝不误中普通 C）
+# 引号短语与排除（搜 "C++" 能匹配 c++，不会匹配普通 C）
 keen search --query '"C++" -草稿' --mode lexical
 
 # 附带额外词法提示（同义词或跨语种词）
@@ -204,25 +220,27 @@ keen doctor --smoke-query "现金流"
 
 返回内容被截断时，用 `--from-line <next_line>` 或从 `next_id` 开始的剩余 ID 续读。单行已超预算时，把 `--max-bytes` 调到 `next_chunk_bytes`，或改用 `keen get --ids <chunk_id>`。`keen doctor` 最多读取最近 1 MiB 日志。若 `counts_24h_truncated` 为真，24 小时统计只是下限。
 
+`keen miss` 先检查索引和过滤条件，需要搜索时可能产生正常的模型费用。排查排除词时，可能复用同一个查询向量在本地多查一次。看 `dropped_at` 就能分清原因。`rerank_window` 表示这篇笔记没送进重排模型，`vector_verification` 表示送进去了，但它的分数没过线。`notes` 里出现 `rerank_skipped:soft_budget_exhausted`，说明剩余时间不够，跳过了这次可选的重排。[怎样读懂漏检报告](docs/ARCHITECTURE.md#diagnosing-a-missing-note)
+
 ## 一次查询怎样得到结果
 
-v0.6.1 沿用原来的 **34 项机制、18 个开关**，改了筛选和打分的方式。用 `keen status` 查看本机启用了哪些功能。
+用 `keen status` 查看 v0.6.2 的 **34 项机制、18 个开关**，以及本机启用了哪些功能。
 
 | 你想做什么 | keen 怎么处理 |
 | :--- | :--- |
-| 精确搜 `C++` | 关键词检索会回到原文核对符号。连语义结果也要包含这个写法，就搜 `"C++"`。省略模式时，`E0425`、`/mcp/keen` 和引号短语可以跳过模型调用，`--mode hybrid` 会关闭这条捷径。 |
+| 搜 `C++` 时保留加号 | 搜 `"C++"`，关键词和语义结果都要带上加号。引号内的短语不区分大小写，连续空白按一个空格处理，中日韩文字之间的空白可省略。省略模式时，`E0425`、`/mcp/keen` 和引号短语可以跳过模型调用，`--mode hybrid` 会关闭这条捷径。 |
 | 排除某个词 | `-path` 会检查路径、标题、章节、正文和标签。系统自己加的 `path` 字样不算。`-status`、`-source` 同理。 |
 | 中英文连着搜 | `Keen语义搜索` 没找到时，会拆成 `Keen 语义搜索` 再试。中日韩长句会从两头取最多 32 组不同的相邻字，先试少见的组合。 |
-| 只搜符合条件的笔记 | 按文档属性筛选时，每篇只查一次。按章节、正文筛选或提前排除词语时，仍逐段查。[一次实测](docs/ARCHITECTURE.md#measured-numbers)中，带过滤的向量检索耗时中位数从 1,618 ms 降到 201 ms，前 80 条的顺序和距离都没变。 |
+| 只搜符合条件的笔记 | 按文档属性筛选时，每篇只查一次。按章节、正文筛选或提前排除词语时，仍逐段查。[v0.6.1 的一次实测](docs/ARCHITECTURE.md#measured-numbers)中，带过滤的向量检索耗时中位数从 1,618 ms 降到 201 ms，前 80 条的顺序和距离都没变。 |
 | 换个说法搜 | 搜“回不来的钱”，也可能找到“沉没成本”。默认情况下，关键词没命中且语义足够接近时，keen 可以多调用一次已配置的重排模型，复核最多 16 条。没通过的结果不会显示。 |
 | 同时搜几个库 | 名额够时，每个库的第一名都能参加重排。模型一起看标题、章节和正文，相同输入只打一次分。重排成功后只返回打过分的结果。 |
 | 指定重排 | 只有第一名直接命中关键词，`margin_bypass` 才能因分差大而跳过重排。加 `--rerank on`，分差再大也会请求重排。 |
-| 少看重复内容 | 返回多个片段且启用 MMR（`mmr_lambda < 1`）时，先去掉相同正文，再降低相似段落的排名。相邻片段按分块序号判断。AutoCut 在分数陡降处截尾。想保留内容相同的不同文件，用 `--files`。 |
+| 少看重复内容 | 返回多个片段且启用 MMR（`mmr_lambda < 1`）时，对符合条件的正文去重，再降低相似段落的排名。只有留下的片段才占用单篇名额、排除相邻切片。AutoCut 在分数陡降处截尾。想保留内容相同的不同文件，用 `--files`。 |
 
 <details>
 <summary>重排模型在总分里占多少？</summary>
 
-v0.6.0 固定给重排模型 60% 权重。v0.6.1 借鉴 [QMD](https://github.com/tobi/qmd) 的做法，按初始名次和关键词命中情况调整。重排成功后，从上往下取第一条符合的规则。
+keen 借鉴 [QMD](https://github.com/tobi/qmd) 的做法，按初始名次和关键词命中情况调整权重。原始检索分综合了关键词和向量的相关性。重排成功后，从上往下取第一条符合的规则。
 
 | 情况 | 原始检索分 | 模型分 | 结果 |
 | :--- | ---: | ---: | :--- |
@@ -232,13 +250,13 @@ v0.6.0 固定给重排模型 60% 权重。v0.6.1 借鉴 [QMD](https://github.com
 | 直接命中，初排第 4 至 10 名 | 60% | 40% | 兼顾原始排序和段落内容。 |
 | 直接命中，初排第 11 名及以后 | 40% | 60% | 给排名靠后的相关段落更多上升机会。 |
 
-运行 `keen search --query "现金流" --explain`，在每条结果的 `score_breakdown` 里看 `rerank_applied`。只有值为 `true` 时才会显示 `rerank_weight`。[完整打分规则](docs/ARCHITECTURE.md#fusion-reranking-and-verification)
+运行 `keen search --query "现金流" --explain`。在 `routing.switches` 看这次查询的重排开关，在每条结果的 `score_breakdown` 里看 `rerank_applied`。只有值为 `true` 时才会显示 `rerank_weight`。[完整打分规则](docs/ARCHITECTURE.md#fusion-reranking-and-verification)
 
 </details>
 
 ## 现用组件与未来路线
 
-v0.6.1 用到的主要组件见下表。Dependabot 每周检查 Cargo 依赖和 GitHub Actions。[直接依赖版本表](docs/ARCHITECTURE.md#upstream-dependencies)
+v0.6.2 用到的主要组件见下表。Dependabot 每周检查 Cargo 依赖和 GitHub Actions。[直接依赖版本表](docs/ARCHITECTURE.md#upstream-dependencies)
 
 | 底层模块 | 公版 Crate | 职责 |
 | :--- | :--- | :--- |
@@ -249,11 +267,11 @@ v0.6.1 用到的主要组件见下表。Dependabot 每周检查 Cargo 依赖和 
 
 ### 自研路线
 
-**先看用户得翻几条结果才能找到原文。** 如果原来排第八的正确答案现在排第一，这次改动就省了七次查看。库里没有答案时，还要看会不会把无关笔记推上来。下面是候选方案，已上线的功能见[更新日志](CHANGELOG.md#v061-2026-12-23)。
+**找到原文之前，你得翻几条结果？** 如果原来排第八的正确答案现在排第一，这次改动就省了七次查看。库里没有答案时，还要看会不会把无关笔记推上来。下面是候选方案，已上线的功能见[更新日志](CHANGELOG.md#v062-2026-12-24)。
 
 | 想改什么 | 现在怎么选 | 为什么 |
 | :--- | :--- | :--- |
-| 用同一批问题比较新旧版本 | 优先做评测 | 先标出应该找到的笔记，再看第一条正确答案排第几、前十条有几条有用。也要测库里答不了的问题。 |
+| 用同一批问题比较新旧版本 | 优先把[双语测试](docs/SEMANTIC-CHECK.md)扩展到完整检索流程 | 测专名、换个说法的问题，也测库里答不了的问题。看第一条正确答案排第几、前十条有几条有用、误报多少、调了几次模型。 |
 | 沿 `[[wikilink]]` 多找一层 | 先做小实验 | 有时搜到的是会议纪要，答案却在它引用的决策记录里。先只跟一层链接，看能多找回多少答案、会慢多少。 |
 | 自动补同义词 | 先用 `--lex` 和同义词组 | 搜俗称可能漏掉正式名称。等这类漏检多了，再测自动补词能找回多少笔记、带来多少无关结果。 |
 | 把几篇笔记放在一起重排 | 等接口稳定，按需开启 | 有些问题得合看两篇才有答案。先测能否找齐证据，再算多花的时间和模型调用费。 |
@@ -289,4 +307,4 @@ v0.6.1 用到的主要组件见下表。Dependabot 每周检查 Cargo 依赖和 
 
 ## 更新日志与许可
 
-完整记录见[截至 v0.6.1 的更新日志](CHANGELOG.md)。本项目采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)（`SPDX-License-Identifier: LicenseRef-MITNC-1.0`）。第 2 条列明排除对象与独立用户的使用条件。
+完整记录见[截至 v0.6.2 的更新日志](CHANGELOG.md)。本项目采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)（`SPDX-License-Identifier: LicenseRef-MITNC-1.0`）。第 2 条列明排除对象与独立用户的使用条件。

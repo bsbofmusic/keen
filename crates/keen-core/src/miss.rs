@@ -1,30 +1,12 @@
 //! Miss analysis: explain why `search` does or does not return one file.
 //!
-//! "Why didn't it find my note?" has many possible answers, and guessing
-//! wastes hours. Every verdict here is read off [`Engine::search`] itself, so
-//! the report cannot disagree with what a search returns: this module has no
-//! candidate generation or scoring of its own. SQL checks index presence and
-//! metadata filters and reads the indexed fields used to name a matching exclusion.
-//!
-//! Three searches answer the rest, in pipeline order:
-//!
-//! - the *pool* run switches off everything after scoring (adjacent dedup,
-//!   per-path quota, MMR, AutoCut, the relevance floor) and asks for every
-//!   fused candidate in a single pass (`search_pool_no_sync`, which keeps all
-//!   fused hits regardless of the request limit). Scoring and reranking are
-//!   untouched, so it shows whether either arm produced the file and the exact
-//!   score the real run gave it before pruning;
-//! - the *real* run is the configured search and alone decides `found`;
-//! - the *uncut* run is the real one with AutoCut off, run only when the file
-//!   cleared the floor but was not returned, to tell AutoCut apart from
-//!   pruning and the limit.
-//!
-//! If exclusions are present and the file is missing from the pool, repeat the
-//! pool run with just those clauses removed.
+//! Check index presence and metadata before spending a model request. The
+//! configured search then reports the target's progress at each decision. Only
+//! an exclusion can need a second local recall, using the same query vector.
 
 use crate::config::Config;
 use crate::filter::{self, CompiledFilter};
-use crate::model::{Hit, SearchResponse};
+use crate::model::Hit;
 use crate::query::Operators;
 use crate::schema;
 use crate::search::{extract_tags_text, Engine, SearchRequest};
@@ -33,12 +15,7 @@ use anyhow::{Context, Result};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
-use std::collections::HashSet;
 use std::path::Path;
-
-/// The note `Engine::search` emits when it returns nothing because only the
-/// vector arm answered and its best match fell in the `low` off-topic band.
-const SUPPRESSED_NOTE: &str = "suppressed:low_confidence_vector_only";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct StageReport {
@@ -90,8 +67,7 @@ pub fn analyze(cfg: &Config, index_dir: &Path, req: &MissRequest<'_>) -> Result<
 
     // Index presence. A collection that cannot be read is named in the notes
     // and skipped, as search skips it; it does not abort the analysis.
-    let mut holders: Vec<(String, Connection, usize)> = Vec::new();
-    let mut target_ids: HashSet<String> = HashSet::new();
+    let (mut indexed, mut matching) = (0_i64, 0_i64);
     for name in &names {
         let db = engine.db_path(name);
         if !db.exists() {
@@ -99,62 +75,47 @@ pub fn analyze(cfg: &Config, index_dir: &Path, req: &MissRequest<'_>) -> Result<
             continue;
         }
         let opened = schema::open_ro(&db).and_then(|conn| {
-            let ids = chunk_ids_for_path(&conn, target)?;
-            Ok((conn, ids))
+            let n = conn.query_row("SELECT COUNT(*) FROM chunks WHERE path = ?1", [target], |r| r.get::<_, i64>(0))?;
+            Ok((conn, n))
         });
-        match opened {
-            Ok((conn, ids)) => {
-                if !ids.is_empty() {
-                    holders.push((name.clone(), conn, ids.len()));
-                    target_ids.extend(ids);
-                }
+        let (conn, n) = match opened {
+            Ok(pair) => pair,
+            Err(err) => {
+                t.notes.push(format!("collection_unavailable:{name}: {err:#}"));
+                continue;
             }
-            Err(err) => t.notes.push(format!("collection_unavailable:{name}: {err:#}")),
+        };
+        if n == 0 { continue; }
+        indexed += n;
+        t.homes.push(name.clone());
+        if let (Some(f), Some(expr)) = (&compiled, req.filter.as_deref()) {
+            matching += count_filter_matches(&conn, target, f)
+                .with_context(|| format!("evaluate filter `{expr}` in collection `{name}`"))?;
         }
     }
-    let indexed: usize = holders.iter().map(|(_, _, n)| n).sum();
-    if holders.is_empty() {
+    if t.homes.is_empty() {
         let searched = if names.is_empty() { "(none)".to_string() } else { names.join(", ") };
-        t.push(
-            "index_presence",
-            false,
-            None,
-            None,
-            format!(
-                "`{target}` has no chunks in the searched collections ({searched}); check that the \
-                 path is vault-relative and that the collection's include and exclude prefixes cover it."
-            ),
-        );
-        return Ok(t.finish(Some("index_presence")));
+        t.drop_at("index_presence", None, format!(
+            "`{target}` has no chunks in the searched collections ({searched}). Check the vault-relative \
+             path and the collection's include and exclude prefixes."
+        ));
+        return Ok(t.finish());
     }
-    let homes: Vec<&str> = holders.iter().map(|(n, _, _)| n.as_str()).collect();
     t.push(
         "index_presence",
         true,
         None,
         None,
-        format!("`{target}` is indexed as {indexed} chunk(s) in {}.", homes.join(", ")),
+        format!("`{target}` is indexed as {indexed} chunk(s) in {}.", t.homes.join(", ")),
     );
 
     // Metadata filter, evaluated with the same compiled fragment both arms use.
-    if let (Some(f), Some(expr)) = (&compiled, req.filter.as_deref()) {
-        let mut matching: i64 = 0;
-        for (name, conn, _) in &holders {
-            matching += count_filter_matches(conn, target, f)
-                .with_context(|| format!("evaluate filter `{expr}` in collection `{name}`"))?;
-        }
+    if let (Some(_), Some(expr)) = (&compiled, req.filter.as_deref()) {
         if matching == 0 {
-            t.push(
-                "metadata_filter",
-                false,
-                None,
-                None,
-                format!(
-                    "None of the file's {indexed} indexed chunk(s) match filter `{expr}`, so both \
-                     candidate arms skip it."
-                ),
-            );
-            return Ok(t.finish(Some("metadata_filter")));
+            t.drop_at("metadata_filter", None, format!(
+                "None of the file's {indexed} indexed chunk(s) match filter `{expr}`, so both candidate arms skip it."
+            ));
+            return Ok(t.finish());
         }
         t.push(
             "metadata_filter",
@@ -172,306 +133,58 @@ pub fn analyze(cfg: &Config, index_dir: &Path, req: &MissRequest<'_>) -> Result<
             "No filter was given, so every indexed chunk is eligible.".into(),
         );
     }
-    // Pool run: real scoring, nothing pruned, no limit in effect.
-    // Materialize the real effective switches first and drop `full_blood`, so
-    // turning pruning/autocut off here actually takes effect while every other
-    // scoring mechanism (backlink, synonyms, operators, rerank) stays identical
-    // to the real run.
-    let mut pool_cfg = materialize_switches(cfg, &real_sw);
-    pool_cfg.search.autocut_enabled = false;
-    pool_cfg.search.per_document_quota = false;
-    pool_cfg.search.max_per_path = 0;
-    pool_cfg.search.dedup_adjacent = false;
-    pool_cfg.search.mmr = false;
-    pool_cfg.search.mmr_lambda = 1.0;
-    let pool_engine = Engine::new(&pool_cfg, index_dir.to_path_buf());
-    let search_pool = |ops: Option<&Operators>| {
-        // One pool search keeps every fused candidate (`search_pool_no_sync`),
-        // so a large candidate count is answered in a single pass instead of a
-        // second run with a raised limit.
-        let request = search_request(req, &names, cfg.search.limit, 0.0);
-        pool_engine.search_pool_no_sync(&request, ops)
+    let request = SearchRequest {
+        query: req.query,
+        collections: names,
+        limit: cfg.search.limit,
+        min_score: cfg.search.min_score,
+        filter: req.filter.clone(),
+        context_chunks: 0,
+        rerank: None,
+        explain: false,
+        lex_hints: Vec::new(),
+        mode: crate::switches::Mode::Hybrid,
+        mode_explicit: false,
+        view: crate::model::SearchView::Hits,
+        full_blood: None,
     };
-    let pool = search_pool(ops.as_ref())?;
-
-    // Real run: the answer a caller gets.
-    let real = engine.search_no_sync(&search_request(req, &names, cfg.search.limit, cfg.search.min_score), ops.as_ref())?;
-    // Search names unreadable collections with the same notes as the presence
-    // check above; keep one copy.
-    for note in &real.notes {
-        if !t.notes.contains(note) {
-            t.notes.push(note.clone());
+    let result = engine.search_for_miss(&request, ops.as_ref(), &mut t)?;
+    for note in result.notes {
+        if !t.notes.contains(&note) {
+            t.notes.push(note);
         }
     }
-    let returned = locate(&real, target, &target_ids);
-    let real_len = real.hits.len();
-
-    let in_pool: Vec<(usize, &Hit)> = pool
-        .hits
-        .iter()
-        .enumerate()
-        .filter(|(_, h)| is_target(h, target, &target_ids))
-        .map(|(i, h)| (i + 1, h))
-        .collect();
-
-    if let Some(ops) = ops.as_ref().filter(|ops| {
-        in_pool.is_empty() && returned.is_none()
-            && !(ops.excluded.is_empty() && ops.excluded_phrases.is_empty())
-    }) {
-        // Preserve the parsed text and phrases exactly. Reassembling the
-        // string could turn a literal hyphen adjoining a quote into an exclusion.
-        let mut positive = ops.clone();
-        positive.excluded.clear();
-        positive.excluded_phrases.clear();
-        let replay = search_pool(Some(&positive))?;
-        let tok_opts = TokenizeOptions { identifier_split: real_sw.identifier_split };
-        for hit in replay.hits.iter().filter(|h| is_target(h, target, &target_ids)) {
-            let Some((_, conn, _)) = holders.iter().find(|(name, _, _)| *name == hit.collection) else {
-                continue;
-            };
-            if let Some((term, quoted)) = matching_exclusion(conn, hit, ops, tok_opts)? {
-                let syntax = if quoted { format!("-\"{term}\"") } else { format!("-{term}") };
-                t.push("query_exclusion", false, None, None, format!(
-                    "A chunk of the file reached the candidate pool with exclusions removed. Exclusion `{syntax}` matches that chunk."
-                ));
-                return Ok(t.conclude(Some("query_exclusion"), returned, real_len));
-            }
-        }
+    if let Some((rank, score)) = t.locate(&result.hits) {
+        t.dropped_at = None;
+        t.push("final", true, Some(score), Some(rank), format!(
+            "Search returns the file at #{rank} of {} with score {score:?}.", result.hits.len()
+        ));
+    } else if t.dropped_at.is_none() {
+        t.drop_at("rrf_fusion", None, "Neither arm returned a chunk of this file.".into());
     }
-    drop(holders);
-
-    let keyword_best = in_pool
-        .iter()
-        .filter_map(|(_, h)| {
-            let bd = h.score_breakdown.as_ref()?;
-            Some((bd.keyword_rank?, bd.bm25_norm))
-        })
-        .min_by_key(|(rank, _)| *rank);
-    let vector_best = in_pool
-        .iter()
-        .filter_map(|(_, h)| {
-            let bd = h.score_breakdown.as_ref()?;
-            Some((bd.vector_rank?, bd.vec_sim))
-        })
-        .min_by_key(|(rank, _)| *rank);
-    let any_keyword = pool
-        .hits
-        .iter()
-        .any(|h| h.score_breakdown.as_ref().is_some_and(|bd| bd.keyword_rank.is_some()));
-    let any_vector = pool
-        .hits
-        .iter()
-        .any(|h| h.score_breakdown.as_ref().is_some_and(|bd| bd.vector_rank.is_some()));
-    let suppressed = pool.notes.iter().any(|n| n == SUPPRESSED_NOTE);
-
-    // A fallback-only pool may still have keyword candidates.
-    match keyword_best {
-        Some((rank, norm)) => t.push(
-            "bm25_candidates",
-            true,
-            Some(norm),
-            Some(rank),
-            format!(
-                "A chunk of the file entered the BM25F candidate list at rank {rank} with normalized BM25 {}.",
-                num(norm)
-            ),
-        ),
-        None if any_keyword => t.push(
-            "bm25_candidates",
-            false,
-            None,
-            None,
-            "BM25F returned candidates, but no chunk of this file was among them; its text may lack \
-             the query terms or rank below the per-collection cutoff."
-                .into(),
-        ),
-        None => t.push(
-            "bm25_candidates",
-            false,
-            None,
-            None,
-            "BM25F returned no candidates for this query in any searched collection.".into(),
-        ),
-    }
-
-    if pool.notes.iter().any(|n| n == "suppressed:low_confidence_fallback") {
-        t.push("off_topic_suppression", false, None, None,
-            "Only weak lexical matches were found and reranking rejected the pool.".into());
-        return Ok(t.conclude(Some("off_topic_suppression"), returned, real_len));
-    }
-    if suppressed {
-        let count = pool.routing.as_ref().map_or(0, |r| r.candidates);
-        let reason = if pool.notes.iter().any(|n| n == "vector_only_low_cosine") {
-            "the best raw cosine was in the low band"
-        } else {
-            "raw cosine was medium or high, but there was no lexical support and reranking did not verify relevance"
-        };
-        t.push(
-            "off_topic_suppression",
-            false,
-            None,
-            None,
-            format!("Only the vector arm answered ({count} candidates). Search suppressed them because {reason}."),
-        );
-        return Ok(t.conclude(Some("off_topic_suppression"), returned, real_len));
-    }
-
-    match vector_best {
-        Some((rank, sim)) => t.push(
-            "vector_candidates",
-            true,
-            Some(sim),
-            Some(rank),
-            format!(
-                "A chunk of the file entered the vector candidate list at rank {rank} with similarity {}.",
-                num(sim)
-            ),
-        ),
-        None if !cfg.vectors_enabled() => t.push(
-            "vector_candidates",
-            false,
-            None,
-            None,
-            "The vector arm is off because no embedding provider is configured, so it cannot contribute.".into(),
-        ),
-        None if any_vector => t.push(
-            "vector_candidates",
-            false,
-            None,
-            None,
-            "The vector arm returned candidates, but no chunk of this file was among its nearest neighbours.".into(),
-        ),
-        None => t.push(
-            "vector_candidates",
-            false,
-            None,
-            None,
-            "The vector arm returned no candidates for this query; the notes name any provider or index problem."
-                .into(),
-        ),
-    }
-
-    let Some(&(pool_rank, best)) = in_pool.first() else {
-        t.push(
-            "rrf_fusion",
-            false,
-            None,
-            None,
-            if pool.hits.is_empty() {
-                "Neither arm returned any candidate for this query, so there was nothing to fuse.".into()
-            } else {
-                "No chunk of this file came out of either candidate arm, so fusion could not rank it.".into()
-            },
-        );
-        return Ok(t.conclude(Some("rrf_fusion"), returned, real_len));
-    };
-    let reranked = best.score_breakdown.as_ref().is_some_and(|bd| bd.rerank_applied);
-    t.push(
-        "rrf_fusion",
-        true,
-        Some(best.score),
-        Some(pool_rank),
-        format!(
-            "The file's best chunk is #{pool_rank} of {} scored candidates with score {}{}.",
-            pool.hits.len(),
-            num(best.score),
-            if reranked { " after reranking" } else { "" }
-        ),
-    );
-
-    let floor = cfg.search.min_score;
-    if best.score < floor {
-        t.push(
-            "relevance_floor",
-            false,
-            Some(best.score),
-            None,
-            format!(
-                "Its best score {} is below min_score {}, so the floor drops every chunk of the file.",
-                num(best.score),
-                num(floor)
-            ),
-        );
-        return Ok(t.conclude(Some("relevance_floor"), returned, real_len));
-    }
-    t.push(
-        "relevance_floor",
-        true,
-        Some(best.score),
-        None,
-        format!("Its best score {} clears min_score {}.", num(best.score), num(floor)),
-    );
-    if returned.is_some() {
-        return Ok(t.conclude(None, returned, real_len));
-    }
-
-    // Above the floor but not returned: AutoCut, or pruning and the limit.
-    let uncut_run;
-    let uncut: &SearchResponse = if real_sw.autocut {
-        let mut uncut_cfg = materialize_switches(cfg, &real_sw);
-        uncut_cfg.search.autocut_enabled = false;
-        uncut_run = Engine::new(&uncut_cfg, index_dir.to_path_buf())
-            .search_no_sync(&search_request(req, &names, cfg.search.limit, floor), ops.as_ref())?;
-        &uncut_run
-    } else {
-        &real
-    };
-    if let Some((rank, hit)) = locate(uncut, target, &target_ids) {
-        t.push(
-            "prune_or_limit",
-            true,
-            Some(hit.score),
-            Some(rank),
-            format!(
-                "With AutoCut off the file is kept at #{rank} of {}, so pruning and the limit alone would return it.",
-                uncut.hits.len()
-            ),
-        );
-        let detail = match real.notes.iter().find_map(|n| n.strip_prefix("autocut:")) {
-            Some(n) => format!("AutoCut removed {n} trailing hit(s) below a score cliff, and this file was one of them."),
-            None => "AutoCut removed the trailing hits below a score cliff, and this file was one of them.".into(),
-        };
-        t.push("autocut", false, Some(hit.score), None, detail);
-        return Ok(t.conclude(Some("autocut"), None, real_len));
-    }
-    let s = &cfg.search;
-    let eff_max_per_path = if real_sw.per_document_quota { s.max_per_path } else { 0 };
-    let eff_dedup = real_sw.dedup_adjacent;
-    let eff_mmr = if real_sw.mmr { s.mmr_lambda } else { 1.0 };
-    t.push(
-        "prune_or_limit",
-        false,
-        Some(best.score),
-        Some(pool_rank),
-        format!(
-            "Its best chunk is #{pool_rank} of {} candidates, but after pruning (max_per_path {}, \
-             dedup_adjacent {}, mmr_lambda {}) the limit of {} was filled by {} hit(s) ranked ahead of it.",
-            pool.hits.len(),
-            eff_max_per_path,
-            eff_dedup,
-            eff_mmr,
-            s.limit,
-            uncut.hits.len()
-        ),
-    );
-    Ok(t.conclude(Some("prune_or_limit"), None, real_len))
+    Ok(t.finish())
 }
 
-/// The report under construction.
-struct Trace {
+/// Only miss analysis constructs a trace. Keep the target's evidence, never a
+/// second copy of the candidate set. A file survives if any of its chunks does.
+pub(crate) struct Trace {
     query: String,
-    target: String,
+    pub target: String,
+    pub homes: Vec<String>,
     stages: Vec<StageReport>,
     notes: Vec<String>,
+    pub dropped_at: Option<&'static str>,
 }
 
 impl Trace {
-    fn new(req: &MissRequest<'_>) -> Self {
+    pub(crate) fn new(req: &MissRequest<'_>) -> Self {
         Self {
             query: req.query.to_string(),
             target: req.target_path.to_string(),
+            homes: Vec::new(),
             stages: Vec::new(),
             notes: Vec::new(),
+            dropped_at: None,
         }
     }
 
@@ -479,137 +192,146 @@ impl Trace {
         self.stages.push(StageReport { stage: stage.into(), survived, score, rank, detail });
     }
 
-    fn finish(self, dropped_at: Option<&str>) -> MissReport {
+    fn finish(self) -> MissReport {
         MissReport {
             ok: true,
             query: self.query,
             target: self.target,
-            found: dropped_at.is_none(),
-            dropped_at: dropped_at.map(String::from),
+            found: self.dropped_at.is_none(),
+            dropped_at: self.dropped_at.map(String::from),
             stages: self.stages,
             notes: self.notes,
         }
     }
 
-    /// Close the trace against the real run, which has the last word.
-    ///
-    /// The diagnostic runs repeat the real one, so they can only disagree when
-    /// the provider answers differently between calls (query cache off, a
-    /// nondeterministic embedder or reranker). That case is named, never
-    /// reported as a miss.
-    fn conclude(mut self, dropped_at: Option<&str>, returned: Option<(usize, &Hit)>, total: usize) -> MissReport {
-        let Some((rank, hit)) = returned else {
-            return self.finish(dropped_at);
-        };
-        if let Some(stage) = dropped_at {
-            self.notes.push(format!(
-                "diagnostic_runs_disagree: the diagnostic runs dropped the file at `{stage}`, but the real search returned it"
+    fn locate(&self, hits: &[Hit]) -> Option<(usize, f32)> {
+        hits.iter().enumerate().find(|(_, h)| h.path == self.target).map(|(i, h)| (i + 1, h.score))
+    }
+
+    fn drop_at(&mut self, stage: &'static str, score: Option<f32>, detail: String) {
+        self.push(stage, false, score, None, detail);
+        self.dropped_at = Some(stage);
+    }
+
+    pub fn excluded(&mut self, syntax: String) {
+        self.drop_at("query_exclusion", None, format!(
+            "Exclusion `{syntax}` matches a chunk of this file recalled with exclusions removed."
+        ));
+    }
+
+    pub fn candidates(
+        &mut self,
+        keyword: Option<(usize, f32)>,
+        vector: Option<(usize, f32)>,
+        any_keyword: bool,
+        any_vector: bool,
+        vectors_enabled: bool,
+    ) {
+        for (stage, arm, best, any) in [
+            ("bm25_candidates", "BM25F", keyword, any_keyword),
+            ("vector_candidates", "Vector", vector, any_vector),
+        ] {
+            let detail = match best {
+                Some((rank, score)) => format!("{arm} recalled the file at rank {rank} with score {score:?}."),
+                None if any => format!("{arm} returned candidates, but none from this file."),
+                None if stage == "vector_candidates" && !vectors_enabled => "Vector search is off for this query.".into(),
+                None => format!("{arm} returned no candidates for this query."),
+            };
+            self.push(stage, best.is_some(), best.map(|(_, s)| s), best.map(|(r, _)| r), detail);
+        }
+        if keyword.is_none() && vector.is_none() {
+            self.drop_at("rrf_fusion", None, "Neither arm returned a chunk of this file.".into());
+        }
+    }
+
+    pub fn fused(&mut self, hits: &[Hit]) {
+        if let Some((rank, score)) = self.locate(hits) {
+            self.push("rrf_fusion", true, Some(score), Some(rank), format!(
+                "The file's best chunk ranked #{rank} of {} before reranking, with score {score:?}.", hits.len()
             ));
         }
-        self.push(
-            "final",
-            true,
-            Some(hit.score),
-            Some(rank),
-            format!("Search returns the file at #{rank} of {total} with score {}.", num(hit.score)),
-        );
-        self.finish(None)
     }
-}
 
-/// A score for a sentence: three decimals, or scientific notation when that
-/// would print a nonzero score as `0.000` (BM25 on a tiny corpus).
-fn num(x: f32) -> String {
-    if x != 0.0 && x.abs() < 0.0005 {
-        format!("{x:.2e}")
-    } else {
-        format!("{x:.3}")
+    pub fn suppressed(&mut self, score: Option<f32>, reason: String) {
+        self.drop_at("off_topic_suppression", score, reason);
     }
-}
 
-/// Copy `cfg` with `full_blood = false` and every individual switch pinned to
-/// its effective value in `sw`, so diagnostic runs can disable *one* stage
-/// (pruning or AutoCut) without `full_blood` silently turning it back on.
-fn materialize_switches(cfg: &Config, sw: &crate::switches::Switches) -> Config {
-    let mut out = cfg.clone();
-    out.search.full_blood = false;
-    out.reranker.enabled = sw.rerank;
-    out.reranker.margin_bypass.enabled = sw.margin_bypass;
-    out.search.query_cache_enabled = sw.query_cache;
-    out.search.proximity_boost = sw.proximity_boost;
-    out.search.autocut_enabled = sw.autocut;
-    out.search.per_document_quota = sw.per_document_quota;
-    out.search.mmr = sw.mmr;
-    out.search.dedup_adjacent = sw.dedup_adjacent;
-    out.search.identifier_split = sw.identifier_split;
-    out.search.cjk_long_query_fallback = sw.cjk_long_query_fallback;
-    out.search.off_topic_signal = sw.off_topic_signal;
-    out.search.off_topic_lexical_grounding = sw.off_topic_lexical_grounding;
-    out.provider.off_topic.enabled = sw.off_topic_signal;
-    out.search.neighbour_readback = sw.neighbour_readback;
-    out.search.backlink_boost = sw.backlink_boost;
-    out.search.query_operators = sw.query_operators;
-    out.search.auto_sync = false;
-    out.synonyms.enabled = sw.synonyms;
-    out
-}
-
-fn search_request<'q>(req: &MissRequest<'q>, names: &[String], limit: usize, min_score: f32) -> SearchRequest<'q> {
-    SearchRequest {
-        query: req.query,
-        collections: names.to_vec(),
-        limit,
-        min_score,
-        filter: req.filter.clone(),
-        context_chunks: 0,
-        // The configured default, so the scores match the real run's.
-        rerank: None,
-        explain: true,
-        lex_hints: Vec::new(),
-        // Miss analysis replays the real search, so it inherits the real mode and
-        // master switch: a diagnostic that ran a different pipeline would report
-        // on a run that never happens.
-        mode: crate::switches::Mode::Hybrid,
-        mode_explicit: false,
-        view: crate::model::SearchView::Hits,
-        full_blood: None,
+    pub fn ungrounded(&mut self, best: Option<f32>, floor: f32, rerank_enabled: bool) {
+        let reason = match best {
+            Some(s) => format!("The top rerank score {s:?} was below {floor:?}."),
+            None if !rerank_enabled => "Reranking is off or unavailable. Enable a reranker to verify matches, \
+                or set off_topic_lexical_grounding=false in [search] to accept unverified matches \
+                at the risk of false positives.".into(),
+            None => "Rerank verification failed or was skipped. See the search notes.".into(),
+        };
+        self.suppressed(best, format!("No keyword matches. Search suppressed all vector candidates. {reason}"));
     }
-}
 
-/// Chunk ids are derived from the path, so either test identifies the file;
-/// the id also covers a hit search left unhydrated (empty path).
-fn is_target(hit: &Hit, path: &str, ids: &HashSet<String>) -> bool {
-    hit.path == path || ids.contains(&hit.chunk_id)
-}
+    pub fn best_rerank(&self, hits: &[Hit]) -> Option<f32> {
+        hits.iter().filter(|h| h.path == self.target)
+            .filter_map(|h| h.score_breakdown.as_ref())
+            .filter(|bd| bd.rerank_applied)
+            .map(|bd| bd.rerank)
+            .reduce(f32::max)
+    }
 
-/// 1-based position and hit of the file's first chunk in a response.
-fn locate<'h>(resp: &'h SearchResponse, path: &str, ids: &HashSet<String>) -> Option<(usize, &'h Hit)> {
-    resp.hits
-        .iter()
-        .enumerate()
-        .find(|(_, h)| is_target(h, path, ids))
-        .map(|(i, h)| (i + 1, h))
-}
+    pub fn scored(&mut self, hits: &[Hit], floor: f32, judged: Option<f32>, vector_floor: f32) {
+        if let Some((rank, score)) = self.locate(hits) {
+            let passed = score >= floor;
+            let verdict = if passed { "clears" } else { "is below" };
+            self.push("relevance_floor", passed, Some(score), Some(rank), format!(
+                "Its best eligible score {score:?} {verdict} min_score {floor:?}."
+            ));
+            if !passed { self.dropped_at = Some("relevance_floor"); }
+        } else if let Some(score) = judged {
+            self.drop_at("vector_verification", Some(score), format!(
+                "The vector-only batch passed, but this file's best rerank score {score:?} was below {vector_floor:?}."
+            ));
+        } else {
+            self.drop_at("rerank_window", None,
+                "No chunk of this file entered the rerank window. Search kept only reranked passages.".into());
+        }
+    }
 
-fn chunk_ids_for_path(conn: &Connection, path: &str) -> Result<Vec<String>> {
-    let mut stmt = conn.prepare("SELECT chunk_id FROM chunks WHERE path = ?1")?;
-    let ids = stmt
-        .query_map([path], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<String>>>()?;
-    Ok(ids)
+    pub fn filtered(&mut self, hits: &[Hit]) {
+        if self.locate(hits).is_none() {
+            self.drop_at("prune_or_limit", None,
+                "No chunk of this file remained after duplicate filtering and per-document quotas.".into());
+        }
+    }
+
+    pub fn selected(&mut self, hits: &[Hit], limit: usize) {
+        if let Some((rank, score)) = self.locate(hits) {
+            self.push("prune_or_limit", true, Some(score), Some(rank),
+                format!("Search kept the file at #{rank} of {} before AutoCut.", hits.len()));
+        } else {
+            self.drop_at("prune_or_limit", None, format!(
+                "The file survived filtering but was not selected among the top {limit} results."
+            ));
+        }
+    }
+
+    pub fn autocut(&mut self, hits: &[Hit], dropped: usize) {
+        if self.locate(hits).is_none() {
+            let score = self.stages.last().and_then(|s| s.score);
+            self.drop_at("autocut", score, format!(
+                "AutoCut removed {dropped} hit(s) below the score cliff, including this file."
+            ));
+        }
+    }
 }
 
 /// Both recall arms verify exclusions on the same original fields.
-fn matching_exclusion<'a>(
+pub(crate) fn matching_exclusion(
     conn: &Connection,
-    hit: &Hit,
-    ops: &'a Operators,
+    chunk_id: &str,
+    ops: &Operators,
     tok_opts: TokenizeOptions,
-) -> Result<Option<(&'a str, bool)>> {
+) -> Result<Option<String>> {
     let fields = conn.query_row(
         "SELECT c.path, COALESCE(d.title, ''), COALESCE(c.heading, ''), c.text, c.meta_json
          FROM chunks c LEFT JOIN docs d ON d.path = c.path WHERE c.chunk_id = ?1",
-        [&hit.chunk_id],
+        [chunk_id],
         |r| Ok([r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?]),
     ).optional()?;
     let Some([path, title, heading, text, meta_json]) = fields else { return Ok(None) };
@@ -618,13 +340,13 @@ fn matching_exclusion<'a>(
     for term in &ops.excluded {
         let only = Operators { excluded: vec![term.clone()], ..Operators::default() };
         if !only.accepts_fields(&fields, tok_opts) {
-            return Ok(Some((term, false)));
+            return Ok(Some(format!("-{term}")));
         }
     }
     for phrase in &ops.excluded_phrases {
         let only = Operators { excluded_phrases: vec![phrase.clone()], ..Operators::default() };
         if !only.accepts_fields(&fields, tok_opts) {
-            return Ok(Some((phrase, true)));
+            return Ok(Some(format!("-\"{phrase}\"")));
         }
     }
     Ok(None)
@@ -893,13 +615,42 @@ include_by_default = true
     }
 
     #[test]
+    fn verification_explains_the_unrounded_score_below_the_cutoff() {
+        let mut trace = Trace::new(&MissRequest {
+            query: QUERY, target_path: "a.md", collections: vec![], filter: None,
+        });
+        trace.scored(&[], 0.0, Some(0.3499), 0.35);
+        let report = trace.finish();
+        let detail = &stage(&report, "vector_verification").detail;
+        assert!(detail.contains("0.3499 was below 0.35"), "{detail}");
+    }
+
+    #[test]
     fn min_score_above_the_target_is_the_relevance_floor() {
         let (_root, idx, vault) = build("floor");
         let mut cfg = config(&vault, "");
-        cfg.search.min_score = 1.01;
+        cfg.search.min_score = 1.0001;
         let r = miss(&cfg, &idx, "a.md", None).unwrap();
         assert_eq!(r.dropped_at.as_deref(), Some("relevance_floor"), "{r:#?}");
+        assert!(stage(&r, "relevance_floor").detail.contains("1.0001"), "{r:#?}");
         assert!(!search_returns(&cfg, &idx, "a.md", None));
+    }
+
+    #[test]
+    fn miss_uses_the_reranked_score_for_a_single_direct_hit_with_a_floor() {
+        let (root, idx, vault) = build("single-floor");
+        let (url, calls) = rerank_stub();
+        let mut cfg = config(&vault, &format!(
+            "[search]\nmin_score = 0.2\n[reranker]\nenabled = true\nbase_url = '{url}'\nmodel = 'mock'"
+        ));
+        let r = miss(&cfg, &idx, "a.md", Some("status == 'stable'")).unwrap();
+        assert!(r.found && stage(&r, "relevance_floor").survived, "{r:#?}");
+        assert_eq!(stage(&r, "relevance_floor").score, stage(&r, "final").score);
+        cfg.search.min_score = 0.0;
+        let skipped = miss(&cfg, &idx, "a.md", Some("status == 'stable'")).unwrap();
+        assert!(skipped.notes.iter().any(|n| n == "rerank_skipped:single_candidate"));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -949,9 +700,6 @@ include_by_default = true
 
     #[test]
     fn analyze_agrees_with_search_on_found_exclusions_and_rerank() {
-        // A reranker is configured and enabled, so both the real run and the pool
-        // run must see the same reranked order; `search_pool_no_sync` keeps every
-        // fused candidate rather than truncating to the request limit.
         let (rerank_url, _calls) = rerank_stub();
         let (root, idx, vault) = build("agree-rerank");
         let cfg = config(
@@ -970,30 +718,6 @@ include_by_default = true
         let r = miss_with_query(&cfg, &idx, "现金流 -draft", "a.md", None);
         assert_eq!(r.dropped_at.as_deref(), Some("query_exclusion"), "{r:#?}");
 
-        // The pool run returns every fused candidate in one pass, well past the
-        // limit of 1 the miss request carries.
-        let names = Engine::new(&cfg, idx.clone())
-            .resolve_collections(&[])
-            .unwrap();
-        let mut pool_cfg = materialize_switches(&cfg, &crate::switches::Switches::resolve(&cfg, None, crate::switches::Mode::Hybrid));
-        pool_cfg.search.autocut_enabled = false;
-        pool_cfg.search.per_document_quota = false;
-        pool_cfg.search.max_per_path = 0;
-        pool_cfg.search.dedup_adjacent = false;
-        pool_cfg.search.mmr = false;
-        let pool = Engine::new(&pool_cfg, idx.clone())
-            .search_pool_no_sync(&search_request(
-                &MissRequest { query: QUERY, target_path: "a.md", collections: Vec::new(), filter: None },
-                &names,
-                1,
-                0.0,
-            ), None)
-            .unwrap();
-        assert!(
-            pool.hits.len() > 1,
-            "the pool keeps every fused candidate, not just req.limit=1: {}",
-            pool.hits.len()
-        );
         let _ = fs::remove_dir_all(root);
     }
 
@@ -1014,43 +738,15 @@ include_by_default = true
 
     /// A minimal reranker stub that scores every document 0.9.
     fn rerank_stub() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
-        use std::io::{BufRead, BufReader, Read, Write};
-        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/v1", listener.local_addr().unwrap());
         let calls = Arc::new(AtomicUsize::new(0));
         let seen = calls.clone();
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { continue };
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut len = 0usize;
-                loop {
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
-                        break;
-                    }
-                    if let Some(v) = line.trim().to_ascii_lowercase().strip_prefix("content-length:") {
-                        len = v.trim().parse().unwrap_or(0);
-                    }
-                }
-                let mut body = vec![0u8; len];
-                let _ = reader.read_exact(&mut body);
-                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let req: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
-                let n = req["documents"].as_array().map(|a| a.len()).unwrap_or(0);
-                let results: Vec<serde_json::Value> = (0..n)
-                    .map(|i| serde_json::json!({ "index": i, "relevance_score": 0.9 }))
-                    .collect();
-                let out = serde_json::json!({ "results": results }).to_string();
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    out.len(),
-                    out
-                );
-            }
+        let url = crate::testutil::start_stub_response(move |req| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            let results: Vec<_> = (0..req["documents"].as_array().unwrap().len())
+                .map(|i| serde_json::json!({ "index": i, "relevance_score": 0.9 })).collect();
+            serde_json::json!({"results": results}).to_string()
         });
         (url, calls)
     }

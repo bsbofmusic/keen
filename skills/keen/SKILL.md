@@ -5,9 +5,9 @@ description: "Use keen for semantic and hybrid recall over a local Markdown vaul
 
 # keen
 
-`keen` is a read-only hybrid retriever over any local Markdown vault. Use it as the
-recall router, not as a fact source: it returns ranked passages with path,
-heading, line range and score, and never quotes verbatim for you from memory.
+Use `keen` to find passages in a local Markdown vault. It reads notes without
+editing them and returns the path, heading, line range and score. Read the
+source lines before quoting a result.
 
 For a fresh installation, use the [release installers](https://github.com/bsbofmusic/keen/releases/latest)
 and run `keen init --path <notes-directory>`. It builds a keyword index you
@@ -16,43 +16,48 @@ your config and indexes incrementally. Offline initialization sets `embed = fals
 To switch to hybrid, configure an embedding provider, set `embed = true` and
 build into a fresh `KEEN_INDEX_DIR` with `keen index --collection <name>`.
 Keep using that directory for search. It applies to all collections.
-Upgrading from v0.6.0 to v0.6.1 with the same profile and default `window`
-chunking reuses the existing index and vectors.
+Upgrading from v0.6.1 to v0.6.2 preserves the index and vectors under either
+`window` or `markdown` chunking. Keep the same profile and strategy.
 
 ## When to use
 
-Reach for `keen` when the user remembers the *meaning* but not the *wording*:
+Use `keen` when someone remembers the meaning but has forgotten the wording.
 
 - "I remember discussing X but not what it was called"
 - "find the note about why we dropped that approach"
-- Chinese queries whose exact phrasing is unknown (`现金流`, `沉没成本`, 2-char
-  terms are fine here — that is the whole point of the tokenizer)
-- a question that spans several notes and needs the best passages, not a file
-  listing
+- Chinese queries such as `现金流`, `沉没成本` and short terms like `成本`
+- a question that needs evidence from several notes
 
-Use `keen_search` (MCP) or `keen search --query …` (CLI). Useful arguments:
+Start with `keen_search` (MCP) or `keen search --query …` (CLI).
 
-- Query operators (default on, `query_operators`): `"exact phrase"` requires
-  verbatim wording in both arms (quoted-only keeps `alpha = 0.0`); `-term` /
+- With `query_operators` on by default, quoted phrases preserve punctuation,
+  ignore case and collapse whitespace in both searches. Spaces between CJK
+  characters are optional. Quoted-only queries keep `alpha = 0.0`. `-term` or
   `-"excluded phrase"` drops chunks matching it in path, title, heading, body or
   frontmatter tags (≤ 16 exclusions). Generated labels alone never trigger
   `-path`, `-status` or `-source`.
 - Omit `mode` to allow the exact shortcut for `/mcp/keen`, `a/b/c` or quoted
   phrases. Bare `C++` gets literal lexical checks but can still match vectors.
-  Quote it to require the spelling in both arms. Explicit `"hybrid"` opts out
+  Quote it to require the symbols in both arms. Explicit `"hybrid"` opts out
   of the shortcut. `"lexical"` skips model calls and rejects `rerank: true`.
 - `full_blood` overrides `[search].full_blood` (default `true`) for one call
-  (`--full-blood on|off`). Explicit `false` survives for `auto_sync`,
-  `query_cache_enabled` and `off_topic_lexical_grounding`. `parallel` is separate.
-- `rerank: true` (`--rerank on`) overrides `margin_bypass` for a configured
-  reranker. `rerank: false` skips reranking even with `full_blood` on.
-- `lex: ["cash flow", "资金周转"]` (≤ 8): your own synonyms, translations or
-  spellings. Each runs as an extra lexical sub-query and joins the fusion (configured
-  `[synonyms].groups` also expand through this same damped channel).
-- `filter`: `path startswith 'concepts/'`, `status == 'stable'`,
-  `type == 'concept'`, `started_at startswith '2026-11'`, `tag == 'rust'`,
-  `has:created`. Any frontmatter key `keen_metadata` lists is filterable; the
-  filter narrows both arms, including the eligible rows before vector top‑k.
+  (`--full-blood on|off`). Explicit `false` survives for `[reranker].enabled`,
+  `auto_sync`, `query_cache_enabled` and `off_topic_lexical_grounding`.
+  `parallel` is separate.
+- `rerank: true` (`--rerank on`) overrides an explicit opt-out and skips
+  `margin_bypass` for one hybrid search. It can send the query and passages to
+  a paid endpoint. `rerank: false` skips reranking but still allows embeddings.
+- Use `lex: ["cash flow", "资金周转"]` or repeated `--lex` for synonyms,
+  translations and spellings. The query can use 2,048 UTF-8 bytes. Supply up to
+  8 hints of 512 bytes each, counting repeats. Hints and `[synonyms].groups`
+  contribute extra keyword matches at reduced weight.
+- Use `keen_metadata` to find keys for `filter`. Try `path startswith 'concepts/'`,
+  `status == 'stable'`, `type == 'concept'`, `started_at startswith '2026-11'`,
+  `tag == 'rust'` or `has:created`. Filters apply to both searches before vector
+  top-k selection.
+- `view: "files"` (`--files`) returns one hit per collection and path without
+  snippets or neighbors. In the default passage view, only hits that pass
+  filtering can block copies or adjacent chunks or use a file’s quota.
 - `keen_get {path, from_line, max_lines}` returns exact source lines of an
   indexed note (≤ 2000). `stale: true` means the file changed since indexing.
   If one line exceeds `max_bytes`, raise it to `next_chunk_bytes` or pass the
@@ -61,13 +66,13 @@ Use `keen_search` (MCP) or `keen search --query …` (CLI). Useful arguments:
 
 Omit `arguments` or send `{}` for `keen_status` and `keen_doctor`. Explicit
 `arguments: null` returns JSON-RPC `-32602`. An unknown collection, wrong-type or out-of-range
-argument (`limit` 1–50, `context_chunks` 0–3, `min_score` 0–1, ids ≤ 50),
+argument (`limit` 1–50, `context_chunks` 0–3, `min_score` 0–1, up to 50 IDs),
 malformed filter or unindexed path returns `isError: true` with
 `{"ok": false, "error": …}`. CLI runtime errors and errors in forwarded
 `keen mcp` arguments exit 1. Top-level argument parsing errors exit 2.
 `keen prune` lists index files no configured collection owns (`--apply` deletes
 them), never touches the vault, and cleans up after a collection you removed.
-Fix a failed call; do not retry it unchanged.
+Check the error before retrying a failed call.
 
 ## When NOT to use
 
@@ -76,7 +81,7 @@ Fix a failed call; do not retry it unchanged.
 | byte-for-byte search across raw files, including unindexed ones | `rg` | keen searches its index |
 | graph / structure / "who links here" / backlinks / orphans | the vault's link or graph tools | keen uses in-degree only as a bounded +0.05 ranking tiebreaker |
 | verbatim past conversation or tool output | search the session archive directly | keen searches indexed Markdown notes |
-| which frontmatter fields exist / value distribution | `keen_metadata` (`collection:` required, optional `key`) | discovery, not retrieval |
+| which frontmatter fields exist / value distribution | `keen_metadata` (required `collection`, optional `key`) | inspect fields before writing a filter |
 | you need an exact quotation | the original session archive or a `keen_get` source-line window | verify the wording directly at the source |
 
 Use a collection's `exclude_prefixes` for folders already covered by a separate
@@ -84,31 +89,45 @@ archive. Keen reads `.gitignore`, `.ignore`, and `.keenignore` inside the
 collection root. Ignore rules in a parent directory cannot hide a nested
 collection.
 
-## Switches: what is on
+## Defaults and model costs
 
-Two layers. Model/corpus-dependent knobs are **off by default** because their
-right value depends on the model and the corpus. Zero-model mechanics are **on**
-because they are pure engineering.
+An offline `keen init` needs no model. When adding a provider, check
+`keen status` for the effective settings and the collection’s `embed` flag.
 
-| layer | knob | default | turn it on when |
+| Layer | Setting | Default | When to change it |
 |---|---|---|---|
 | model | `provider.kind/base_url/model/native_dims` | none | you have an embedding endpoint |
 | model | `provider.query_instruction.*` | off | the model card documents a query prefix |
 | model | `collection.mrl_dimensions` | native | the model is MRL-trained and you want smaller vectors |
 | model | `collection.quantization` | `int8` | switch to `f32` only if recall matters more than size (needs a rebuild) |
 | model | `provider.query_timeout_secs` | `10` | seconds to wait for query embedding before lexical fallback |
-| model | `collection.recency_half_life_days` | off | the corpus is notes, not books |
-| model | `reranker.enabled` | off | `full_blood = true` can activate a configured URL and model even with `enabled = false` |
-| model | `reranker.endpoint_path` | `/rerank` | the vendor spells it differently (DashScope: `/reranks`) |
+| model | `collection.recency_half_life_days` | off | recent notes should rank higher |
+| model | `reranker.enabled` | follows `full_blood` when omitted and a URL and model are configured | set `false` to stop automatic reranking even with `full_blood = true` |
+| model | `reranker.endpoint_path` | `/rerank` | the endpoint expects another path, such as `/reranks` on DashScope |
 | model | `reranker.instruct` | automatic for model names containing `qwen3` (case-insensitive), omitted otherwise | set a custom instruction or `""` to omit the field |
 | mechanics | `full_blood` and individual settings | `true` | `keen status` shows 18 resolved `switches`. Set `full_blood = false` to follow individual settings. |
+
+### When only vectors match
+
+In a [bilingual test](../../docs/SEMANTIC-CHECK.md), a cosine cutoff of 0.62
+would have kept just one correct BGE answer and let all 96 unanswerable E5
+questions through. A high score alone cannot establish that a note answers
+the question.
+
+By default, with no keyword hits and a best cosine at least `low` (0.35),
+keen needs a reranker to verify up to 16 passages. The batch needs a best score
+of at least 0.55. Individual hits need at least 0.35 on rerank. Without
+verification, try `--lex` with a term from the note. To accept the risk of
+unverified hits, set `off_topic_lexical_grounding = false` under `[search]`.
+The cosine floor still applies with `off_topic_signal` active. Automatic
+reranking remains a separate choice.
 
 ## Three states
 
 Choose the provider and reranker independently. Check `embed` per collection.
 
 ```toml
-# CLOUD — any OpenAI-compatible embed endpoint + Cohere-style rerank
+# Cloud example with OpenAI-compatible embeddings and Cohere-style reranking
 [provider]
 kind = "openai-compatible"
 base_url = "https://<your-openai-compatible-provider>/v1"
@@ -119,20 +138,21 @@ api_key_file = "~/.config/keen/secrets/<provider>.key"   # 0600, never inline
 enabled = true
 base_url = "https://<your-rerank-provider>/v1"
 model = "<your-rerank-model>"
-endpoint_path = "/rerank"           # singular is common; check the vendor
+endpoint_path = "/rerank"           # check the provider's path
+api_key_file = "~/.config/keen/secrets/<reranker>.key"
 ```
 
-Vendor quirks worth knowing, none of them baked in:
+Check the endpoint paths for the selected service.
 
 | vendor | embed base | rerank base | rerank path |
 |---|---|---|---|
-| OpenAI | `https://api.openai.com/v1` | (none) | — |
+| OpenAI | `https://api.openai.com/v1` | (none) | (none) |
 | Alibaba DashScope | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `https://dashscope.aliyuncs.com/compatible-api/v1` | **`/reranks`** (plural) |
 | SiliconFlow | `https://api.siliconflow.cn/v1` | same | `/rerank` |
-| Cohere | — | `https://api.cohere.com/v1` | `/rerank` |
+| Cohere | (not shown) | `https://api.cohere.com/v1` | `/rerank` |
 
-`LOCAL` — same keys, different values (ollama; llama-server / vLLM / TEI are the
-same JSON at their own `/v1`):
+For local embeddings, point the same keys at an OpenAI-compatible endpoint
+on Ollama, llama-server, vLLM or TEI. Match `native_dims` to the model’s output.
 
 ```toml
 [provider]
@@ -149,44 +169,44 @@ For `OFFLINE`, set `kind = "none"` under `[provider]` and omit `[reranker]`.
 `alpha` becomes `0.0`. `keen index` needs no dimensions in this mode.
 `--no-embed` refreshes text and metadata without calling an embedding provider.
 
-Any other vendor is the same three keys with a different `base_url` / `model` /
-`native_dims`; nothing in keen is vendor-bound.
 Changing provider kind, model, dimensions or quantization changes `profile_hash`.
 Indexing refuses a mismatch and search skips that collection’s vector arm.
 Restore the prior settings or build a separate index for the new profile.
 
 ## Indexing, cost and chunking
 
-`keen index --collection X` is incremental: an unchanged file is skipped by
-(mtime, size), a file whose header changed but whose paragraphs did not keeps
-every stored vector, and only new text is embedded. Already-built collections
-catch up through `auto_sync` (`[search].auto_sync = true`,
-`auto_sync_cooldown_secs = 60`): a search runs an O(1) gate *after* the answer is
-built — two stats and one non-blocking lock per collection, no vault walk and no
-database open — and when something needs work it detaches one
-`keen index --background` child with null stdio (a separate session on Unix,
-no console window on Windows). The query
-answers immediately from the current index and never waits; vault files are
-never written, and a `--mode lexical` search passes `--no-embed` to that child,
-so a lexical refresh costs zero vectors and zero provider requests. To rebuild
-one file now, run `keen index --collection X --path <rel/path.md>` (`--force`
-clears and re-embeds strictly that file's own chunks/vectors/edges; requires one
-explicit `--collection` and enforces its scan rules).
+`keen index --collection notes` skips unchanged documents and reuses compatible
+vectors for unchanged text. To refresh one file, use `--collection notes --path a.md`.
+Targeted indexing follows scan rules and only embeds the selected paths. Add
+`--force` only to clear and rebuild those files’ chunks, vectors and links.
 
-`--no-embed` does the structural pass only. `[index].embed_limit` /
-`--embed-limit N` defaults to `0` (unlimited), protected by same-run `vhash`
-idempotency (identical text is never sent twice in one run) and a
-3-consecutive-failure circuit breaker. A positive `--embed-limit N` skips the
-pass with `embed_skipped` (exit 0) when more than N chunks wait; `--embed-all`
-lifts any cap. Check `pending_chunks` and finish later: a big backlog silently
-loses vector recall, and `keen doctor` reports it as `degraded`, so a green
-doctor means the vector arm is complete.
+After search, `[search].auto_sync = true` can start a detached
+`keen index --background` for already-built collections. The default is
+`auto_sync_cooldown_secs = 60`. Results come
+from the current index. `--mode lexical` also keeps the child offline with
+`--no-embed`. The automatic exact shortcut alone preserves normal background
+embedding. Set `auto_sync = false` to skip automatic refreshes.
 
-Two report fields answer "why is a note missing": `failed_documents` names each
-document that could not be indexed and why (one that never can does not block the
-format revision, and is retried every run), and `ignored_by_ignore_files` lists
-markdown a `.gitignore`/`.ignore`/`.keenignore` inside the collection root
-excluded.
+`--no-embed` skips embedding for this run. A later hybrid refresh can fill
+missing vectors. `[index].embed_limit` defaults to `0` (unlimited). A positive
+`--embed-limit N` applies **per collection**. Keen checks for missing vectors
+before sending requests and skips embedding for any collection with more than
+N chunks waiting in scope. Two collections with N each can send 2N chunks.
+Check `embed_skipped` and `pending_chunks` even after a successful exit.
+`--embed-all` overrides the cap. Three consecutive embedding failures stop
+further batches.
+
+A manual full index lists ignored Markdown in `ignored_by_ignore_files` and
+individual failures in `failed_documents`. Background refreshes still apply
+ignore rules and log warnings. They skip the extra walk to build the ignored
+file list. An incomplete walk cannot turn unseen files into deletions.
+
+If a v0.6.1 index lost a `sources` link from a note containing only YAML
+frontmatter, refresh that source once with
+`keen index --collection notes --path a.md --force --no-embed`. Replace `a.md`
+with the source path. `links_rev` stays at `2`, so an unchanged note would be
+skipped. Avoid this command for notes with a body. Their vectors would be
+cleared and left pending.
 
 `collection.chunking` is `"window"` (default) or `"markdown"` (structure-aware
 cuts on headings, lists, tables and fences). Switching strategies can change
@@ -195,55 +215,59 @@ many text hashes and incur embedding costs. Test on a copy first.
 ## Acceptance and troubleshooting
 
 ```bash
-keen doctor --smoke-query "已知短语"     # end-to-end: key, provider, collections, uncached query;
-                                        # status ok|degraded|failing, exit 1 only when failing
-keen status                              # effective switches + docs/chunks/vectors/vectors_pending per collection
-keen search --query "…" --explain        # score_breakdown + routing per query
-keen miss   --query "…" --path <rel>     # why did this specific note not come back?
+keen status
+keen doctor
+keen doctor --smoke-query "cashflow"     # live, uncached, potentially billable
+keen search --query "cashflow" --explain
+keen miss --collection notes --query "cashflow" --path cashflow.md
 ```
 
-Read `notes[]` before trusting a thin or empty result:
+`keen_doctor` checks local state. Only the CLI offers `--smoke-query` and
+`keen miss`. A smoke test requires a hit, skips background refresh and
+respects an explicitly disabled reranker. A degraded report exits 0. A failed
+check exits 1. Read `notes[]` before trusting a thin or empty search result.
 
 | note | meaning | action |
 |---|---|---|
-| `no_candidates` | both arms returned nothing | rephrase; if the term is an exact string, use `rg` instead |
+| `no_candidates` | both searches returned nothing | rephrase or use `rg` for literal text |
 | `vector_only_low_cosine` | no lexical hits and the strongest vector fell below the cosine floor | rephrase or add `--lex` hints |
 | `vector_only_rerank_verified` | the reranker verified a pool of up to 16 vector-only hits | check the source for translations and paraphrases |
 | `suppressed:low_confidence_vector_only` | low cosine or, with default grounding, no successful verification | inspect `notes` and `keen miss` before retrying |
-| `lexical_or_fallback:<coll>` | AND found no rows, so OR was used | results are looser; expect weaker precision |
-| `vector_unavailable[:<coll>]` | the provider could not be built (key file), the query embedding failed or timed out (≤ `query_timeout_secs`), or that collection's vector arm failed | check the key/endpoint; BM25-only answers still valid |
+| `lexical_or_fallback:<coll>` | AND found no rows, so OR was used | check the broader matches |
+| `vector_unavailable[:<coll>]` | the key, provider, query embedding or collection vector lookup failed | check the key and endpoint. Keyword results may still be useful. |
 | `profile_mismatch:<coll>` | index was built with another provider/model/dims/quant and that collection's vector arm was skipped | restore the prior profile or build a separate index |
 | `collection_not_built:<coll>` | no SQLite file yet | `keen index --collection <coll>` |
 | `collection_not_embedded:<coll>` | built, but `embed = true` and no vector is stored | re-index with a provider, or accept BM25 |
-| `lex_hint_unavailable:<coll>` | one `lex` sub-query failed in that collection | the main query still answered; check the hint text |
-| `vector_sparse:<n> hits` | vector arm returned almost nothing | usually means the index was built without embeddings |
-| `vectors_pending > 0` in `keen status` | that many chunks hold no stored vector yet (fresh text, or an interrupted embed pass); every chunk owns its own vector row, so this is never deduplication | `keen index --collection <coll>` closes the gap; unchanged chunks never re-embed |
+| `lex_hint_unavailable:<coll>` | one `lex` lookup failed in that collection | check the hint text |
+| `vector_sparse:<n> hits` | only one or two vector hits | check collection size, filters and vector counts |
+| `vectors_pending` in `keen status` | estimated backlog `max(0, chunks - vectors)` for collections set to embed. Stray vector rows can make it too low. | review costs before `keen index --collection <coll>` |
 | `vectors_pending=<n> (vector recall degraded)` in `keen doctor` | lexical search still works, but some vectors are missing. A backlog alone is `degraded` with exit 0. Offline collections are exempt. | `keen index --collection <coll>` after checking the embedding budget |
 | `index` prints `"ok": false, "partial": true` | the pass reports a document, provider, or other indexing error alongside any successful work | read `reports[].first_error`, `reports[].failed_documents`, and `reports[].pending_chunks` |
-| `autocut:<n>` | the score curve fell off a cliff and `n` tail hits were dropped | expected; lower `limit` or raise `autocut_ratio` only if recall suffers |
-| `rerank_disabled_by_request` | the caller forced `rerank: false` | informational, not an error |
-| `query_cache_unavailable: …` | the cache database could not be opened; every query is embedded afresh | check the file under `<index_dir>/query_cache.db` |
+| `autocut:<n>` | `n` hits fell below a sharp score drop | inspect a known miss before adjusting `autocut_ratio` |
+| `rerank_disabled_by_request` | the caller disabled automatic reranking for this query | check the request if verification was needed |
+| `query_cache_unavailable: …` | the cache database could not be opened | check `<index_dir>/query_cache.db` before repeating paid calls |
 | `query_cache_hit` | the query embedding came from the LRU cache | informational. The key includes endpoint, model, dims and instruction |
-| `index_refresh:<coll>:requested` | the O(1) gate found the collection outside its cooldown and detached one `keen index --background` for it; the hits above come from the index as it was | retry the search shortly; the refresh is already running |
-| `index_refresh:<coll>:running` / `index_refresh:<coll>:running:eta~<n>s` | another refresh holds the collection's sync lock (the ETA comes from the last run's `sync_last_secs`); no second child was started | retry after the estimate; nothing to do |
-| `index_refresh:<coll>:skipped:<reason>` | `not_built` (run `keen index` once), `vault_missing` (the collection path is gone), `backoff` (the last run stopped early: `error`, `embed_limit` or `embed_deferred`), `lock_error`, `spawn_failed` | for `backoff`/`spawn_failed` inspect `keen doctor` `diagnostics` and run `keen index --collection <coll>` |
-| `index_refresh_reminder: …` | at least one refresh is running or was just triggered; results came from the current index, so the newest edits may be missing | retry the search shortly |
+| `index_refresh:<coll>:requested` | a detached refresh was requested | search again after it finishes if recent edits matter |
+| `index_refresh:<coll>:running` / `index_refresh:<coll>:running:eta~<n>s` | a refresh is already in progress | allow time for it to finish |
+| `index_refresh:<coll>:skipped:<reason>` | possible reasons include `not_built`, `vault_missing`, `backoff`, `lock_error` and `spawn_failed` | check `keen doctor` and the collection path before a manual index |
+| `index_refresh_reminder: …` | recent edits may be missing while a refresh runs | retry after the refresh |
 
 `doctor` scans up to 1 MiB across both logs. `counts_24h_truncated: true` means
 the 24-hour counts are lower bounds.
 
-`--explain` also gives `routing.alpha` (`0.0` = pure BM25: no provider, or an
-exact-intent query; higher = more vector weight) and, per hit,
-`score_breakdown.keyword_rank` / `vector_rank` for the arm(s) that found it.
-`keen miss` replays the search with the configured defaults. A margin bypass
-appears under `rerank_skipped` and `rerank_skip_reason`.
+`search --explain` shows `routing.switches` for this request, `routing.alpha`
+for the initial vector weight and `routing.rerank_skip_reason` for shortcuts.
+Check `score_breakdown.keyword_rank`, `vector_rank`, `rerank_applied` and
+`rerank_weight` on each hit. The model weight varies by rank and evidence.
 
-Reuse is content-addressed and type-exact: editing a note rewrites only the
-chunks whose text changed, unchanged chunks keep their stored `int8` vector
-(`chunks_reused == total - 1` for a one-chunk edit), and only new text is
-embedded. Since v0.1.1 a failed vector write is an index error instead of a
-silent `reused` — "reported as reused but the vector arm never returns it" is a
-bug to report, not a setting to tune.
+`keen miss` checks the index and any `--filter` first, then traces one search
+with the configured defaults. It may incur normal search costs. An exclusion
+can require another local lookup with the same vector. It never schedules a
+refresh. Read `dropped_at`, `stages[].detail` and `notes`. `rerank_window`
+means no passage from the file reached the model. `vector_verification` means
+the file scored below 0.35 in a passing batch. `off_topic_suppression` applies
+to the batch. `rerank_skipped:soft_budget_exhausted` means time ran out before an optional
+rerank call. `prune_or_limit` covers duplicate filtering, quotas and selection.
 
 ## Hard rules
 

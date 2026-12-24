@@ -171,9 +171,9 @@ pub fn extract_wikilinks(text: &str) -> Vec<String> {
 
 /// The `sources:` values a document declares in its frontmatter.
 ///
-/// The parser flattens nested frontmatter into dotted keys, so a `sources:` list
-/// of mappings arrives as `sources.resource = source_doc_1`; both that shape and a
-/// plain `sources = "a, b"` are accepted.
+/// Flattened mappings lose item boundaries. Prefer an explicit resource or path
+/// over sibling attributes like `kind`. Keep plain lists and fall back to the
+/// original dotted keys for collections using other source mappings.
 pub fn source_targets(meta_json: &str) -> Vec<String> {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(meta_json) else {
         return Vec::new();
@@ -183,13 +183,15 @@ pub fn source_targets(meta_json: &str) -> Vec<String> {
     let Some(extra) = v.get("extra").and_then(|e| e.as_array()) else {
         return out;
     };
-    for pair in extra {
-        let Some(arr) = pair.as_array() else { continue };
-        if arr.len() != 2 {
-            continue;
-        }
-        let (Some(key), Some(val)) = (arr[0].as_str(), arr[1].as_str()) else { continue };
-        if key != "sources" && !key.starts_with("sources.") {
+    let pairs = extra.iter().filter_map(|pair| {
+        let [key, val] = pair.as_array()?.as_slice() else { return None };
+        Some((key.as_str()?, val.as_str()?))
+    });
+    let is_target = |key: &str| matches!(key, "sources.resource" | "sources.path");
+    let explicit = pairs.clone().any(|(key, _)| is_target(key));
+    for (key, val) in pairs {
+        let mapped = if explicit { is_target(key) } else { key.starts_with("sources.") };
+        if key != "sources" && !mapped {
             continue;
         }
         for part in val.split(',') {
@@ -273,10 +275,10 @@ pub(crate) fn write_document_targets_with_wikilinks(
             targets.push(t);
         }
     }
-    tx.execute("DELETE FROM link_targets WHERE src_path = ?1", [path])?;
+    tx.prepare_cached("DELETE FROM link_targets WHERE src_path = ?1")?.execute([path])?;
     {
         let mut stmt =
-            tx.prepare("INSERT INTO link_targets(src_path, target) VALUES(?1, ?2)")?;
+            tx.prepare_cached("INSERT INTO link_targets(src_path, target) VALUES(?1, ?2)")?;
         for t in &targets {
             stmt.execute(rusqlite::params![path, t])?;
         }
@@ -331,12 +333,10 @@ pub(crate) fn backfill_targets_if_needed_from_vault(
         return Ok(0);
     }
     let tx = conn.unchecked_transaction()?;
-    tx.execute("DELETE FROM link_targets", [])?;
 
     let mut docs = 0usize;
     {
         let mut read = tx.prepare(BACKFILL_SCAN_SQL)?;
-        let mut ins = tx.prepare("INSERT INTO link_targets(src_path, target) VALUES(?1, ?2)")?;
         let mut cur_path: Option<String> = None;
         // `(seq, meta_json)` of the lowest-`seq` chunk seen for the current
         // document. Picking by `seq` rather than by arrival order keeps the
@@ -344,7 +344,6 @@ pub(crate) fn backfill_targets_if_needed_from_vault(
         // only, so the first row of a document is not guaranteed to be its
         // first chunk.
         let mut cur_meta: Option<(i64, String)> = None;
-        let mut cur_targets: Vec<String> = Vec::new();
 
         // Reassemble one document's stored chunk text, in `seq` order.
         //
@@ -365,40 +364,21 @@ pub(crate) fn backfill_targets_if_needed_from_vault(
             Ok(joined)
         };
 
-        // Emit a finished document: prefer the real source file, fall back to
-        // the concatenated chunk text in `seq` order.
-        let finish = |ins: &mut rusqlite::Statement<'_>,
-                      path: &str,
-                      meta: &Option<(i64, String)>,
-                      targets: &mut Vec<String>|
-         -> Result<()> {
-            targets.clear();
+        // Replace only the paths this scan can reconstruct. A frontmatter-only
+        // note can have `sources` targets but no chunk to carry its metadata.
+        let finish = |path: &str, meta: &Option<(i64, String)>| -> Result<()> {
             let body = vault_root
                 .and_then(|root| {
                     let abs = root.join(path);
                     crate::writer::read_doc_bounded(&abs, crate::writer::MAX_DOC_BYTES).ok()
                 })
                 .map(|(raw, _stamp)| crate::parse::body_of_raw(&raw).to_string());
-            let links = match body {
-                Some(body) => extract_wikilinks(&body),
-                None => extract_wikilinks(&fallback_text(path)?),
+            let text = match body {
+                Some(body) => body,
+                None => fallback_text(path)?,
             };
-            let mut seen: HashSet<String> = HashSet::new();
-            for t in links {
-                if seen.insert(t.clone()) {
-                    targets.push(t);
-                }
-            }
-            if let Some((_, meta)) = meta.as_ref() {
-                for t in source_targets(meta) {
-                    if seen.insert(t.clone()) {
-                        targets.push(t);
-                    }
-                }
-            }
-            for t in targets.drain(..) {
-                ins.execute(rusqlite::params![path, t])?;
-            }
+            let meta_json = meta.as_ref().map_or("{}", |(_, json)| json.as_str());
+            write_document_targets(&tx, path, &text, meta_json)?;
             Ok(())
         };
 
@@ -413,7 +393,7 @@ pub(crate) fn backfill_targets_if_needed_from_vault(
             let (path, seq, meta_json) = row?;
             if cur_path.as_deref() != Some(path.as_str()) {
                 if let Some(prev) = cur_path.take() {
-                    finish(&mut ins, &prev, &cur_meta, &mut cur_targets)?;
+                    finish(&prev, &cur_meta)?;
                 }
                 cur_path = Some(path);
                 cur_meta = None;
@@ -424,7 +404,7 @@ pub(crate) fn backfill_targets_if_needed_from_vault(
             }
         }
         if let Some(prev) = cur_path {
-            finish(&mut ins, &prev, &cur_meta, &mut cur_targets)?;
+            finish(&prev, &cur_meta)?;
         }
     }
     tx.commit()?;
@@ -607,6 +587,13 @@ mod tests {
         assert_eq!(source_targets(meta), ["source_doc_1"]);
         let meta = r#"{"extra":[["sources","a, b"]]}"#;
         assert_eq!(source_targets(meta), ["a", "b"]);
+        let meta = r#"{"extra":[["sources","a"],["sources.kind","msg"],["sources.resource","b"],["sources.title","note"]]}"#;
+        assert_eq!(source_targets(meta), ["a", "b"]);
+        let meta = r#"{"extra":[["sources.path","a.md"],["sources.path","b.md"]]}"#;
+        assert_eq!(source_targets(meta), ["a", "b"]);
+        let meta = r#"{"extra":[["sources.resource","a"],["sources.path","b.md"],["sources.kind","msg"]]}"#;
+        assert_eq!(source_targets(meta), ["a", "b"]);
+        assert_eq!(source_targets(r#"{"extra":[["sources.book","legacy"]]}"#), ["legacy"]);
         assert!(source_targets("{}").is_empty());
         assert!(source_targets("not json").is_empty());
     }
