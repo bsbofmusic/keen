@@ -4,15 +4,14 @@ How large can a carry-on bag be? E5 ranked a seven-kilogram weight limit first (
 How much does it cost to remove a wisdom tooth? BGE found a price for cleaning teeth (0.640).
 Both scores come from the Chinese questions in rows 04 and 16 of the [test set](semantic-check.tsv).
 
-We tried a hypothetical rule that returns the first hit if its cosine reaches 0.62.
-On these synthetic notes, it kept one correct BGE hit and let every E5 result through.
+On these synthetic notes, a hypothetical cosine cutoff of 0.62 kept one correct BGE hit and let every E5 result through.
 These counts describe this test set alone. They do not estimate accuracy on your notes.
 
 ## What the rules returned
 
-Each group has 32 questions, 16 in Chinese and 16 in English. For answerable questions,
-we counted correct and wrong first hits separately. A rejected hit counts in neither column.
-For each of the last three groups, every returned hit is a false positive.
+Each group has 32 questions. Each pair asks about the same topic in Chinese and English.
+We wrote the questions so no character in any raw question appears anywhere in the notes.
+“Correct” and “Wrong” count returned first hits for answerable questions. The last three columns count false positives.
 
 | Model | Rule | Correct | Wrong | Missing detail | Similar subject | Unrelated |
 |---|---|---:|---:|---:|---:|---:|
@@ -23,6 +22,9 @@ For each of the last three groups, every returned hit is a false positive.
 | E5 | Always return first hit | 30 | 2 | 32 | 32 | 32 |
 | E5 | Cosine ≥ 0.62 | 30 | 2 | 32 | 32 | 32 |
 | E5 | Lead ≥ 0.05 | 3 | 0 | 0 | 0 | 0 |
+
+Always returning the first hit gave BGE 14/16 correct in Chinese and 6/16 in English. E5 scored 14/16 and 16/16, respectively.
+Row 15 has an ambiguous label. We took 古董展 to mean the local museum’s permanent antiques exhibit, though it could be a separate show.
 
 ## Repeat the comparison
 
@@ -39,6 +41,5 @@ For each of the last three groups, every returned hit is a false positive.
 3. Rank all 32 notes by cosine similarity for each question without reranking.
    The lead is the first score minus the second. Apply each rule separately.
 
-Replaying the same float32 vectors in the `keen` v0.6.1 CLI yielded no keyword hits
-for any of the 128 questions. Applying the hypothetical 0.62 cutoff to the top scores
-reproduced the two 0.62 rows in the table.
+Replaying the same float32 vectors in the `keen` v0.6.1 CLI yielded no keyword hits across 128 questions.
+Applying the hypothetical 0.62 cutoff to the top scores reproduced the two 0.62 rows in the table.
