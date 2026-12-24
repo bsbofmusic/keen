@@ -157,7 +157,6 @@ pub const MAX_DOC_BYTES: u64 = 64 * 1024 * 1024;
 /// file both blocks the format revision (because the pass "had errors") and then
 /// hides behind the unchanged shortcut forever.
 pub(crate) const FAILED_DOCS_META: &str = "failed_docs";
-pub(crate) const PENDING_EMBED_META: &str = "auto_sync_pending_embed";
 const STAT_DOCS_META: &str = "stat_docs";
 const STAT_CHUNKS_META: &str = "stat_chunks";
 const STAT_VECTORS_META: &str = "stat_vectors";
@@ -170,7 +169,6 @@ const STAT_VECTORS_META: &str = "stat_vectors";
 pub const MAX_CONSECUTIVE_EMBED_FAILURES: usize = 3;
 
 const MTIME_BATCH_SIZE: usize = 64;
-const PATH_EMBED_BATCH: usize = 200;
 
 /// `meta` key holding how many seconds the last complete run took. The next
 /// background run publishes it as the `running:<start>:<est>` estimate.
@@ -193,7 +191,6 @@ pub(crate) struct Prescan {
     pub stat_errors: Vec<(String, String)>,
     pub ignored: Vec<String>,
     pub scan_warnings: Vec<String>,
-    pub pending_embed: Vec<String>,
     pub unchanged: usize,
     pub format_changed: bool,
 }
@@ -228,13 +225,6 @@ pub(crate) fn load_failed_docs(conn: &Connection) -> HashSet<String> {
         .unwrap_or_default()
         .into_iter()
         .collect()
-}
-
-/// Read the `auto_sync_pending_embed` path queue from `meta`.
-pub(crate) fn load_pending_embed(conn: &Connection) -> Vec<String> {
-    get_meta(conn, PENDING_EMBED_META)
-        .and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok())
-        .unwrap_or_default()
 }
 
 /// Read a regular document and its metadata from the same file descriptor.
@@ -601,24 +591,6 @@ pub fn index_paths(
         }
     }
     report.pending_chunks = if plan.embed_enabled() { pending_chunks(&conn)? } else { 0 };
-    if plan.embed.is_some() && report.embed_skipped.is_none() {
-        let mut pending = load_pending_embed(&conn);
-        if !pending.is_empty() {
-            let target_set: HashSet<&str> = target_rels.iter().map(String::as_str).collect();
-            let mut still_missing_targets = HashSet::new();
-            for slice in target_rels.chunks(PATH_EMBED_BATCH) {
-                for p in crate::vector::paths_missing_vectors(&conn, slice)? {
-                    still_missing_targets.insert(p);
-                }
-            }
-            let before_len = pending.len();
-            pending.retain(|p| !target_set.contains(p.as_str()) || still_missing_targets.contains(p));
-            if pending.len() != before_len {
-                let json = serde_json::to_string(&pending).unwrap_or_else(|_| "[]".into());
-                upsert_meta(&conn, PENDING_EMBED_META, &json)?;
-            }
-        }
-    }
 
     if report.indexed + report.updated + report.embedded > 0 || get_meta(&conn, "built_at").is_none()
     {
@@ -775,7 +747,6 @@ fn run_full_index(plan: &IndexPlan<'_>) -> Result<(IndexReport, Connection)> {
         refresh_fts_if_needed(&conn)?;
     }
     let remaining_retry = load_failed_docs(&conn);
-    let raw_pending_embed = load_pending_embed(&conn);
     let mut known = HashMap::new();
     {
         let mut stmt = conn.prepare(
@@ -840,12 +811,6 @@ fn run_full_index(plan: &IndexPlan<'_>) -> Result<(IndexReport, Connection)> {
         .collect();
     vanished.sort();
 
-    let mut pending_seen = HashSet::new();
-    let pending_embed: Vec<String> = raw_pending_embed
-        .into_iter()
-        .filter(|p| seen.contains(p) && pending_seen.insert(p.clone()))
-        .collect();
-
     let prescan = Prescan {
         scanned: total_files,
         known,
@@ -856,7 +821,6 @@ fn run_full_index(plan: &IndexPlan<'_>) -> Result<(IndexReport, Connection)> {
         stat_errors,
         ignored: scan_report.ignored,
         scan_warnings: scan_report.warnings,
-        pending_embed,
         unchanged,
         format_changed,
     };
@@ -906,7 +870,6 @@ fn run_prescan_plan(
         report.failed_paths.push((rel.clone(), why.clone()));
     }
 
-    let mut touched_paths: Vec<String> = Vec::new();
     let mut mtime_batch = Vec::new();
 
     // Verify same-size mtime changes last so a stamp storm cannot delay edits.
@@ -955,7 +918,6 @@ fn run_prescan_plan(
                 }
                 report.chunks_written += written;
                 report.chunks_reused += reused;
-                touched_paths.push(f.rel.clone());
             }
             Err(e) => {
                 report.errors += 1;
@@ -979,15 +941,6 @@ fn run_prescan_plan(
     let failed_names: Vec<String> = report.failed_paths.iter().map(|(p, _)| p.clone()).collect();
     let failed_json = serde_json::to_string(&failed_names).unwrap_or_else(|_| "[]".into());
     upsert_meta(conn, FAILED_DOCS_META, &failed_json)?;
-
-    let vanished_set: HashSet<&str> = prescan.vanished.iter().map(String::as_str).collect();
-    let mut embed_targets: Vec<String> = Vec::new();
-    let mut embed_seen: HashSet<String> = HashSet::new();
-    for p in prescan.pending_embed.iter().chain(touched_paths.iter()) {
-        if !vanished_set.contains(p.as_str()) && embed_seen.insert(p.clone()) {
-            embed_targets.push(p.clone());
-        }
-    }
 
     if let Some(pass) = &plan.embed {
         let waiting = pending_chunks(conn)?;
@@ -1015,31 +968,6 @@ fn run_prescan_plan(
     }
     // Offline (no provider) a chunk never waits for a vector.
     report.pending_chunks = if plan.embed_enabled() { pending_chunks(conn)? } else { 0 };
-    if !plan.embed_enabled() || report.pending_chunks == 0 {
-        upsert_meta(conn, PENDING_EMBED_META, "[]")?;
-    } else {
-        // `--no-embed` (`plan.embed.is_none()`) is an explicit user choice not to
-        // embed, so it must not enqueue new paths for a later run to embed
-        // behind the user's back.
-        let candidates: Vec<String> = if plan.embed.is_some() {
-            embed_targets
-        } else {
-            prescan
-                .pending_embed
-                .iter()
-                .filter(|p| !vanished_set.contains(p.as_str()))
-                .cloned()
-                .collect()
-        };
-        if !candidates.is_empty() || !prescan.pending_embed.is_empty() {
-            let mut still_missing = Vec::new();
-            for slice in candidates.chunks(PATH_EMBED_BATCH) {
-                still_missing.extend(crate::vector::paths_missing_vectors(conn, slice)?);
-            }
-            let json = serde_json::to_string(&still_missing).unwrap_or_else(|_| "[]".into());
-            upsert_meta(conn, PENDING_EMBED_META, &json)?;
-        }
-    }
 
     // `built_at` is the time the index content last changed, not the time a
     // new file last appeared.
@@ -3582,7 +3510,7 @@ mod background_refresh_tests {
 
         // The spend guard: the backlog is reported, never sent, and the stamp
         // keeps the next search from re-triggering it on every query.
-        let (url, _log) = start_stub();
+        let (url, log) = start_stub();
         let cfg: crate::config::Config = toml::from_str(&format!(
             "[provider]\nkind = \"openai-compatible\"\nbase_url = \"{url}\"\nmodel = \"mock-embed\"\nnative_dims = 8\nbatch_size = 32\n"
         ))
@@ -3604,6 +3532,23 @@ mod background_refresh_tests {
             "{:?}",
             stamp(&db)
         );
+        assert!(log.lock().unwrap().is_empty());
+
+        // An old queue misses b.md and names a vanished file. A targeted run
+        // may embed only a.md, then the full run must still discover b.md.
+        let conn = open_rw(&db, 8, "int8").unwrap();
+        let legacy = r#"["a.md","gone.md"]"#;
+        upsert_meta(&conn, "auto_sync_pending_embed", legacy).unwrap();
+        let one = index_paths(&guarded, &["a.md".into()], false).unwrap();
+        assert_eq!((one.unchanged, one.embedded, one.pending_chunks), (1, 1, 1));
+        assert!(log.lock().unwrap()[0].contains("first note"));
+        assert_eq!(get_meta(&conn, "auto_sync_pending_embed").as_deref(), Some(legacy));
+        let rest = index_collection(&guarded, IndexMode::Background).unwrap();
+        assert_eq!((rest.unchanged, rest.embedded, rest.pending_chunks), (2, 1, 0));
+        assert!(log.lock().unwrap()[1].contains("second note"));
+        assert!(matches!(stamp(&db), Some(SyncStamp::Clean(_))));
+        assert_eq!(get_meta(&conn, "auto_sync_pending_embed").as_deref(), Some(legacy));
+        drop(conn);
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -3652,7 +3597,8 @@ mod background_refresh_tests {
         let report = index_collection(&plan, IndexMode::Manual).unwrap();
         assert_eq!((report.embedded, report.errors, report.pending_chunks), (1, 1, 1), "{report:?}");
         let conn = crate::schema::open_ro(&db).unwrap();
-        assert_eq!(load_pending_embed(&conn), ["a.md"]);
+        assert_eq!(crate::vector::count_missing_for_paths(&conn, &["a.md".into()]).unwrap(), 1);
+        assert_eq!(get_meta(&conn, "auto_sync_pending_embed"), None);
         drop(conn);
 
         fail.store(false, Ordering::Relaxed);
