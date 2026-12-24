@@ -352,14 +352,10 @@ impl RerankerClient {
         Self::from_config_forced(cfg, cfg.reranker.enabled)
     }
 
-    /// Build a reranker client with an explicit effective switch (for
-    /// `full_blood` or a per-call `--rerank on` when `reranker.enabled = false`).
+    /// Use the resolved switch or a per-call `--rerank on` override.
     pub fn from_config_forced(cfg: &Config, enabled: bool) -> Result<Option<Self>> {
         let r: &Reranker = &cfg.reranker;
-        if !enabled {
-            return Ok(None);
-        }
-        if r.base_url.trim().is_empty() || r.model.trim().is_empty() {
+        if !enabled || !r.has_endpoint() {
             return Ok(None);
         }
         Ok(Some(Self {
@@ -503,9 +499,10 @@ pub fn probe(cfg: &Config) -> Vec<(String, bool, String)> {
         },
     ));
     let sw = crate::switches::Switches::resolve(cfg, None, crate::switches::Mode::Hybrid);
+    // Keep reporting an explicit request with an incomplete endpoint as an error.
     if cfg.reranker.enabled || sw.rerank {
         let (ok, detail) = match read_key(cfg.reranker.api_key_file.as_deref()) {
-            Ok(_) if cfg.reranker.base_url.trim().is_empty() || cfg.reranker.model.trim().is_empty() => {
+            Ok(_) if !cfg.reranker.has_endpoint() => {
                 (false, "enabled but base_url or model is empty".to_string())
             }
             Ok(_) => (true, format!("{} @ {}", cfg.reranker.model, cfg.reranker.base_url)),
@@ -765,6 +762,54 @@ template = "Instruct: X\nQuery: {q}"
     }
 
     #[test]
+    fn wired_reranker_opt_out_blocks_search_and_smoke_unless_requested_once() {
+        use crate::search::{Engine, SearchRequest};
+        use crate::switches::Mode;
+        use crate::writer::{index_collection, IndexMode, IndexPlan};
+        use std::fs;
+
+        let (url, calls) = start_status_stub(vec![(200, json!({"results": [
+            {"index": 0, "relevance_score": 0.9}, {"index": 1, "relevance_score": 0.8}
+        ]}).to_string())]);
+        let root = std::env::temp_dir().join(format!("keen-rerank-opt-out-{}", std::process::id()));
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        fs::write(vault.join("a.md"), "# Birds\n\nBluejay nesting records.").unwrap();
+        fs::write(vault.join("b.md"), "# Birds\n\nBluejay feeding records.").unwrap();
+        index_collection(&IndexPlan {
+            vault_root: &vault, db_path: &root.join("collections/wiki.sqlite"), collection: "wiki",
+            scan: Default::default(), chunk: Default::default(), dims: 8, quant: "int8",
+            provider_id: "none", model_id: "", embed: None,
+        }, IndexMode::Manual).unwrap();
+        let mut req = SearchRequest {
+            query: "bluejay", collections: vec!["wiki".into()], limit: 2, min_score: 0.0,
+            filter: None, context_chunks: 0, rerank: None, explain: true, lex_hints: vec![],
+            mode: Mode::Hybrid, mode_explicit: false, view: crate::model::SearchView::Hits, full_blood: None,
+        };
+        for (setting, expected) in [("enabled = true", 1), ("", 1), ("enabled = false", 0)] {
+            let cfg: Config = toml::from_str(&format!(
+                "[search]\nauto_sync = false\n[reranker]\n{setting}\nbase_url = '{url}'\nmodel = 'r'\n\
+                 [[collections]]\nname = 'wiki'\npath = {}\nembed = false", json!(vault)
+            )).unwrap();
+            let engine = Engine::new(&cfg, root.clone());
+            let before = calls.load(Ordering::Relaxed);
+            let hits = engine.search(&req).unwrap().hits;
+            assert_eq!(calls.load(Ordering::Relaxed) - before, expected, "{setting}");
+            assert_eq!(hits[0].score_breakdown.as_ref().unwrap().rerank_applied, expected == 1);
+            if expected == 0 {
+                req.rerank = Some(true);
+                engine.search(&req).unwrap();
+                assert_eq!(calls.load(Ordering::Relaxed) - before, 1);
+                req.rerank = None;
+                engine.smoke_search(&req).unwrap();
+                engine.search(&req).unwrap();
+                assert_eq!(calls.load(Ordering::Relaxed) - before, 1);
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn http_400_fails_on_first_request_without_retry() {
         let (url, calls) = start_status_stub(vec![(400, "{}".into())]);
         let err = embedder_for(&url).embed_documents(&["doc".into()]).unwrap_err();
@@ -890,36 +935,26 @@ endpoint_path = "/reranks"
     }
 
     #[test]
-    fn probe_checks_wired_reranker_key_when_full_blood_activates_it() {
+    fn probe_checks_the_wired_reranker_key_only_when_active() {
         let missing = std::env::temp_dir().join(format!("keen-missing-rerank-{}", std::process::id()));
-        let _ = std::fs::remove_file(&missing);
-        let cfg: Config = toml::from_str(&format!(
-            r#"
-[provider]
-kind = "none"
-
-[reranker]
-enabled = false
-base_url = "https://example.invalid/v1"
-model = "rerank-model"
-api_key_file = {}
-"#,
-            serde_json::json!(missing)
-        ))
-        .unwrap();
-        // Default `full_blood = true` activates the wired reranker, so `doctor`
-        // must validate its key file too instead of reporting "disabled".
-        let checks = probe(&cfg);
-        let r = checks.iter().find(|(k, _, _)| k == "reranker").unwrap();
-        assert!(!r.1, "missing key must fail probe under full_blood: {r:?}");
-        assert!(r.2.contains("api_key_file"), "{r:?}");
-
-        // With full_blood off and reranker.enabled = false, it stays disabled.
-        let mut off = cfg.clone();
-        off.search.full_blood = false;
-        let checks = probe(&off);
-        let r = checks.iter().find(|(k, _, _)| k == "reranker").unwrap();
-        assert!(r.1 && r.2 == "disabled", "{r:?}");
+        for (setting, full, active) in [
+            ("enabled = true", false, true),
+            ("", true, true),
+            ("", false, false),
+            ("enabled = false", true, false),
+        ] {
+            let cfg: Config = toml::from_str(&format!(
+                "[search]\nfull_blood = {full}\n[reranker]\n{setting}\nbase_url = 'https://example.invalid/v1'\nmodel = 'r'\napi_key_file = {}",
+                serde_json::json!(missing)
+            )).unwrap();
+            let (_, ok, detail) = probe(&cfg).into_iter().find(|(k, _, _)| k == "reranker").unwrap();
+            assert_eq!(ok, !active, "{setting} full_blood={full}: {detail}");
+            if active {
+                assert!(detail.contains("api_key_file"), "{detail}");
+            } else {
+                assert_eq!(detail, "disabled");
+            }
+        }
     }
 
     #[test]

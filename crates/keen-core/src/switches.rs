@@ -14,7 +14,7 @@
 //!    silently still embedded the query, `--mode lexical` would be a ranking
 //!    preference that costs money, which is the opposite of its purpose.
 //! 2. **`full_blood = true`** enables available mechanisms while respecting
-//!    opt-outs for query caching, off-topic lexical grounding and auto-sync.
+//!    opt-outs for reranking, query caching, off-topic lexical grounding and auto-sync.
 //! 3. Otherwise each mechanism follows its own switch.
 //!
 //! The one thing `full_blood` cannot do is conjure a credential. A vector arm with
@@ -126,8 +126,8 @@ impl Switches {
         let lexical = mode == Mode::Lexical;
         let vec_configured = cfg.provider.kind != "none";
         let vec_available = cfg.vectors_enabled();
-        let rerank_available = !cfg.reranker.base_url.trim().is_empty()
-            && !cfg.reranker.model.trim().is_empty();
+        let r = &cfg.reranker;
+        let rerank_available = r.has_endpoint();
         let syn_available = !cfg.synonyms.groups.is_empty();
 
         let mut states = Vec::new();
@@ -138,12 +138,13 @@ impl Switches {
         };
 
         let vectors = push("vectors", vec_configured, vec_available, lexical);
-        let rerank = push("rerank", cfg.reranker.enabled, rerank_available, lexical);
+        let rerank_off = !r.enabled && !r.inherit_full_blood;
+        let rerank = push("rerank", r.enabled, rerank_available, lexical || rerank_off);
         let margin_bypass = push(
             "margin_bypass",
-            cfg.reranker.enabled && cfg.reranker.margin_bypass.enabled,
+            r.enabled && r.margin_bypass.enabled,
             rerank_available,
-            lexical || live_probe,
+            !rerank || live_probe,
         );
         let query_cache = push(
             "query_cache",
@@ -315,6 +316,7 @@ model = "r"
         let sw = Switches::resolve(&c, None, Mode::Hybrid);
         assert!(sw.full_blood);
         assert!(!sw.vectors, "no provider, so no vector arm");
+        assert!(!sw.rerank && !sw.margin_bypass);
         assert!(!sw.states.iter().any(|s| s.name == "vectors" && s.effective));
         let vectors = sw.states.iter().find(|s| s.name == "vectors").unwrap();
         assert!(!vectors.available, "unavailable is reported in SwitchState");
@@ -323,28 +325,31 @@ model = "r"
     }
 
     #[test]
-    fn full_blood_overrides_disabled_reranker_and_synonyms_when_wired() {
-        let c = cfg(r#"
-[provider]
-kind = "openai-compatible"
-base_url = "https://example.invalid/v1"
-model = "m"
-native_dims = 8
+    fn wired_reranker_follows_full_blood_only_when_enabled_is_omitted() {
+        for (setting, full, individual) in [
+            ("enabled = true", true, true),
+            ("enabled = 1", true, true),
+            ("enabled = ' yes '", true, true),
+            ("", true, false),
+            ("enabled = false", false, false),
+            ("enabled = 0", false, false),
+            ("enabled = ' OFF '", false, false),
+        ] {
+            let c = cfg(&WIRED.replace("enabled = true", setting));
+            for (master, expected) in [(None, full), (Some(true), full), (Some(false), individual)] {
+                let sw = Switches::resolve(&c, master, Mode::Hybrid);
+                assert_eq!((sw.rerank, sw.margin_bypass), (expected, expected), "{setting} {master:?}");
+                let probe = Switches::resolve_for(&c, master, Mode::Hybrid, true);
+                assert_eq!((probe.rerank, probe.margin_bypass), (expected, false), "{setting} {master:?}");
+            }
+        }
+    }
 
-[reranker]
-enabled = false
-base_url = "https://example.invalid/v1"
-model = "r"
-
-[synonyms]
-enabled = false
-groups = [["K8s", "Kubernetes"]]
-"#);
-        let sw = Switches::resolve(&c, None, Mode::Hybrid);
-        assert!(sw.rerank, "wired reranker turns on under full_blood");
-        assert!(sw.synonyms, "wired synonym groups turn on under full_blood");
-        let off = Switches::resolve(&c, Some(false), Mode::Hybrid);
-        assert!(!off.rerank && !off.synonyms, "with full_blood off, sub-switches win");
+    #[test]
+    fn full_blood_overrides_disabled_synonyms_when_wired() {
+        let c = cfg("[synonyms]\nenabled = false\ngroups = [['K8s', 'Kubernetes']]\n");
+        assert!(Switches::resolve(&c, None, Mode::Hybrid).synonyms);
+        assert!(!Switches::resolve(&c, Some(false), Mode::Hybrid).synonyms);
     }
 
     #[test]

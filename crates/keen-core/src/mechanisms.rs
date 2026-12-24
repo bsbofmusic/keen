@@ -32,14 +32,14 @@ pub fn global_with_switches(cfg: &Config, sw: &Switches) -> Vec<Mechanism> {
         value: if sw.full_blood {
             let overridden = sw.overridden_names();
             if overridden.is_empty() {
-                "on (all wired mechanisms active)".into()
+                "on".into()
             } else {
                 format!("on (overriding: {})", overridden.join(", "))
             }
         } else {
             "off (individual sub-switches govern)".into()
         },
-        note: "master switch: forces every available mechanism on without inventing credentials; turn off to tune individual sub-switches".into(),
+        note: "Respects explicit opt-outs for reranking, query caching, lexical grounding and auto-sync.".into(),
     });
 
     out.push(Mechanism {
@@ -130,7 +130,7 @@ pub fn global_with_switches(cfg: &Config, sw: &Switches) -> Vec<Mechanism> {
         layer: "default-on".into(),
         enabled: true,
         value: format!("k={}, top1=+{}/(k+1), top2..3=+{}/(k+1)", crate::fuse::RRF_K, crate::fuse::TOP1_BONUS_UNITS, crate::fuse::TOP2_BONUS_UNITS),
-        note: "candidate merging only; the final score comes from the convex combination".into(),
+        note: "Merges candidate lists before scoring.".into(),
     });
 
     out.push(Mechanism {
@@ -244,7 +244,7 @@ pub fn global_with_switches(cfg: &Config, sw: &Switches) -> Vec<Mechanism> {
         } else {
             "off".into()
         },
-        note: "absolute vector similarity band on top-1; never blocks an exact lexical hit".into(),
+        note: "The confidence band reflects cosine similarity, keyword matches and rerank verification.".into(),
     });
 
     out.push(Mechanism {
@@ -260,13 +260,14 @@ pub fn global_with_switches(cfg: &Config, sw: &Switches) -> Vec<Mechanism> {
         name: "off_topic_lexical_grounding".into(),
         layer: "default-on".into(),
         enabled: sw.off_topic_lexical_grounding,
-        value: if sw.off_topic_lexical_grounding {
-            "no lexical support -> band `low` regardless of cosine".into()
-        } else {
+        value: if !sw.off_topic_lexical_grounding {
             "off".into()
+        } else if sw.rerank {
+            "Without keyword matches, the reranker must verify semantic hits.".into()
+        } else {
+            "Without keyword matches, results are hidden while reranking is off.".into()
         },
-        note: "a vector arm always returns k neighbours; cosine alone cannot separate \
-               `best passage` from `least unrelated passage`".into(),
+        note: "Set off_topic_lexical_grounding = false to skip verification above the cosine floor.".into(),
     });
 
     out.push(Mechanism {
@@ -379,7 +380,7 @@ pub fn global_with_switches(cfg: &Config, sw: &Switches) -> Vec<Mechanism> {
         } else {
             "off".into()
         },
-        note: "0.4*fused + 0.6*rerank over the top candidates".into(),
+        note: "Weight varies with initial rank, direct keyword matches and rerank score. Semantic verification uses only the rerank score.".into(),
     });
 
     out.push(Mechanism {
@@ -391,7 +392,7 @@ pub fn global_with_switches(cfg: &Config, sw: &Switches) -> Vec<Mechanism> {
         } else {
             "off".into()
         },
-        note: "skips the rerank call when top1 is decisive; saves a round trip and protects an exact #1".into(),
+        note: "A clear lead with a direct keyword match can skip automatic reranking. Use --rerank on to force a call.".into(),
     });
 
     out.push(Mechanism {
@@ -676,6 +677,16 @@ chunking = "markdown"
         let ms = global(&cfg);
         assert!(!find(&ms, "auto_sync").enabled);
         assert_eq!(find(&ms, "auto_sync").value, "off");
+    }
+
+    #[test]
+    fn status_reports_a_disabled_wired_reranker_as_off() {
+        let cfg = wired_cfg("[reranker]\nenabled = false\nbase_url = 'https://example.invalid/v1'\nmodel = 'r'");
+        let ms = global(&cfg);
+        assert!(!find(&ms, "rerank").enabled);
+        assert!(!find(&ms, "margin_bypass").enabled);
+        let caps = capabilities(&cfg, &temp_index_dir("rerank-off"));
+        assert_eq!(caps.iter().find(|c| c.name == "reranker").unwrap().state, "off");
     }
 
     fn wired_cfg(extra: &str) -> Config {
