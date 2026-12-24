@@ -23,7 +23,15 @@ Say you remember “money I can’t get back” but your note says “sunk costs
 
 Point `keen` at a folder of `.md` files such as Obsidian notes, project docs or exported chats. **Keyword, phrase and YAML metadata searches work offline** without an API key. To search by meaning, connect an OpenAI-compatible embedding service. You can also add a Cohere-compatible reranker.
 
-**Upgrading to v0.6.1 from v0.6.0?** Keep your embedding profile and current chunking strategy (`window` or `markdown`). The next `keen index` skips unchanged documents and reuses their vectors. [Release notes](CHANGELOG.md#v061-2026-12-23)
+**Upgrading from v0.6.1 to v0.6.2?** Keep your embedding profile and current chunking strategy (`window` or `markdown`). The index format and profile hash are unchanged. You can search immediately and reuse existing vectors. [Release notes](CHANGELOG.md#v062-2026-12-24)
+
+| What changed | v0.6.1 | v0.6.2 |
+| :--- | :--- | :--- |
+| Turn off automatic reranking | `full_blood = true` could override `enabled = false` under `[reranker]`. | Explicit `false` wins. Omit `enabled` to let the default `full_blood = true` use a configured URL and model. |
+| Diagnose a missing note | In one uncached test, `keen miss` made three embedding and three reranking requests and blamed the result limit. | In the same test, one request to each model showed the note scored 0.25 on rerank, below the 0.35 cutoff. |
+| Read two files with identical paragraphs | A paragraph rejected in one file could hide its copy in the other. | Only passages that pass filtering count toward duplicate checks and file limits. |
+
+If a v0.6.1 index lost a `sources` link from a note containing only YAML frontmatter, [repair just that source note](docs/ARCHITECTURE.md#repair-a-missing-backlink) with `keen index --collection notes --path a.md --force --no-embed`. Use the collection and path of the note containing `sources`. Avoid this on notes with a body because it clears their vectors. Fresh indexes keep these links.
 
 ## Design Creed
 
@@ -41,13 +49,13 @@ Linux, macOS and Windows need no Docker or daemon. The [v0.6.1 Linux x86-64 bina
 
 ### 1. Install
 
-macOS / Linux:
+**macOS / Linux**
 
 ```bash
 curl --proto '=https' --tlsv1.2 -fsSL https://github.com/bsbofmusic/keen/releases/latest/download/keen-cli-installer.sh | sh
 ```
 
-Windows (x86-64 PowerShell):
+**Windows (x86-64 PowerShell)**
 
 ```powershell
 irm https://github.com/bsbofmusic/keen/releases/latest/download/keen-cli-installer.ps1 | iex
@@ -62,7 +70,7 @@ keen init --path "$HOME/notes"
 keen search --query "cashflow" --limit 3
 ```
 
-`keen init` creates `config.toml` and the offline keyword index. Repeating it for the same collection is incremental. A search over a sample note returns these fields, among others.
+`keen init` creates `config.toml` and the offline keyword index. Repeating it for the same collection is incremental. Here are selected fields from a sample search.
 
 ```json
 {
@@ -100,7 +108,7 @@ Add `keen mcp` to a `stdio` MCP host such as Cursor or Codex.
 | MCP Tool | Role |
 | :--- | :--- |
 | `keen_search` | Search across collections with snippets, paths and line ranges. A detached refresh may start once the answer is ready. Pass `view="files"` for one result per file. |
-| `keen_get` | Fetch chunks by ID/path or read live lines from disk (`from_line` / `max_lines`, marks `stale: true` if edited). `max_bytes` caps the compact JSON payload (excluding MCP envelope). |
+| `keen_get` | Fetch indexed chunks by `ids` (up to 50 distinct IDs) or `path`. Add `from_line` or `max_lines` to a path to read live lines from disk. Edits show `stale: true`. `max_bytes` caps the compact JSON payload, excluding the MCP envelope. |
 | `keen_metadata` | Inspect actual YAML frontmatter fields and value distributions so agents write accurate `--filter` expressions. |
 | `keen_status` | Inspect effective switches, counts and the embedding profile hash for each collection. |
 | `keen_doctor` | Check key files, provider settings, index health and recent diagnostics. For a live query, use `keen doctor --smoke-query <text>` on the CLI. |
@@ -147,12 +155,18 @@ Offline initialization writes `embed = false`. To switch to hybrid, configure th
 
 With a compatible profile, incremental indexing reuses unchanged vectors. Descriptions appear in `contexts` only, with the most specific directory taking precedence.
 
+**Control model costs.** A remote embedding service receives the text it embeds. A remote reranker receives the query and selected passages. For one offline search, use `--mode lexical`. This also prevents its background refresh from embedding new text. `keen index --no-embed` skips embedding for that run. A later hybrid refresh can fill missing vectors. [Set an indexing limit](docs/ARCHITECTURE.md#indexing-and-background-refresh)
+
 **Rerank instructions.** When `instruct` is absent from `[reranker]`, keen sends a retrieval instruction only for model names containing `qwen3` (case-insensitive). You can supply a custom string for any model. Set `instruct = ""` to omit the field if the endpoint rejects it.
+
+**What if the keywords miss?** A note about a carry-on’s weight can rank first when you ask about its size. In a [test with 32 synthetic notes and 128 questions](docs/SEMANTIC-CHECK.md), a cosine cutoff of 0.62 would have kept just one correct BGE answer. With E5 it would have returned a hit for every question, including all 96 with no answer.
+
+By default, keen hides vector-only hits unless a reranker verifies them. Try a term from the note with `--lex` or configure a reranker. To allow unverified matches at the risk of false positives, set `off_topic_lexical_grounding = false` under `[search]`. With `off_topic_signal` active, a vector-only search still stops if the best cosine is below `[provider.off_topic].low` (default 0.35). This setting leaves automatic reranking unchanged.
 
 <details>
 <summary>How <code>full_blood</code> resolves the 18 switches in <code>keen status</code></summary>
 
-`[search].full_blood` defaults to `true`. A configured reranker URL and model can activate reranking even with `enabled = false`. Use `--rerank off` for one query, or set `full_blood = false` to follow individual settings. `--mode lexical` skips both embedding and reranking.
+`[search].full_blood` defaults to `true`. Set it to `false` to follow individual settings. With a reranker URL and model configured, omitting `[reranker].enabled` follows `full_blood`. Explicit `true` or `false` takes precedence. For one hybrid search, `--rerank on` or `--rerank off` (MCP `rerank: true` or `false`) overrides that choice. `--mode lexical` skips both models and rejects `--rerank on`.
 
 | Effective state names | Behaviour with `full_blood = true` |
 | :--- | :--- |
@@ -175,7 +189,7 @@ Exit codes are `0` for success, `1` for runtime errors and `2` for argument pars
 | `keen search --query <text>` | Search collections (`--mode`, `--filter`, `--lex`, `--collections`, `--context-chunks`, `--explain`, `--files`). |
 | `keen get` | Read chunks by ID/path or disk line ranges (`--from-line`, `--max-lines`, `--max-bytes`). |
 | `keen index` | Build or refresh indexes (`--collection all`, or `--collection notes --path <file> --force` to rebuild one file). |
-| `keen miss` | Explain exactly why a note missed a query (filtered, excluded, unindexed, or below cutoff). |
+| `keen miss` | Trace a note through one search with your configured defaults. Pass the same `--query`, `--collection` and `--filter` plus the expected `--path`. |
 | `keen status` | Per-collection document, chunk, vector counts, and profile hash. |
 | `keen doctor` | Check config, credentials, indexes and logs. Add `--smoke-query <text>` for a live test. |
 | `keen prune` | List (or `--apply` remove) orphaned SQLite files from deleted collections. |
@@ -204,25 +218,27 @@ keen doctor --smoke-query "cashflow"
 
 Resume a truncated read with `--from-line <next_line>` or the remaining IDs starting at `next_id`. If one source line exceeds the budget, raise `--max-bytes` to `next_chunk_bytes` or use `keen get --ids <chunk_id>`. `keen doctor` reads up to 1 MiB of recent logs. When `counts_24h_truncated` is true, the 24-hour counts are lower bounds.
 
+`keen miss` can incur the normal model costs of a search. It checks the index and filter first. An exclusion may require another local lookup using the same query vector. In `dropped_at`, `rerank_window` means the model never saw the file. `vector_verification` means it saw the file and scored it too low. In `notes`, `rerank_skipped:soft_budget_exhausted` means there was too little time left to start optional reranking. [How to read the trace](docs/ARCHITECTURE.md#diagnosing-a-missing-note)
+
 ## How a query becomes a result
 
-v0.6.1 keeps the same **34 mechanisms and 18 switches** and changes how keen selects and scores results. Run `keen status` to see which features are active.
+Run `keen status` to inspect the **34 mechanisms and 18 switches** in v0.6.2.
 
 | What you want to do | How keen handles it |
 | :--- | :--- |
 | Find `C++` exactly | Keyword search checks the symbols against the original text. Quote `"C++"` to require that spelling in semantic matches too. With no explicit mode, `E0425`, `/mcp/keen` and quoted phrases can skip model calls. `--mode hybrid` disables this shortcut. |
 | Exclude a word | `-path` checks the path, title, heading, body and tags. A `path` label added by keen does not count. The same applies to `-status` and `-source`. |
 | Mix scripts without spaces | If `Keen语义搜索` misses, keen retries as `Keen 语义搜索`. For long CJK queries it samples up to 32 distinct character pairs from both ends and tries rare pairs first. |
-| Search only matching notes | Document filters run once per note. Heading, body and pushed-down exclusion filters still run per passage. In [one benchmark](docs/ARCHITECTURE.md#measured-numbers), median filtered vector search time fell from 1,618 to 201 ms. The top 80 IDs, order and distances matched. |
+| Search only matching notes | Document filters run once per note. Heading, body and pushed-down exclusion filters still run per passage. In a [v0.6.1 benchmark](docs/ARCHITECTURE.md#measured-numbers), median filtered vector search time fell from 1,618 to 201 ms. The top 80 IDs, order and distances matched. |
 | Use different words | “Irrecoverable expenditures” can find a note about “sunk costs”. By default, when keywords miss but vectors are close enough, keen can make one extra call to the configured reranker to check up to 16 hits. Unverified hits stay hidden. |
 | Search several collections | Each collection’s top hit gets a rerank slot as space allows. The model sees the title, section and passage together. Identical inputs share a score. After a successful rerank, only scored hits can appear. |
 | Request reranking | `margin_bypass` can skip reranking on a wide lead only if the leader matches the query terms directly. With `--rerank on`, even a wide lead triggers a rerank request. |
-| See fewer copies | For multiple passages with MMR active (`mmr_lambda < 1`), keen removes identical bodies and downranks similar ones. Chunk sequence determines adjacency. AutoCut trims the list at a sharp score drop. Use `--files` to keep separate files with identical text. |
+| See fewer copies | For multiple passages with MMR active (`mmr_lambda < 1`), keen checks for identical text among eligible passages and downranks similar ones. Only kept passages count toward file quotas and block adjacent chunks. AutoCut trims at a sharp score drop. Use `--files` to keep distinct files with identical text. |
 
 <details>
 <summary>How much of the score comes from the reranker?</summary>
 
-v0.6.0 gave the reranker a fixed 60% weight. v0.6.1 adapts [QMD](https://github.com/tobi/qmd)’s position-aware blending. Use the first matching row below. The initial score combines lexical and vector relevance.
+Keen adapts [QMD](https://github.com/tobi/qmd)’s position-aware blending. The initial score combines lexical and vector relevance. Use the first matching row below.
 
 | After a successful rerank | Initial weight | Rerank weight | Effect |
 | :--- | ---: | ---: | :--- |
@@ -232,13 +248,13 @@ v0.6.0 gave the reranker a fixed 60% weight. v0.6.1 adapts [QMD](https://github.
 | Direct hit, initial rank 4 to 10 | 60% | 40% | Balance initial relevance with the passage assessment. |
 | Direct hit, initial rank 11 or lower | 40% | 60% | Give lower-ranked passages more room to move up. |
 
-Run `keen search --query "cashflow" --explain` and look for `rerank_applied` in each hit’s `score_breakdown`. Only hits with `rerank_applied` set to `true` show `rerank_weight`. [Full scoring rules](docs/ARCHITECTURE.md#fusion-reranking-and-verification)
+Run `keen search --query "cashflow" --explain`. Check `routing.switches` for this request’s rerank setting and `score_breakdown.rerank_applied` for each hit. Only hits with `rerank_applied` set to `true` show `rerank_weight`. [Full scoring rules](docs/ARCHITECTURE.md#fusion-reranking-and-verification)
 
 </details>
 
 ## Current components and roadmap
 
-**Upstream components in v0.6.1.** Dependabot checks Cargo dependencies and GitHub Actions weekly. See the [dependency table](docs/ARCHITECTURE.md#upstream-dependencies) for exact versions of direct dependencies.
+**Upstream components in v0.6.2.** Dependabot checks Cargo dependencies and GitHub Actions weekly. See the [dependency table](docs/ARCHITECTURE.md#upstream-dependencies) for exact versions of direct dependencies.
 
 | Layer | Public Crate | Role |
 | :--- | :--- | :--- |
@@ -249,11 +265,11 @@ Run `keen search --query "cashflow" --explain` and look for `rerank_applied` in 
 
 ### Keen roadmap
 
-**Count how many results you have to read to reach the source.** Moving the right note from eighth to first saves seven checks. For a question the vault cannot answer, count the irrelevant hits instead. The tables below cover proposals. See the [changelog](CHANGELOG.md#v061-2026-12-23) for shipped features.
+**Count how many results you have to read to reach the source.** Moving the right note from eighth to first saves seven checks. For a question the vault cannot answer, count the irrelevant hits instead. The tables below cover proposals. See the [changelog](CHANGELOG.md#v062-2026-12-24) for shipped features.
 
 | Idea | Decision | Why |
 | :--- | :--- | :--- |
-| Compare releases on the same questions | Evaluate first | Label expected notes. Check the rank of the first correct answer and how many of the top ten are useful. Include questions the vault cannot answer. |
+| Compare releases on the same questions | Expand the [bilingual test](docs/SEMANTIC-CHECK.md) to full searches | Include exact names, paraphrases and unanswerable questions. Track the first correct rank, useful hits in the top ten, false positives and model calls. |
 | Follow `[[wikilink]]` once | Try on a small sample | A search might find meeting minutes when the answer is in a linked decision. Follow one link and measure the extra answers and time. |
 | Suggest synonyms automatically | Keep `--lex` and synonym groups | A nickname can miss a formal term. If this happens often, check how many useful and unrelated notes automatic suggestions add. |
 | Rerank several notes together | Wait for stable APIs, keep it optional | Some answers need evidence from two notes. Check whether the model finds both and how much time and money the extra calls cost. |
@@ -289,4 +305,4 @@ Run `keen search --query "cashflow" --explain` and look for `rerank_applied` in 
 
 ## Changelog & License
 
-See the [release history through v0.6.1](CHANGELOG.md). Licensed under [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`). Section 2 defines excluded parties and the terms for independent users.
+See the [release history through v0.6.2](CHANGELOG.md). Licensed under [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`). Section 2 defines excluded parties and the terms for independent users.
