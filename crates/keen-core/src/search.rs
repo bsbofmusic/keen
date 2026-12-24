@@ -2221,8 +2221,8 @@ fn resolve_vector_rows(
             let heading: String = r.get(6)?;
             let text: String = r.get(7)?;
             let meta_json: String = r.get(8)?;
-            let tags = extract_tags_text(&meta_json);
-            let fields = [&*path, &title, &heading, &text, &tags];
+            let tags = extract_tags(&meta_json);
+            let fields = operator_fields([&path, &title, &heading, &text], &tags);
             if !quoted.accepts_fields(&fields) || !ops.accepts_bare(&fields, tok_opts) {
                 continue;
             }
@@ -2238,20 +2238,25 @@ fn resolve_vector_rows(
     Ok(out)
 }
 
-/// Extract space-joined tags from `chunks.meta_json` so vector-arm operator
-/// checks cover the same five columns (`path`, `title`, `heading`, `body`, `tags`)
-/// that FTS5 indexes.
-pub(crate) fn extract_tags_text(meta_json: &str) -> String {
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(meta_json) else {
-        return String::new();
+pub(crate) fn extract_tags(meta_json: &str) -> Vec<String> {
+    use serde_json::Value;
+    let Ok(Value::Object(mut meta)) = serde_json::from_str(meta_json) else {
+        return Vec::new();
     };
-    let Some(arr) = v.get("tags").and_then(|t| t.as_array()) else {
-        return String::new();
+    let Some(Value::Array(tags)) = meta.remove("tags") else {
+        return Vec::new();
     };
-    arr.iter()
-        .filter_map(|t| t.as_str())
-        .collect::<Vec<_>>()
-        .join(" ")
+    tags.into_iter()
+        .filter_map(|tag| match tag {
+            Value::String(s) => Some(s),
+            _ => None,
+        })
+        .collect()
+}
+
+/// FTS indexes joined tags, but each tag is a separate field for query operators.
+pub(crate) fn operator_fields<'a>(base: [&'a str; 4], tags: &'a [String]) -> Vec<&'a str> {
+    base.into_iter().chain(tags.iter().map(String::as_str)).collect()
 }
 
 #[cfg(test)]
@@ -2558,6 +2563,171 @@ include_by_default = true
             full_blood: None,
                 })
             .unwrap()
+    }
+
+    fn tag_index(name: &str) -> (PathBuf, Config) {
+        build(name, &[
+            ("a.md", "---\ntags: [航运, 保险]\n---\n# E0425\n\nFirst note.\n"),
+            ("b.md", "---\ntags: [航运保险]\n---\n# E0425\n\nSecond note.\n"),
+            ("c.md", "---\ntags: [shipping, insurance]\n---\n# E0425\n\nThird note.\n"),
+            ("d.md", "---\ntags: [shipping insurance]\n---\n# E0425\n\nFourth note.\n"),
+        ])
+    }
+
+    // The identifier anchors exclusions and exercises the strict-exact token path.
+    const TAG_QUERIES: &[(&str, &[&str])] = &[
+        (r#""航运保险""#, &["b.md"]),
+        (r#"E0425 -"航运保险""#, &["a.md", "c.md", "d.md"]),
+        (r#""航运""#, &["a.md", "b.md"]),
+        (r#"E0425 -"航运""#, &["c.md", "d.md"]),
+        (r#""shipping insurance""#, &["d.md"]),
+        (r#"E0425 -"shipping insurance""#, &["a.md", "b.md", "c.md"]),
+        (r#""shipping" "insurance""#, &["c.md", "d.md"]),
+        ("E0425 -航运保险", &["a.md", "c.md", "d.md"]),
+    ];
+
+    #[test]
+    fn tag_boundaries_in_strict_exact_lexical_search() {
+        let (idx, mut cfg) = tag_index("tag-lexical");
+        // Keep every match even when NEAR rank bonuses create a score cliff.
+        cfg.search.autocut_min_keep = 10;
+        for &(query, expected) in TAG_QUERIES {
+            let r = run(&cfg, idx.clone(), query, 10);
+            assert!(r.notes.iter().any(|n| n == "fast_path:strict_exact"), "{query}");
+            let mut paths: Vec<_> = r.hits.iter().map(|h| h.path.as_str()).collect();
+            paths.sort_unstable();
+            assert_eq!(paths, expected, "{query}");
+        }
+    }
+
+    #[test]
+    fn tag_boundaries_in_vector_rows() {
+        let (idx, _) = tag_index("tag-vector");
+        let conn = schema::open_ro(&idx.join("collections/c.sqlite")).unwrap();
+        // The offline index already maps vector rowids to chunks.
+        let mut stmt = conn.prepare(
+            "SELECT v.rowid FROM vectors v JOIN chunks c ON c.chunk_id = v.chunk_id ORDER BY c.path",
+        ).unwrap();
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, 0.0))).unwrap()
+            .collect::<rusqlite::Result<Vec<(i64, f32)>>>().unwrap();
+        for &(query, expected) in TAG_QUERIES {
+            let ops = crate::query::Operators::parse(query).unwrap();
+            let hits = resolve_vector_rows(&conn, rows.clone(), &ops, Default::default(), 10).unwrap();
+            assert_eq!(hits.iter().map(|h| h.path.as_str()).collect::<Vec<_>>(), expected, "{query}");
+        }
+    }
+
+    #[test]
+    fn tag_boundaries_in_matching_exclusion() {
+        let (idx, _) = tag_index("tag-miss");
+        let conn = schema::open_ro(&idx.join("collections/c.sqlite")).unwrap();
+        for &(query, expected) in TAG_QUERIES {
+            let Some(term) = query.strip_prefix("E0425 ") else { continue };
+            let ops = crate::query::Operators::parse(query).unwrap();
+            for path in ["a.md", "b.md", "c.md", "d.md"] {
+                let id: String = conn.query_row(
+                    "SELECT chunk_id FROM chunks WHERE path = ?1", [path], |r| r.get(0),
+                ).unwrap();
+                let reason = crate::miss::matching_exclusion(&conn, &id, &ops, Default::default()).unwrap();
+                assert_eq!(reason.as_deref(), (!expected.contains(&path)).then_some(term), "{query} on {path}");
+            }
+        }
+    }
+
+    #[test]
+    fn tag_boundaries_in_bare_exclusions() {
+        // The writer normalizes tags to strings. Override stored JSON only for
+        // irregular shapes, leaving an FTS match for the guard to verify.
+        for (indexed, stored, term, excluded) in [
+            ("[航运-保险]", None, "-航运保险", false),
+            ("[航运_保险]", None, "-航运保险", false),
+            ("[航运-保险, other]", None, "-航运保险", false),
+            ("[航运_保险, other]", None, "-航运保险", false),
+            ("[航运保险, other]", None, "-航运保险", true),
+            ("[航运-保险]\nstatus: 中文", None, "-航运保险", false),
+            ("[航运保险]", Some(r#""航运保险""#), "-航运保险", false),
+            ("[航运保险]", Some(r#"{"x":"航运保险"}"#), "-航运保险", false),
+            ("[航运保险]", Some(r#"[{"x":"航运保险"}]"#), "-航运保险", false),
+            ("[123, 航运保险]", Some(r#"[123,"航运保险"]"#), "-航运保险", true),
+            ("[航运保险]", Some(r#""航运保险""#), "-航", false),
+            ("[draft]", Some(r#""draft""#), "-draft", false),
+            ("[123, draft]", Some(r#"[123,"draft"]"#), "-123", false),
+        ] {
+            let body = format!("---\ntags: {indexed}\n---\n# E0425\n\nNote.\n");
+            let (idx, mut cfg) = build("tag-bare", &[("note.md", &body)]);
+            cfg.search.auto_sync = false;
+            let conn = schema::open_rw(&idx.join("collections/c.sqlite"), 8, "int8").unwrap();
+            if let Some(tags) = stored {
+                conn.execute(
+                    "UPDATE chunks SET meta_json = json_set(meta_json, '$.tags', json(?1))", [tags],
+                ).unwrap();
+            }
+            let query = format!("E0425 {term}");
+            let ops = crate::query::Operators::parse(&query).unwrap();
+            let case = format!("{query} on {indexed}, stored={stored:?}");
+            let want = usize::from(!excluded);
+            for split in [false, true] {
+                let mut q = lexical::LexQuery::new(&ops, 1);
+                q.identifier_split = split;
+                assert_eq!(lexical::search_ops(&conn, &q).unwrap().0.len(), want, "{case}, split={split}");
+            }
+            let r = run(&cfg, idx, &query, 1);
+            assert!(r.notes.iter().any(|n| n == "fast_path:strict_exact"), "{case}");
+            assert_eq!(r.hits.len(), want, "{case}");
+            let (rowid, id): (i64, String) = conn.query_row(
+                "SELECT rowid, chunk_id FROM vectors", [], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).unwrap();
+            let hits = resolve_vector_rows(&conn, vec![(rowid, 0.0)], &ops, Default::default(), 1).unwrap();
+            assert_eq!(hits.len(), want, "{case}");
+            let reason = crate::miss::matching_exclusion(&conn, &id, &ops, Default::default()).unwrap();
+            assert_eq!(reason.as_deref(), excluded.then_some(term), "{case}");
+        }
+    }
+
+    #[test]
+    fn tag_boundaries_exclude_neighbours_before_the_vector_window() {
+        check_tag_window("[航运保险, other]", "marine transport -航运保险");
+        check_tag_window("[draft, other]", "marine transport -draft");
+    }
+
+    fn check_tag_window(tags: &str, query: &str) {
+        let paths: Vec<_> = (0..OPERATOR_KNN_K).map(|i| format!("near{i}.md")).collect();
+        let body = format!("---\ntags: {tags}\n---\nNearby.\n");
+        let mut docs: Vec<_> = paths.iter().map(|p| (p.as_str(), body.as_str())).collect();
+        docs.push(("target.md", "marine transport\n"));
+        let (idx, mut cfg) = build("tag-window", &docs);
+        cfg.search.auto_sync = false;
+        cfg.provider.kind = "openai-compatible".into();
+        cfg.provider.model = "mock-embed".into();
+        cfg.provider.native_dims = 8;
+        cfg.provider.base_url = crate::testutil::start_stub().0;
+        let conn = schema::open_rw(&idx.join("collections/c.sqlite"), 8, "int8").unwrap();
+        let profile = schema::profile_hash(&cfg.provider.kind, &cfg.provider.model, 8, "int8");
+        schema::upsert_meta(&conn, "profile_hash", &profile).unwrap();
+        // Give every neighbour the stub's query vector so the target ranks just outside k.
+        let near = crate::testutil::fake_vector("marine transport");
+        let mut far = near.clone();
+        far[0] += 32.0;
+        let mut stmt = conn.prepare(
+            "SELECT v.rowid, c.path FROM vectors v JOIN chunks c USING(chunk_id)",
+        ).unwrap();
+        let items = stmt.query_map([], |r| {
+            let target = r.get::<_, String>(1)? == "target.md";
+            Ok((r.get(0)?, if target { far.clone() } else { near.clone() }))
+        }).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert_eq!(vector::write_embeddings(&conn, 8, "int8", &items).unwrap(), OPERATOR_KNN_K + 1);
+
+        for status in ["stable", "中文"] {
+            conn.execute("UPDATE chunks SET meta_json = json_set(meta_json, '$.status', ?1)", [status]).unwrap();
+            let r = run(&cfg, idx.clone(), query, 10);
+            assert!(
+                !r.notes.iter().any(|n| n.starts_with("vector_operator_window_exhausted")),
+                "{query}, status={status}: {:?}", r.notes,
+            );
+            assert_eq!(r.hits.len(), 1, "{:?}", r.notes);
+            assert_eq!(r.hits[0].path, "target.md");
+            assert_eq!(r.hits[0].score_breakdown.as_ref().unwrap().vector_rank, Some(1), "{:?}", r.notes);
+        }
     }
 
     #[test]

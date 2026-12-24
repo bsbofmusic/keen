@@ -23,16 +23,18 @@ Say you remember “money I can’t get back” but your note says “sunk costs
 
 Point `keen` at a folder of `.md` files such as Obsidian notes, project docs or exported chats. **Keyword, phrase and YAML metadata searches work offline** without an API key. To search by meaning, connect an OpenAI-compatible embedding service. You can also add a Cohere-compatible reranker.
 
-**Upgrading from v0.6.2 to v0.6.3?** Keep the same embedding profile and chunking strategy to reuse the index and its vectors immediately. Restart long-running `keen mcp` processes. If an older index split a source path at a comma, [refresh just the note declaring the link](docs/ARCHITECTURE.md#repair-a-missing-backlink). [Release notes](CHANGELOG.md#v063-2026-12-24)
+**Upgrading from v0.6.2 or v0.6.3 to v0.6.4?** Keep the same embedding profile and chunking strategy to reuse the index and its vectors immediately. Restart long-running `keen mcp` processes. If an older index split a source path at a comma, [refresh just the note declaring the link](docs/ARCHITECTURE.md#repair-a-missing-backlink). [Release notes](CHANGELOG.md#v064-2026-12-24)
+
+If Linux filenames contain a literal `\`, run `keen index --collection <name>` once after upgrading. This incremental scan covers the whole collection and removes stale `/` entries that `--path` alone leaves behind.
 
 ### What the audit found
 
 All 758 repository tests passed on v0.6.2. On Linux we also tried 216 switch combinations, made 251 MCP tool calls and checked 142 retrieval assertions across 10 synthetic collections with 155 notes. The eight fixes below cover data loss, unintended costs and misleading results.
 
-| Situation | What v0.6.3 does |
+| Situation | What v0.6.4 does |
 | :--- | :--- |
 | An unrelated SQLite backup sits beside the indexes | `keen prune` lists only recognizable orphan indexes and disabled query caches. Unidentified files stay in place. |
-| A note awaiting embedding becomes unreadable | The last readable copy stays searchable. Its old text is excluded from embedding and the send limit until a successful retry. |
+| A note awaiting embedding becomes unreadable | The last readable copy stays searchable. Its old text is excluded from embedding and the send limit until a successful retry. With `latest_release_only = true`, indexed older files still on disk stay searchable until unreadable files in the newest release are fixed or removed. |
 | Keywords still work after a model change breaks semantic search | `doctor` and `keen_doctor` report degraded recall. Search skips query embedding when no selected collection has usable vectors. |
 | A collection requests 16 dimensions from an 8-dimensional model | Keen checks the selected width against the known native width and the 8,192-dimension storage limit before creating the index or paying for a request. |
 | You change chunking for one file or interrupt a collection-wide switch | The next full pass checks chunking again so a partial conversion cannot masquerade as a complete one. |
@@ -98,7 +100,9 @@ keen init --path "$HOME/notes"
 keen search --query "cashflow" --limit 3
 ```
 
-`keen init` creates `config.toml` and the offline keyword index. Repeating it for the same collection is incremental. Here are selected fields from a sample search.
+`keen init` creates `config.toml` and the offline keyword index. Repeating it for the same collection is incremental. When switching `--index-dir` with `init --force`, use a separate `--config` or keep passing the paths shown in `next`.
+
+Here are selected fields from a sample search.
 
 ```json
 {
@@ -282,7 +286,7 @@ Run `keen search --query "cashflow" --explain`. Check `routing.switches` for thi
 
 ## Current components and roadmap
 
-**Upstream components in v0.6.3.** Dependabot checks Cargo dependencies and GitHub Actions weekly. See the [dependency table](docs/ARCHITECTURE.md#upstream-dependencies) for exact versions of direct dependencies.
+**Upstream components in v0.6.4.** Dependabot checks Cargo dependencies and GitHub Actions weekly. See the [dependency table](docs/ARCHITECTURE.md#upstream-dependencies) for exact versions of direct dependencies.
 
 | Layer | Public Crate | Role |
 | :--- | :--- | :--- |
@@ -293,7 +297,7 @@ Run `keen search --query "cashflow" --explain`. Check `routing.switches` for thi
 
 ### Keen roadmap
 
-**Count how many results you have to read to reach the source.** Moving the right note from eighth to first saves seven checks. For a question the vault cannot answer, count the irrelevant hits instead. The tables below cover proposals. See the [changelog](CHANGELOG.md#v063-2026-12-24) for shipped features.
+**Count how many results you have to read to reach the source.** Moving the right note from eighth to first saves seven checks. For a question the vault cannot answer, count the irrelevant hits instead. The tables below cover proposals. See the [changelog](CHANGELOG.md#v064-2026-12-24) for shipped features.
 
 | Idea | Decision | Why |
 | :--- | :--- | :--- |

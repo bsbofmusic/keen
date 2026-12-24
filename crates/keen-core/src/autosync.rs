@@ -55,6 +55,18 @@ pub fn lock_path(index_dir: &Path, collection: &str) -> PathBuf {
     sync_lock_path(&index_dir.join("collections").join(format!("{collection}.sqlite")))
 }
 
+/// On Unix, refuse symlinks at the sidecar path before writing a stamp.
+pub(crate) fn open_lock_file(path: &Path, create: bool) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(create).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path)
+}
+
 /// One line of `<collection>.sqlite.sync`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SyncStamp {
@@ -320,8 +332,7 @@ fn child_still_running(child: &mut RefreshChild) -> bool {
 /// The sidecar is never created here: a collection with no history stays
 /// untouched.
 pub fn mark_background_error(index_dir: &Path, name: &str) {
-    let Ok(mut file) = std::fs::OpenOptions::new().read(true).write(true).open(lock_path(index_dir, name))
-    else {
+    let Ok(mut file) = open_lock_file(&lock_path(index_dir, name), false) else {
         return;
     };
     // A child can fail while the parent still has the lock to publish its pid.
@@ -387,7 +398,7 @@ fn decide(
     }
 
     let lpath = lock_path(index_dir, name);
-    let mut file = match OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lpath) {
+    let mut file = match open_lock_file(&lpath, true) {
         Ok(f) => f,
         Err(_) => return skipped(name, "lock_error"),
     };
@@ -826,6 +837,19 @@ mod tests {
         assert!(matches!(decide_now(&f, &sw), Decision::Silent));
         assert!(notes(&f, &sw).is_empty(), "a switched-off gate says nothing at all");
         assert!(!lock_path(&f.index_dir, "wiki").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn background_stamp_writers_reject_symlinked_locks() {
+        let f = fixture("lock-link", true);
+        let target = f.root.join("vault/a.md");
+        let stamp = stamp_spawning(now_millis(), std::process::id());
+        fs::write(&target, &stamp).unwrap();
+        std::os::unix::fs::symlink(&target, lock_path(&f.index_dir, "wiki")).unwrap();
+        assert!(matches!(decide_now(&f, &switches(&f.cfg)), Decision::Note(n) if n.ends_with(":lock_error")));
+        mark_background_error(&f.index_dir, "wiki");
+        assert_eq!(fs::read_to_string(target).unwrap(), stamp);
     }
 
     #[test]

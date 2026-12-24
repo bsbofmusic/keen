@@ -16,7 +16,7 @@ your config and indexes incrementally. Offline initialization sets `embed = fals
 To switch to hybrid, configure an embedding provider, set `embed = true` and
 build into a fresh `KEEN_INDEX_DIR` with `keen index --collection <name>`.
 Keep using that directory for search. It applies to all collections.
-Upgrading from v0.6.2 to v0.6.3 preserves the index and vectors under either
+Upgrading from v0.6.2 or v0.6.3 to v0.6.4 preserves the index and vectors under either
 `window` or `markdown` chunking. Keep the same profile and strategy. Check
 `keen_doctor` for a degraded collection if keywords still work but semantic
 matches disappear. `profile_mismatch` means the configured embedding profile

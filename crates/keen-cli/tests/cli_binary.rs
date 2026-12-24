@@ -1272,6 +1272,31 @@ fn stub_sandbox(tag: &str, stub: &Stub) -> Sandbox {
 }
 
 #[test]
+fn empty_collections_never_expand_to_default_reads_or_model_calls() {
+    let stub = Stub::start();
+    let sb = stub_sandbox("empty-selection", &stub);
+    assert_eq!(sb.index(&[])["embedded"], 4);
+    let rerank = TcpListener::bind("127.0.0.1:0").unwrap();
+    rerank.set_nonblocking(true).unwrap();
+    let cfg = std::fs::read_to_string(&sb.config).unwrap();
+    let url = rerank.local_addr().unwrap();
+    std::fs::write(&sb.config, format!(
+        "{cfg}\n[search]\nauto_sync = false\n[reranker]\nbase_url = 'http://{url}'\nmodel = 'stub-rerank'\ntimeout_secs = 1\n"
+    )).unwrap();
+    for args in [
+        &["search", "--query", "ledger", "--rerank", "on"][..],
+        &["get", "--path", "alpha.md"],
+        &["miss", "--query", "ledger", "--path", "alpha.md"],
+    ] {
+        let out = sb.run(&[args, &["--collections", ""]].concat());
+        assert_eq!(stub.embedded(), 4, "{args:?}");
+        assert_eq!(rerank.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(out.assert_code(1).error(), "--collection must name at least one collection");
+        assert!(out.stdout.is_empty());
+    }
+}
+
+#[test]
 fn index_preflights_the_whole_selection_before_writing_or_spending() {
     let stub = Stub::start();
     let sb = stub_sandbox("preflight", &stub);
@@ -2568,6 +2593,93 @@ fn init_does_not_publish_config_when_indexing_cannot_start() {
         "init", "--path", sb.root.join("vault").to_str().unwrap(),
         "--name", "fresh", "--config", fresh_config.to_str().unwrap(),
     ]).assert_code(0);
+}
+
+#[test]
+fn init_force_preserves_existing_documents_and_vectors() {
+    let stub = Stub::start();
+    let old = "releases/1.0/book.md";
+    let sb = Sandbox::with_stub("init-force", &[(old, ZYMURGY), ("releases/2.0/book.md", GARDEN)], &stub.url);
+    let config = std::fs::read_to_string(&sb.config).unwrap()
+        + "latest_release_only = false\n[search]\nauto_sync = false\n";
+    std::fs::write(&sb.config, &config).unwrap();
+    assert_eq!(sb.index(&[])["embedded"], 2);
+    std::fs::write(sb.root.join("vault/broken.md"), [0xff, 0xfe]).unwrap();
+
+    let init = ["init", "--path", "vault", "--name", "wiki", "--force"];
+    let provider = ["--base-url", &stub.url, "--model", "stub-embed", "--dims", "8"];
+    for args in [&init[..], &[init, provider].concat()] {
+        let out = sb.run(args);
+        out.assert_code(1);
+        assert_eq!(std::fs::read_to_string(&sb.config).unwrap(), config);
+        assert!(!std::fs::read_dir(&sb.root).unwrap().any(|entry| {
+            entry.unwrap().file_name().to_string_lossy().starts_with("config.toml.tmp.")
+        }));
+        let status = sb.run(&["status"]).assert_code(0).json();
+        let wiki = &status["collections"][0];
+        assert_eq!(wiki["docs"], 2, "{wiki}");
+        assert_eq!(wiki["vectors"], 2, "{wiki}");
+        let search = sb.run(&["search", "--mode", "lexical", "--query", "zymurgy"]);
+        assert_eq!(hit_paths(&search.assert_code(0).json()), [old]);
+        let error = out.error();
+        assert!(error.contains("--name") && error.contains("--index-dir") && error.contains("--config"), "{error}");
+    }
+}
+
+#[test]
+fn init_next_keeps_a_leading_dash_in_the_collection_name() {
+    let sb = Sandbox::offline("init-dash", &[("note.md", ZYMURGY)]);
+    let stub = Stub::start();
+    let init = sb.run(&[
+        "init", "--path", "vault", "--name=-dash", "--force",
+        "--base-url", &stub.url, "--model", "stub-embed", "--dims", "8",
+    ]).assert_code(0).json();
+    for i in [0, 2] {
+        let command = init["next"][i].as_str().unwrap();
+        assert!(command.split_whitespace().any(|s| s == "--collection=-dash"), "{command}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn init_force_next_commands_use_the_new_index_with_a_shared_config() {
+    let sb = Sandbox::offline("init next's", &[("old.md", ZYMURGY)]);
+    sb.index(&[]);
+    let old_db = sb.index_dir.join("collections/wiki.sqlite");
+    let before = std::fs::read(&old_db).unwrap();
+    std::fs::create_dir(sb.root.join("other")).unwrap();
+    std::fs::write(sb.root.join("other/new.md"), ZYMURGY).unwrap();
+    let stub = Stub::start();
+    let init = sb.run(&[
+        "init", "--path", "other", "--name", "wiki", "--force",
+        "--config", sb.config.to_str().unwrap(), "--index-dir", "new $HOME's index",
+        "--base-url", &stub.url, "--model", "stub-embed", "--dims", "8",
+    ]).assert_code(0).json();
+    let run = |command: &str| -> Value {
+        assert!(command.contains("--config") && command.contains("--index-dir"), "{command}");
+        let out = Command::new("/bin/sh").args(["-c", command])
+            .current_dir(&sb.root)
+            .env("PATH", std::path::Path::new(env!("CARGO_BIN_EXE_keen")).parent().unwrap())
+            .env("HOME", sb.root.join("home"))
+            .env("KEEN_CONFIG", sb.root.join("missing.toml"))
+            .env("KEEN_INDEX_DIR", &sb.index_dir)
+            .env("KEEN_NO_BG_SPAWN", "1")
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .output().unwrap();
+        assert!(out.status.success(), "{command}: {}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let next = init["next"].as_array().unwrap();
+    assert_eq!(next.len(), 3);
+    let search = next[0].as_str().unwrap();
+    assert!(!hit_paths(&run(search)).iter().any(|path| path == "old.md"));
+    assert_eq!(hit_paths(&run(&search.replacen("...", "zymurgy", 1))), ["new.md"]);
+    let doctor = run(next[1].as_str().unwrap());
+    assert!(doctor["checks"].as_array().unwrap().iter().any(|check| {
+        check["log_path"].as_str().is_some_and(|path| path.contains("new $HOME's index/"))
+    }), "{doctor}");
+    assert_eq!(run(next[2].as_str().unwrap())["reports"][0]["embedded"], 1);
+    assert_eq!(std::fs::read(old_db).unwrap(), before);
 }
 
 #[test]

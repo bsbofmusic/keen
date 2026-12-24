@@ -2,7 +2,9 @@
 
 `keen` reads Markdown and keeps a derived SQLite index for each collection. The CLI and the five read-only MCP tools share the same Rust search engine. SQLite FTS5 weighted BM25 works offline. An embedding provider adds exact vector search through `sqlite-vec`. A reranker can score passages from either source.
 
-**Upgrading from v0.6.2 to v0.6.3.** Keep the current embedding profile and `window` or `markdown` strategy. `FORMAT_REV` stays at `3`, `fts_rev` and `links_rev` at `2`. Existing indexes and vectors work immediately. Unchanged notes retain their stored line ranges and links. If an older index split a structured source at a comma, [repair that note](#repair-a-missing-backlink). See the [changelog](../CHANGELOG.md#v063-2026-12-24) for the other changes.
+**Upgrading from v0.6.2 or v0.6.3 to v0.6.4.** Keep the current embedding profile and `window` or `markdown` strategy. `FORMAT_REV` stays at `3`, `fts_rev` and `links_rev` at `2`. Existing indexes and vectors work immediately. Unchanged notes retain their stored line ranges and links. If an older index split a structured source at a comma, [repair that note](#repair-a-missing-backlink). See the [changelog](../CHANGELOG.md#v064-2026-12-24) for the other changes.
+
+For Linux filenames containing a literal `\`, run `keen index --collection <name>` once after upgrading. The collection-wide incremental pass removes stale paths recorded with `/`. A targeted `--path` pass cannot remove them.
 
 ## Install
 
@@ -26,6 +28,8 @@ CFLAGS_x86_64_unknown_linux_musl="-include $PWD/scripts/musl-compat.h" \
 | Index directory | `~/.local/state/keen` | `%LOCALAPPDATA%\keen` | `--index-dir` or `KEEN_INDEX_DIR` |
 
 `keen init --path ~/notes` creates an offline config (`kind = "none"`, `embed = false`) and builds the keyword index. To start a new hybrid collection, supply `--base-url`, `--model`, `--dims` and, if needed, `--api-key-file` at initialization. `init` still skips embedding. Run `keen index` to fill the vectors. Repeating `init` for the same collection accepts a provider URL with or without trailing slashes. A different endpoint, model, dimension or key file still prevents config reuse.
+
+`init --force` requires a fresh index. When switching `--index-dir`, also switch `--config` or keep passing the paths shown in `next` (POSIX quoting). The config does not store the index directory.
 
 Here is a hybrid example. Omit `[reranker]` and its subtable to run without a reranker. Use a separate key file for each service. On Unix, group or other permissions on a key file are rejected. Use mode `0600`. Omit the key for local services that need no authentication.
 
@@ -293,6 +297,8 @@ Manual batches check all selected names, directories and storage dimensions befo
 
 `failed_documents` records unreadable, invalid UTF-8 or oversized files (64 MiB limit) for retry. A partial manual pass reports `ok: false`, `partial: true` and exits nonzero. The previous indexed copy can remain searchable. Neither embedding dispatch nor the send limit includes that failed path until it is successfully refreshed. Repeated `--path` flags require one named collection and follow its scan rules. `--force` clears only the selected files’ chunks, links and vectors before rebuilding them.
 
+With `latest_release_only = true`, indexed files from an older release stay searchable if they still exist on disk and the newest release contains unreadable files. Fix or remove the unreadable files, then refresh the collection.
+
 Keen ignores the old `auto_sync_pending_embed` path list. A targeted pass considers only the requested paths for embedding. `--no-embed` keeps the configured profile and skips embedding for this run. A later embedding pass can still fill the gaps.
 
 `[index].embed_limit` defaults to `0` (unlimited). A positive limit in the config or `--embed-limit N` applies **per collection**. Before sending the first batch, keen checks how many chunks in scope lack vectors. If more than N are waiting, it skips embedding for that collection. Two collections with N each can send 2N chunks in one run. `--embed-all` overrides the cap. Check `embed_skipped` and `pending_chunks`. Keen reuses identical vectors within a run and stops scheduling batches after three consecutive embedding failures.
@@ -355,7 +361,7 @@ Read `found`, `dropped_at`, `stages[].detail` and `notes`. A miss is a successfu
 
 ## Upstream dependencies
 
-Direct external dependencies from [Cargo.lock](../Cargo.lock) for v0.6.3, including target-specific crates. [Dependabot](../.github/dependabot.yml) checks Cargo and GitHub Actions weekly.
+Direct external dependencies from [Cargo.lock](../Cargo.lock) for v0.6.4, including target-specific crates. [Dependabot](../.github/dependabot.yml) checks Cargo and GitHub Actions weekly.
 
 | Crate | Locked version | Role |
 |---|---|---|
@@ -384,7 +390,7 @@ Direct external dependencies from [Cargo.lock](../Cargo.lock) for v0.6.3, includ
 
 ### Upgrade and retirement criteria
 
-See the [Keen roadmap](../README.md#keen-roadmap), [upstream candidates](../README.md#upstream-candidates) and [local workarounds](../README.md#when-to-remove-local-code) for current decisions. Use v0.6.3 as the baseline for future comparisons. The [bilingual questions](SEMANTIC-CHECK.md) isolate one failure mode. Include ordinary keyword matches and actual end-to-end searches when comparing releases.
+See the [Keen roadmap](../README.md#keen-roadmap), [upstream candidates](../README.md#upstream-candidates) and [local workarounds](../README.md#when-to-remove-local-code) for current decisions. Use v0.6.4 as the baseline for future comparisons. The [bilingual questions](SEMANTIC-CHECK.md) isolate one failure mode. Include ordinary keyword matches and actual end-to-end searches when comparing releases.
 
 | Change under evaluation | Hold constant | Compare before deciding |
 | --- | --- | --- |

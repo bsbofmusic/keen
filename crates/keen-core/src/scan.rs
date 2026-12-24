@@ -11,6 +11,7 @@ use anyhow::{bail, Context, Result};
 use ignore::overrides::{Override, OverrideBuilder};
 use ignore::{WalkBuilder, WalkState};
 use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as Atomic};
 use std::sync::mpsc;
@@ -84,6 +85,8 @@ pub struct ScannedFile {
 #[derive(Debug, Default)]
 pub struct ScanReport {
     pub files: Vec<ScannedFile>,
+    /// Files that passed every scan rule except `latest_release_only`.
+    pub(crate) superseded: HashSet<String>,
     /// Unreadable directories, malformed ignore-file lines and the like. The
     /// affected paths are missing from `files`, so callers should surface them.
     pub warnings: Vec<String>,
@@ -250,7 +253,7 @@ pub(crate) fn scan_report_in(
         report.ignored = ignored_markdown(root, opts, excludes, &report.files);
     }
     if opts.latest_release_only {
-        report.files = keep_latest_releases(report.files);
+        (report.files, report.superseded) = keep_latest_releases(report.files);
     }
     report.files.sort_by(|a, b| a.rel.cmp(&b.rel));
     report.ignored.sort();
@@ -273,7 +276,7 @@ fn ignored_markdown(root: &Path, opts: &ScanOptions, excludes: Override, kept: &
     loose.filter_entry(|e| {
         !e.file_type().is_some_and(|t| t.is_dir()) || !is_skip_dir_name(e.file_name())
     });
-    let seen: std::collections::HashSet<&str> = kept.iter().map(|f| f.rel.as_str()).collect();
+    let seen: HashSet<&str> = kept.iter().map(|f| f.rel.as_str()).collect();
     let mut out = Vec::new();
     for entry in loose.build().flatten() {
         if let Some(f) = accept(root, opts, &entry) {
@@ -290,8 +293,7 @@ fn ignored_markdown(root: &Path, opts: &ScanOptions, excludes: Override, kept: &
 /// `exclude_prefixes`, `exclude_globs`, `.gitignore`/`.ignore`/`.keenignore`,
 /// and `latest_release_only`).
 ///
-/// Called by `writer::index_paths` before touching SQLite so `--path` can never
-/// index a non-Markdown or excluded file that the next full scan would soft-delete.
+/// `writer::index_paths` shares the same validator across a batch before touching SQLite.
 pub fn validate_target_file(
     root: &Path,
     abs: &Path,
@@ -299,71 +301,98 @@ pub fn validate_target_file(
     opts: &ScanOptions,
     collection: &str,
 ) -> Result<()> {
-    if !is_markdown_path(abs) {
-        bail!("path `{rel}` is not a Markdown (.md) file in collection `{collection}`");
+    TargetValidator::new(root, opts, collection)?.validate(abs, rel)
+}
+
+/// One batch shares directory matchers and release selections. The next reloads both.
+pub(crate) struct TargetValidator<'a> {
+    root: &'a Path,
+    opts: &'a ScanOptions,
+    collection: &'a str,
+    excludes: Override,
+    matcher: ignore::IncrementalIgnore,
+    best_releases: HashMap<String, Option<String>>,
+}
+
+impl<'a> TargetValidator<'a> {
+    pub(crate) fn new(root: &'a Path, opts: &'a ScanOptions, collection: &'a str) -> Result<Self> {
+        let excludes = exclude_matcher(root, &opts.exclude_globs)?;
+        let matcher = base_walk(root, opts.respect_ignore, excludes.clone()).build_matchers().remove(0);
+        Ok(Self { root, opts, collection, excludes, matcher, best_releases: HashMap::new() })
     }
-    if root.file_name().is_some_and(is_skip_dir_name) {
-        bail!("collection `{collection}` root is a skipped directory");
-    }
-    if let Some(parent) = Path::new(rel).parent() {
-        for comp in parent.components() {
-            if let std::path::Component::Normal(name) = comp {
-                if is_skip_dir_name(name) {
-                    bail!(
-                        "path `{rel}` is inside skipped directory `{}` in collection `{collection}`",
-                        name.to_string_lossy()
-                    );
+
+    pub(crate) fn validate(&mut self, abs: &Path, rel: &str) -> Result<()> {
+        let (root, opts, collection) = (self.root, self.opts, self.collection);
+        if !is_markdown_path(abs) {
+            bail!("path `{rel}` is not a Markdown (.md) file in collection `{collection}`");
+        }
+        if root.file_name().is_some_and(is_skip_dir_name) {
+            bail!("collection `{collection}` root is a skipped directory");
+        }
+        if let Some(parent) = Path::new(rel).parent() {
+            for comp in parent.components() {
+                if let std::path::Component::Normal(name) = comp {
+                    if is_skip_dir_name(name) {
+                        bail!(
+                            "path `{rel}` is inside skipped directory `{}` in collection `{collection}`",
+                            name.to_string_lossy()
+                        );
+                    }
                 }
             }
         }
-    }
-    if !opts.include_prefixes.is_empty() && !opts.include_prefixes.iter().any(|p| rel.starts_with(p))
-    {
-        bail!("path `{rel}` does not match include_prefixes of collection `{collection}`");
-    }
-    if opts.exclude_prefixes.iter().any(|p| rel.starts_with(p)) {
-        bail!("path `{rel}` is excluded by exclude_prefixes of collection `{collection}`");
-    }
-    let excludes = exclude_matcher(root, &opts.exclude_globs)?;
-    // The same builder checks every ancestor without listing its siblings.
-    // As in a full walk, malformed ignore lines don't cancel valid rules.
-    let (matched, _warnings) = base_walk(root, opts.respect_ignore, excludes.clone())
-        .build_matchers()[0].matched_with_errors(abs.strip_prefix(root)?, false);
-    if matched.is_ignore() {
-        // IncrementalMatch omits the reason. Only diagnose rejected paths.
-        let rule = if !excludes.is_empty() && abs.ancestors().take_while(|p| *p != root)
-            .any(|p| excludes.matched(p, p != abs).is_ignore())
+        if !opts.include_prefixes.is_empty() && !opts.include_prefixes.iter().any(|p| rel.starts_with(p))
         {
-            "exclude_globs"
-        } else {
-            "ignore rules (.gitignore/.ignore/.keenignore)"
-        };
-        bail!("path `{rel}` is excluded by {rule} in collection `{collection}`");
-    }
-    if opts.latest_release_only {
-        if let Some((base, version)) = release_parts(rel) {
-            // Keep the collection root for relative filters and ancestor ignore
-            // rules. Only the release subtree is needed to select a version.
-            let releases_dir = root.join(base).join("releases");
-            let report = scan_report_in(root, opts, Some(releases_dir), false);
-            if let Some(err) = report.walk_error {
-                bail!("incomplete release scan: {err}");
-            }
-            let best = report
-                .files
-                .iter()
-                .filter_map(|f| release_parts(&f.rel).map(|(_, v)| v))
-                .max_by(|a, b| compare_versions(a, b));
-            if let Some(best) = best {
-                if compare_versions(version, best) != Ordering::Equal {
-                    bail!(
-                        "path `{rel}` is in older release `{version}` (latest_release_only keeps `{best}`)"
-                    );
+            bail!("path `{rel}` does not match include_prefixes of collection `{collection}`");
+        }
+        if opts.exclude_prefixes.iter().any(|p| rel.starts_with(p)) {
+            bail!("path `{rel}` is excluded by exclude_prefixes of collection `{collection}`");
+        }
+        // As in a full walk, malformed ignore lines don't cancel valid rules.
+        let (matched, _warnings) = self.matcher.matched_with_errors(abs.strip_prefix(root)?, false);
+        if matched.is_ignore() {
+            // IncrementalMatch omits the reason. Only diagnose rejected paths.
+            let rule = if !self.excludes.is_empty() && abs.ancestors().take_while(|p| *p != root)
+                .any(|p| self.excludes.matched(p, p != abs).is_ignore())
+            {
+                "exclude_globs"
+            } else {
+                "ignore rules (.gitignore/.ignore/.keenignore)"
+            };
+            bail!("path `{rel}` is excluded by {rule} in collection `{collection}`");
+        }
+        if opts.latest_release_only {
+            if let Some((base, version)) = release_parts(rel) {
+                if !self.best_releases.contains_key(base) {
+                    // Keep ancestor ignore rules. The scoped walk already filters to the latest version.
+                    let releases_dir = root.join(base).join("releases");
+                    let report = scan_report_in(root, opts, Some(releases_dir), false);
+                    if let Some(err) = report.walk_error {
+                        bail!("incomplete release scan: {err}");
+                    }
+                    let best = report.files.iter().find_map(|f| release_parts(&f.rel))
+                        .map(|(_, v)| v.to_owned());
+                    self.best_releases.insert(base.to_owned(), best);
+                }
+                if let Some(best) = &self.best_releases[base] {
+                    if compare_versions(version, best) != Ordering::Equal {
+                        bail!(
+                            "path `{rel}` is in older release `{version}` (latest_release_only keeps `{best}`)"
+                        );
+                    }
                 }
             }
         }
+        Ok(())
     }
-    Ok(())
+}
+
+/// Store `/` separators without changing literal backslashes in Unix filenames.
+pub(crate) fn rel_path_string(rel: &Path) -> String {
+    #[cfg(windows)]
+    { rel.to_string_lossy().replace('\\', "/") }
+    #[cfg(not(windows))]
+    { rel.to_string_lossy().into_owned() }
 }
 
 /// The per-file rules: a regular `.md` file whose root-relative path passes the
@@ -376,8 +405,7 @@ fn accept(root: &Path, opts: &ScanOptions, entry: &ignore::DirEntry) -> Option<S
     if !is_markdown_path(path) {
         return None;
     }
-    let rel = path.strip_prefix(root).ok()?;
-    let rel = rel.to_string_lossy().replace('\\', "/");
+    let rel = rel_path_string(path.strip_prefix(root).ok()?);
     if !opts.include_prefixes.is_empty() && !opts.include_prefixes.iter().any(|p| rel.starts_with(p))
     {
         return None;
@@ -392,7 +420,7 @@ fn accept(root: &Path, opts: &ScanOptions, entry: &ignore::DirEntry) -> Option<S
 }
 
 /// The release area may be at the collection root or inside a library.
-fn release_parts(rel: &str) -> Option<(&str, &str)> {
+pub(crate) fn release_parts(rel: &str) -> Option<(&str, &str)> {
     let (base, rest) = rel.strip_prefix("releases/")
         .map(|rest| ("", rest))
         .or_else(|| rel.split_once("/releases/"))?;
@@ -405,11 +433,10 @@ fn release_parts(rel: &str) -> Option<(&str, &str)> {
 /// The three book libraries stage every released version side by side
 /// (v1.0.0 .. v2.0.2 of the same manuscript, byte-identical). Indexing all of
 /// them triples the library corpus and returns the same passage four times.
-fn keep_latest_releases(files: Vec<ScannedFile>) -> Vec<ScannedFile> {
-    use std::collections::HashMap;
-
+fn keep_latest_releases(files: Vec<ScannedFile>) -> (Vec<ScannedFile>, HashSet<String>) {
     let mut by_root: HashMap<String, Vec<(String, ScannedFile)>> = HashMap::new();
     let mut passthrough = Vec::new();
+    let mut superseded = HashSet::new();
 
     for f in files {
         let Some((base, version)) = release_parts(&f.rel) else {
@@ -428,10 +455,12 @@ fn keep_latest_releases(files: Vec<ScannedFile>) -> Vec<ScannedFile> {
         for (v, f) in entries.drain(..) {
             if compare_versions(&v, &best) == Ordering::Equal {
                 passthrough.push(f);
+            } else {
+                superseded.insert(f.rel);
             }
         }
     }
-    passthrough
+    (passthrough, superseded)
 }
 
 /// SemVer-aware comparison of two release directory names.
@@ -456,7 +485,7 @@ fn keep_latest_releases(files: Vec<ScannedFile>) -> Vec<ScannedFile> {
 ///   non-numeric one, non-numeric identifiers compared by ASCII order, and a
 ///   shorter sequence ranks first when it is a prefix of the longer.
 /// * Any remaining tie falls back to `a.cmp(b)` on the raw strings.
-fn compare_versions(a: &str, b: &str) -> Ordering {
+pub(crate) fn compare_versions(a: &str, b: &str) -> Ordering {
     compare_versions_inner(a, b).then_with(|| a.cmp(b))
 }
 
@@ -613,13 +642,14 @@ mod tests {
         assert_eq!(compare_versions("v1.0.0", "latest"), Ordering::Greater);
         // Two pure-text names fall back to raw order.
         assert_eq!(compare_versions("archive", "latest"), Ordering::Less);
-        // And a non-version directory still survives keep_latest_releases.
+        // The numeric version supersedes the archive under the same base.
         let files = vec![
             ScannedFile { abs: PathBuf::from("/r/releases/v1.0.0/b.md"), rel: "releases/v1.0.0/b.md".into() },
             ScannedFile { abs: PathBuf::from("/r/releases/archive/b.md"), rel: "releases/archive/b.md".into() },
         ];
-        let kept: Vec<String> = keep_latest_releases(files).into_iter().map(|f| f.rel).collect();
-        assert_eq!(kept, ["releases/v1.0.0/b.md"]);
+        let (kept, superseded) = keep_latest_releases(files);
+        assert_eq!(rels(&kept), ["releases/v1.0.0/b.md"]);
+        assert_eq!(superseded, HashSet::from(["releases/archive/b.md".to_owned()]));
     }
 
     #[test]
@@ -725,6 +755,22 @@ mod tests {
         validate_target_file(&root, &root.join(current), current, &opts, "wiki").unwrap();
         let all = ScanOptions { latest_release_only: false, ..ScanOptions::default() };
         assert_eq!(scan_rels(&root, &all).len(), 7);
+    }
+
+    #[test]
+    fn targeted_release_selection_is_shared_only_within_one_batch() {
+        let a = "lib/releases/1.0/a.md";
+        let b = "lib/releases/1.0/b.md";
+        let root = tree("release-batch", &[(a, ""), (b, "")]);
+        let opts = ScanOptions::default();
+        let mut batch = TargetValidator::new(&root, &opts, "wiki").unwrap();
+        batch.validate(&root.join(a), a).unwrap();
+        fs::create_dir_all(root.join("lib/releases/2.0")).unwrap();
+        fs::write(root.join("lib/releases/2.0/a.md"), "").unwrap();
+        batch.validate(&root.join(b), b).unwrap();
+        let err = validate_target_file(&root, &root.join(b), b, &opts, "wiki").unwrap_err();
+        assert!(err.to_string().contains("older release"), "{err}");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -868,6 +914,7 @@ mod tests {
             ("sub/git.md", true, true), ("sub/child.md", false, true), ("sub/deep/child.md", true, true),
             (".hidden/.note.MD", true, true), ("omit.tmp.md", false, false),
             ("private/deep/a.md", false, false), ("sub/private/a.md", true, true),
+            ("releases/v1/book.md", false, false), ("releases/v2/book.md", true, true),
         ];
         for (rel, _, _) in cases {
             let abs = root.join(rel);
@@ -881,11 +928,14 @@ mod tests {
                 ..Default::default()
             };
             let files = scan(&root, &opts);
+            let mut batch = TargetValidator::new(&root, &opts, "wiki").unwrap();
             for (rel, enabled, disabled) in cases {
                 let expected = if respect_ignore { enabled } else { disabled };
                 assert_eq!(files.iter().any(|f| f.rel == rel), expected, "walk: {rel}");
                 let result = validate_target_file(&root, &root.join(rel), rel, &opts, "wiki");
                 assert_eq!(result.is_ok(), expected, "target: {rel} {result:?}");
+                let result = batch.validate(&root.join(rel), rel);
+                assert_eq!(result.is_ok(), expected, "batch: {rel} {result:?}");
             }
         }
     }

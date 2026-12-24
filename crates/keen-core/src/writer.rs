@@ -17,7 +17,7 @@ use crate::vector::MissingVectors;
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
-use std::fs::{File, OpenOptions, TryLockError};
+use std::fs::{File, TryLockError};
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
@@ -189,6 +189,7 @@ pub(crate) struct Prescan {
     pub priority_docs: Vec<ScannedMeta>,
     pub mtime_only_docs: Vec<ScannedMeta>,
     pub vanished: Vec<String>,
+    pub superseded: HashSet<String>,
     pub stat_errors: Vec<(String, String)>,
     pub ignored: Vec<String>,
     pub scan_warnings: Vec<String>,
@@ -401,12 +402,8 @@ pub fn resolve_target_path(
     if !file_canon.is_file() {
         anyhow::bail!("path `{raw}` is not a regular file in collection `{collection}`");
     }
-    let rel = file_canon
-        .strip_prefix(&root_canon)
-        .context("strip vault root")?
-        .to_string_lossy()
-        .replace('\\', "/");
-    Ok((rel, file_canon))
+    let rel = file_canon.strip_prefix(&root_canon).context("strip vault root")?;
+    Ok((crate::scan::rel_path_string(rel), file_canon))
 }
 
 /// Open the per-collection advisory sync lock (`<db>.sync`), creating it when
@@ -418,22 +415,21 @@ fn open_sync_lock(db_path: &Path) -> Result<File> {
             std::fs::create_dir_all(parent)?;
         }
     }
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lpath)
+    crate::autosync::open_lock_file(&lpath, true)
         .with_context(|| format!("open index lock {}", lpath.display()))
 }
 
 /// A foreground run waits for the lock: `keen index` is an explicit request,
-/// and skipping it silently would look like a successful build.
-fn lock_blocking(db_path: &Path) -> Result<File> {
+/// and skipping it silently would look like a successful build. Report whether
+/// another writer held the lock so callers can discard stale path checks.
+fn lock_blocking(db_path: &Path) -> Result<(File, bool)> {
     let file = open_sync_lock(db_path)?;
-    crate::autosync::lock(&file)
-        .with_context(|| format!("acquire index lock {}", crate::autosync::sync_lock_path(db_path).display()))?;
-    Ok(file)
+    let waited = match crate::autosync::try_lock(&file) {
+        Ok(()) => Ok(false),
+        Err(TryLockError::WouldBlock) => crate::autosync::lock(&file).map(|()| true),
+        Err(TryLockError::Error(e)) => Err(e),
+    }.with_context(|| format!("acquire index lock {}", crate::autosync::sync_lock_path(db_path).display()))?;
+    Ok((file, waited))
 }
 
 /// A detached run never waits for a real refresh: another refresh already owns
@@ -497,22 +493,30 @@ pub fn index_paths(
     if raw_paths.is_empty() {
         anyhow::bail!("at least one --path is required");
     }
-    let root_canon = plan
-        .vault_root
-        .canonicalize()
-        .with_context(|| format!("collection `{}` root {}", plan.collection, plan.vault_root.display()))?;
-    // Validate path safety, scan-rule membership, and deduplicate before touching SQLite.
-    let mut targets: Vec<(String, PathBuf)> = Vec::new();
-    let mut seen_rel: HashSet<String> = HashSet::new();
-    for raw in raw_paths {
-        let (rel, abs) = resolve_target_path(plan.vault_root, raw, plan.collection)?;
-        crate::scan::validate_target_file(&root_canon, &abs, &rel, &plan.scan, plan.collection)?;
-        if seen_rel.insert(rel.clone()) {
-            targets.push((rel, abs));
+    let validate_targets = || -> Result<_> {
+        let root_canon = plan.vault_root.canonicalize()
+            .with_context(|| format!("collection `{}` root {}", plan.collection, plan.vault_root.display()))?;
+        let mut targets = Vec::new();
+        let mut seen_rel = HashSet::new();
+        let mut validator = crate::scan::TargetValidator::new(&root_canon, &plan.scan, plan.collection)?;
+        for raw in raw_paths {
+            let (rel, abs) = resolve_target_path(&root_canon, raw, plan.collection)?;
+            validator.validate(&abs, &rel)?;
+            if seen_rel.insert(rel.clone()) {
+                targets.push((rel, abs));
+            }
         }
-    }
+        Ok((root_canon, targets, seen_rel))
+    };
 
-    let _sync_lock = lock_blocking(plan.db_path)?;
+    // Reject invalid paths before creating a new index's lock. Reuse that check
+    // only if we got the lock immediately and nobody created the DB meanwhile.
+    let preflight = if plan.db_path.try_exists()? { None } else { Some(validate_targets()?) };
+    let (_sync_lock, waited) = lock_blocking(plan.db_path)?;
+    let (root_canon, targets, mut seen_rel) = match preflight {
+        Some(checked) if !waited && !plan.db_path.try_exists()? => checked,
+        _ => validate_targets()?,
+    };
     let mut report = IndexReport::default();
     let (conn, format) = prepare_db(plan)?;
     let fresh_db = format.changed
@@ -672,7 +676,7 @@ pub fn index_paths(
 /// returned in [`IndexReport::scan_warnings`] with no stderr side effects.
 pub fn index_collection(plan: &IndexPlan<'_>, mode: IndexMode) -> Result<IndexReport> {
     let lock = match mode {
-        IndexMode::Manual => Some(lock_blocking(plan.db_path)?),
+        IndexMode::Manual => Some(lock_blocking(plan.db_path)?.0),
         IndexMode::Background => lock_background(plan.db_path)?,
     };
     match lock {
@@ -690,7 +694,7 @@ pub struct ManualIndexLock<'a> {
 
 impl<'a> ManualIndexLock<'a> {
     pub fn acquire(db_path: &'a Path) -> Result<Self> {
-        Ok(Self { db_path, file: lock_blocking(db_path)? })
+        Ok(Self { db_path, file: lock_blocking(db_path)?.0 })
     }
 
     pub fn index(&mut self, plan: &IndexPlan<'_>) -> Result<IndexReport> {
@@ -870,6 +874,7 @@ fn run_full_index(plan: &IndexPlan<'_>, mode: IndexMode) -> Result<(IndexReport,
         priority_docs,
         mtime_only_docs,
         vanished,
+        superseded: scan_report.superseded,
         stat_errors,
         ignored: scan_report.ignored,
         scan_warnings: scan_report.warnings,
@@ -984,31 +989,50 @@ fn run_prescan_plan(
 
     flush_mtime_batch(conn, &mut mtime_batch, &mut report.mtime_refreshed)?;
 
-    // Soft-delete documents that vanished from the complete scan.
-    for path in &prescan.vanished {
-        delete_document(conn, path)?;
-        report.removed += 1;
-    }
-
+    // A stamp-skipped release can still fail this check. Find out before retiring its predecessor.
     let estimate = if plan.embed.is_some() { pending_estimate(conn)? } else { 0 };
     let check_limit = plan.embed.as_ref().is_some_and(|pass| pass.max_pending > 0)
         && (estimate > 0 || !report.failed_paths.is_empty());
     if prescan.unchanged > 0 && (estimate > 0 || check_limit) {
         for rel in MissingVectors::excluding("[]").pending_paths(conn)? {
-            if prescan.known.contains_key(&rel) {
+            if prescan.known.contains_key(&rel) && prescan.vanished.binary_search(&rel).is_err() {
                 pending_readable(plan.vault_root, &rel, &mut report);
             }
         }
     }
 
+    // Only eligible predecessors of a failed release stay searchable.
+    let mut failed_releases: HashMap<&str, &str> = HashMap::new();
+    if !prescan.superseded.is_empty() && !prescan.vanished.is_empty() {
+        failed_releases.extend(report.failed_paths.iter().filter_map(|(p, _)| crate::scan::release_parts(p)));
+    }
+    let mut retained = Vec::new();
+    for path in &prescan.vanished {
+        let shadowed = !failed_releases.is_empty() && crate::scan::release_parts(path).is_some_and(|(base, version)| {
+            failed_releases.get(base).is_some_and(|failed| crate::scan::compare_versions(failed, version).is_gt())
+        });
+        if shadowed && prescan.superseded.contains(path) {
+            retained.push(path);
+            continue;
+        }
+        delete_document(conn, path)?;
+        report.removed += 1;
+    }
+
     // Remember which documents failed, so the next pass retries them instead of
     // trusting their `(mtime, size)` / `doc_hash` shortcuts.
-    let failed_names: Vec<_> = report.failed_paths.iter().map(|(p, _)| p).collect();
-    let failed_json = serde_json::to_string(&failed_names)?;
-    upsert_meta(conn, FAILED_DOCS_META, &failed_json)?;
+    let mut excluded: Vec<_> = report.failed_paths.iter().map(|(p, _)| p).collect();
+    let mut excluded_json = serde_json::to_string(&excluded)?;
+    upsert_meta(conn, FAILED_DOCS_META, &excluded_json)?;
+    // Retained releases were not scanned. Never send their cached text or
+    // count it against the budget, and only report actual failures to doctor.
+    if !retained.is_empty() {
+        excluded.extend(retained);
+        excluded_json = serde_json::to_string(&excluded)?;
+    }
 
     if let Some(pass) = &plan.embed {
-        let missing = MissingVectors::excluding(&failed_json);
+        let missing = MissingVectors::excluding(&excluded_json);
         let (waiting, chars) = if check_limit {
             missing.totals(conn)?
         } else {
@@ -1031,10 +1055,10 @@ fn run_prescan_plan(
                 true,
                 &mut report,
             )?;
-            report.pending_chunks = pending_chunks(conn, &failed_json)?;
+            report.pending_chunks = pending_chunks(conn, &excluded_json)?;
         }
     } else if plan.embed_enabled() {
-        report.pending_chunks = pending_chunks(conn, &failed_json)?;
+        report.pending_chunks = pending_chunks(conn, &excluded_json)?;
     }
 
     // `built_at` is the time the index content last changed, not the time a
@@ -3091,11 +3115,15 @@ mod mock_embedding_tests {
             );
         }
         assert!(!db.exists(), "rejected --path calls must fail before creating DB");
+        assert!(!crate::autosync::sync_lock_path(&db).exists());
 
+        fs::write(vault.join("notes/.ignore"), "*.draft.md\n!keep.draft.md\n").unwrap();
+        fs::write(vault.join("notes/keep.draft.md"), "Reopened draft").unwrap();
         // Fresh DB created via `--path` records FORMAT_REV so the second
         // incremental call hits `(mtime, size)` and reports `unchanged = 1`.
-        let r1 = index_paths(&plan, &["notes/ok.md".into()], false).unwrap();
-        assert_eq!((r1.scanned, r1.indexed, r1.unchanged), (1, 1, 0), "{r1:?}");
+        let paths = ["notes/ok.md".into(), "notes/keep.draft.md".into()];
+        let r1 = index_paths(&plan, &paths, false).unwrap();
+        assert_eq!((r1.scanned, r1.indexed, r1.unchanged), (2, 2, 0), "{r1:?}");
         let r2 = index_paths(&plan, &["notes/ok.md".into()], false).unwrap();
         assert_eq!((r2.scanned, r2.indexed, r2.updated, r2.unchanged), (1, 0, 0, 1), "{r2:?}");
         let _ = fs::remove_dir_all(&root);
@@ -3595,6 +3623,21 @@ mod background_refresh_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_sync_lock_cannot_overwrite_its_target() {
+        let root = std::env::temp_dir().join(format!("keen-w-lock-link-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let db = root.join("c.sqlite");
+        let target = root.join("note.md");
+        fs::write(&target, "untouched").unwrap();
+        std::os::unix::fs::symlink(&target, sync_lock_path(&db)).unwrap();
+        assert!(index_collection(&plan_for(&root, &db), IndexMode::Manual).is_err());
+        assert_eq!(fs::read_to_string(target).unwrap(), "untouched");
+        assert!(!db.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn a_background_run_skips_a_collection_another_refresh_owns() {
         let root = std::env::temp_dir().join(format!("keen-w-busy-{}", std::process::id()));
@@ -3834,6 +3877,153 @@ mod background_refresh_tests {
     }
 
     #[test]
+    fn index_paths_honours_ignore_rules_added_while_waiting_for_the_lock() {
+        let root = std::env::temp_dir().join(format!("keen-w-path-lock-{}", std::process::id()));
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        let db = root.join("c.sqlite");
+        let (url, log) = start_stub();
+        let embedder = mock_embedder(&url);
+        let plan = legacy_blob_plan(&vault, &db, &embedder);
+        index_collection(&plan, IndexMode::Manual).unwrap();
+        fs::write(vault.join("private.md"), "private text").unwrap();
+        let ready = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let holder = ManualIndexLock::acquire(&db).unwrap();
+            let worker = scope.spawn(|| {
+                ready.wait();
+                index_paths(&plan, &["private.md".into()], false)
+            });
+            ready.wait();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            fs::write(vault.join(".keenignore"), "private.md\n").unwrap();
+            drop(holder);
+            let err = worker.join().unwrap().unwrap_err();
+            assert!(err.to_string().contains("ignore rules"), "{err}");
+        });
+        assert!(log.lock().unwrap().is_empty());
+        let docs: i64 = open_ro(&db).unwrap().query_row("SELECT count(*) FROM docs", [], |r| r.get(0)).unwrap();
+        assert_eq!(docs, 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_release_keeps_the_previous_book_searchable_until_recovery() {
+        let root = std::env::temp_dir().join(format!("keen-w-release-{}", std::process::id()));
+        let vault = root.join("vault");
+        let db = root.join("c.sqlite");
+        let (url, log) = start_stub();
+        let embedder = mock_embedder(&url);
+        let mut plan = legacy_blob_plan(&vault, &db, &embedder);
+        let old = "releases/1.0/book.md";
+        let new = "releases/2.0/book.md";
+        fs::create_dir_all(vault.join("releases/1.0")).unwrap();
+        fs::write(vault.join(old), "original manuscript").unwrap();
+        assert_eq!(index_collection(&plan, IndexMode::Manual).unwrap().embedded, 1);
+
+        // A deferred sibling must not be sent after its release leaves the scan.
+        let pass = plan.embed.take();
+        fs::write(vault.join("releases/1.0/appendix.md"), "old appendix").unwrap();
+        assert_eq!(index_collection(&plan, IndexMode::Manual).unwrap().pending_chunks, 1);
+        plan.embed = pass;
+        fs::create_dir_all(vault.join("releases/2.0")).unwrap();
+        fs::write(vault.join(new), [0xff]).unwrap();
+        let failed = index_collection(&plan, IndexMode::Manual).unwrap();
+        assert_eq!((failed.errors, failed.removed, failed.embedded, failed.pending_chunks), (1, 0, 0, 0), "{failed:?}");
+        assert_eq!(failed.failed_paths[0].0, new);
+        let conn = open_ro(&db).unwrap();
+        assert_eq!(load_failed_docs(&conn), HashSet::from([new.to_string()]));
+        assert_eq!(crate::lexical::search(&conn, "original", None, 1).unwrap().0[0].path, old);
+        assert_eq!(crate::vector::count_vectors(&conn).unwrap(), 1);
+        assert_eq!(*log.lock().unwrap(), ["original manuscript"]);
+
+        fs::remove_file(vault.join("releases/1.0/appendix.md")).unwrap();
+        assert_eq!(index_collection(&plan, IndexMode::Manual).unwrap().removed, 1);
+        fs::write(vault.join(new), "revised manuscript").unwrap();
+        let retry = index_collection(&plan, IndexMode::Manual).unwrap();
+        assert_eq!((retry.errors, retry.removed, retry.indexed, retry.embedded), (0, 1, 1, 1), "{retry:?}");
+        assert!(load_failed_docs(&conn).is_empty());
+        assert!(crate::lexical::search(&conn, "original", None, 1).unwrap().0.is_empty());
+        assert_eq!(crate::lexical::search(&conn, "revised", None, 1).unwrap().0[0].path, new);
+        assert_eq!(crate::vector::count_vectors(&conn).unwrap(), 1);
+        drop(conn);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_release_does_not_keep_excluded_predecessors() {
+        let root = std::env::temp_dir().join(format!("keen-w-excluded-release-{}", std::process::id()));
+        let vault = root.join("vault");
+        let db = root.join("c.sqlite");
+        let mut plan = plan_for(&vault, &db);
+        let old = vault.join("releases/1.0");
+        fs::create_dir_all(&old).unwrap();
+        let excluded = [
+            "old-ignored.md", "old-glob.md", "old-prefix.md", "outside.md",
+            #[cfg(unix)]
+            "old-link.md",
+        ];
+        for name in excluded {
+            fs::write(old.join(name), "restricted").unwrap();
+        }
+        fs::write(old.join("old.md"), "allowed").unwrap();
+        assert_eq!(index_collection(&plan, IndexMode::Manual).unwrap().indexed, excluded.len() + 1);
+        fs::write(vault.join(".keenignore"), "old-ignored.md\n").unwrap();
+        plan.scan.exclude_globs = vec!["*-glob.md".into()];
+        plan.scan.exclude_prefixes = vec!["releases/1.0/old-prefix".into()];
+        plan.scan.include_prefixes = vec!["releases/1.0/old".into(), "releases/2.0/".into()];
+        #[cfg(unix)]
+        {
+            fs::remove_file(old.join("old-link.md")).unwrap();
+            std::os::unix::fs::symlink("outside.md", old.join("old-link.md")).unwrap();
+        }
+        fs::create_dir_all(vault.join("releases/2.0")).unwrap();
+        fs::write(vault.join("releases/2.0/new.md"), [0xff]).unwrap();
+        let r = index_collection(&plan, IndexMode::Manual).unwrap();
+        assert_eq!((r.errors, r.removed), (1, excluded.len()), "{r:?}");
+        let active: String = open_ro(&db).unwrap()
+            .query_row("SELECT path FROM docs WHERE active=1", [], |r| r.get(0)).unwrap();
+        assert_eq!(active, "releases/1.0/old.md");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_pending_release_keeps_its_predecessor() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("keen-w-pending-release-{}", std::process::id()));
+        let vault = root.join("vault");
+        let db = root.join("c.sqlite");
+        let (url, log) = start_stub();
+        let embedder = mock_embedder(&url);
+        let mut plan = legacy_blob_plan(&vault, &db, &embedder);
+        let pass = plan.embed.take();
+        plan.scan.latest_release_only = false;
+        let old = "releases/1.0/old.md";
+        let new = "releases/2.0/new.md";
+        fs::create_dir_all(vault.join("releases/1.0")).unwrap();
+        fs::create_dir_all(vault.join("releases/2.0")).unwrap();
+        fs::write(vault.join(old), "original manuscript").unwrap();
+        fs::write(vault.join(new), "revised manuscript").unwrap();
+        fs::write(vault.join("gone.md"), "gone").unwrap();
+        assert_eq!(index_collection(&plan, IndexMode::Manual).unwrap().pending_chunks, 3);
+
+        plan.scan.latest_release_only = true;
+        plan.embed = pass;
+        fs::remove_file(vault.join("gone.md")).unwrap();
+        fs::set_permissions(vault.join(new), fs::Permissions::from_mode(0)).unwrap();
+        if File::open(vault.join(new)).is_err() { // Root can bypass permission bits.
+            let r = index_collection(&plan, IndexMode::Manual).unwrap();
+            assert_eq!((r.errors, r.removed, r.embedded, r.pending_chunks), (1, 1, 0, 0), "{r:?}");
+            assert_eq!(r.failed_paths[0].0, new);
+            assert!(log.lock().unwrap().is_empty());
+            let hits = crate::lexical::search(&open_ro(&db).unwrap(), "original", None, 1).unwrap().0;
+            assert_eq!(hits[0].path, old);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn failed_backlog_is_not_dispatched_by_full_index() {
         failed_backlog(Some(IndexMode::Manual), 0);
     }
@@ -3847,6 +4037,46 @@ mod background_refresh_tests {
     fn failed_backlog_is_excluded_from_targeted_dispatch_and_budget() {
         failed_backlog(None, 1);
         failed_backlog(None, 0);
+    }
+
+    #[cfg(unix)]
+    fn check_literal_backslash_backfill(targeted: bool) {
+        let root = std::env::temp_dir().join(format!("keen-w-backslash-{targeted}-{}", std::process::id()));
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        let rel = r"2026\meeting.md";
+        fs::write(vault.join(rel), "quorum minutes").unwrap();
+        let db = root.join("c.sqlite");
+        let (url, log) = start_stub();
+        let embedder = mock_embedder(&url);
+        let mut plan = legacy_blob_plan(&vault, &db, &embedder);
+        let index = |plan: &IndexPlan<'_>| if targeted {
+            index_paths(plan, &[rel.into()], false)
+        } else {
+            index_collection(plan, IndexMode::Manual)
+        }.unwrap();
+        let pass = plan.embed.take();
+        let first = index(&plan);
+        assert_eq!((first.errors, first.embedded, first.pending_chunks), (0, 0, 1), "{first:?}");
+        plan.embed = pass;
+        let next = index(&plan);
+        assert_eq!((next.errors, next.embedded, next.pending_chunks), (0, 1, 0), "{next:?}");
+        assert_eq!(*log.lock().unwrap(), ["quorum minutes"]);
+        let (hits, _) = crate::lexical::search(&open_ro(&db).unwrap(), "quorum", None, 1).unwrap();
+        assert_eq!(hits[0].path, rel);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn literal_backslash_backfill_full() {
+        check_literal_backslash_backfill(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn literal_backslash_backfill_targeted() {
+        check_literal_backslash_backfill(true);
     }
 
     #[cfg(unix)]
