@@ -240,11 +240,7 @@ pub struct OrphanIndex {
 
 enum SearchKind<'a> {
     Normal,
-    Replay(Option<&'a crate::query::Operators>),
-    /// Miss-analysis pool run: same scoring as `Replay`, but keeps *every* fused
-    /// candidate instead of pruning to `req.limit`, so one search answers the
-    /// whole question and no second run with a bigger limit is needed.
-    Pool(Option<&'a crate::query::Operators>),
+    Diagnose(Option<&'a crate::query::Operators>, &'a mut crate::miss::Trace),
     Smoke,
 }
 
@@ -306,27 +302,14 @@ impl<'a> Engine<'a> {
         self.search_inner(req, SearchKind::Smoke)
     }
 
-    /// Diagnostic entry point for [`crate::miss`]: replays the exact same
-    /// retrieval pipeline without mutating the index via `auto_sync` mid-trace.
-    pub(crate) fn search_no_sync(
+    /// Observe a configured search without scheduling a background refresh.
+    pub(crate) fn search_for_miss(
         &self,
         req: &SearchRequest<'_>,
-        ops_override: Option<&crate::query::Operators>,
+        ops: Option<&crate::query::Operators>,
+        diagnostic: &mut crate::miss::Trace,
     ) -> Result<SearchResponse> {
-        self.search_inner(req, SearchKind::Replay(ops_override))
-    }
-
-    /// Miss-analysis pool entry point: one scoring pass that keeps *all* fused
-    /// candidates (`req.limit` is not a prune cap here). `hydrate_and_prune`
-    /// skips the limit so the returned hit set is the full fused order, letting
-    /// [`crate::miss`] answer in a single search instead of re-running when the
-    /// fused count exceeded some pool size.
-    pub(crate) fn search_pool_no_sync(
-        &self,
-        req: &SearchRequest<'_>,
-        ops_override: Option<&crate::query::Operators>,
-    ) -> Result<SearchResponse> {
-        self.search_inner(req, SearchKind::Pool(ops_override))
+        self.search_inner(req, SearchKind::Diagnose(ops, diagnostic))
     }
 
     fn search_inner(
@@ -334,43 +317,48 @@ impl<'a> Engine<'a> {
         req: &SearchRequest<'_>,
         kind: SearchKind<'_>,
     ) -> Result<SearchResponse> {
-        let (allow_auto_sync, live_probe, ops_override, keep_all) = match kind {
-            SearchKind::Normal => (true, false, None, false),
-            SearchKind::Replay(ops) => (false, false, ops, false),
-            SearchKind::Pool(ops) => (false, false, ops, true),
-            SearchKind::Smoke => (false, true, None, false),
+        let (allow_auto_sync, live_probe, ops_override, miss) = match kind {
+            SearchKind::Normal => (true, false, None, None),
+            SearchKind::Diagnose(ops, miss) => (false, false, ops, Some(miss)),
+            SearchKind::Smoke => (false, true, None, None),
         };
-        let mut trace = SearchTrace::new();
+        let mut trace = SearchTrace::new(miss);
 
         let prep = match self.prepare_search(req, ops_override, live_probe, &mut trace)? {
             PrepareOutcome::Ready(prep) => prep,
             PrepareOutcome::Empty(resp) => return Ok(resp),
         };
 
-        let mut recalled = self.recall_candidates(&prep, req.explain, &mut trace);
+        let mut recalled = self.recall_candidates(&prep, req.explain, &mut trace)?;
         let Some(mut scored) = self.fuse_and_score(&recalled, &prep, &mut trace)
         else {
             drop(recalled.open_conns);
             return Ok(self.finalize_response(req, prep, Vec::new(), trace, allow_auto_sync));
         };
 
+        if let Some(m) = trace.diagnostic() { m.fused(&scored); }
         let best = self.maybe_rerank(req, &prep, &mut recalled, &mut scored, live_probe, &mut trace)
             .unwrap_or_else(|err| {
                 trace.notes.push(format!("rerank_unavailable: {err:#}"));
                 None
             });
+        const VECTOR_BATCH_FLOOR: f32 = 0.55;
+        const VECTOR_HIT_FLOOR: f32 = 0.35;
         if recalled.verify_vector_only {
             if let Some(rs) = best {
                 trace.notes.push(format!("vector_only_rerank_max:{rs:.4}"));
             }
             match best {
-                Some(rs) if rs >= 0.55 => {
+                Some(rs) if rs >= VECTOR_BATCH_FLOOR => {
                     trace.routing.off_topic = Some(if rs >= 0.70 { "high" } else { "medium" }.into());
                     trace.notes.push("vector_only_rerank_verified".into());
                 }
                 _ => {
                     trace.notes.push("suppressed:low_confidence_vector_only".into());
-                    if !keep_all { scored.clear(); }
+                    if let Some(m) = trace.diagnostic() {
+                        m.ungrounded(best, VECTOR_BATCH_FLOOR, prep.sw.rerank);
+                    }
+                    scored.clear();
                 }
             }
         } else if prep.sw.off_topic_signal && prep.sw.off_topic_lexical_grounding
@@ -379,14 +367,18 @@ impl<'a> Engine<'a> {
             // An OR-only match can be as accidental as a vector neighbour.
             trace.notes.push("suppressed:low_confidence_fallback".into());
             trace.routing.off_topic = Some("low".into());
-            if !keep_all { scored.clear(); }
+            if let Some(m) = trace.diagnostic() {
+                m.suppressed(best, "Only weak lexical matches were found and reranking rejected the entire batch.".into());
+            }
+            scored.clear();
         }
+        let judged = trace.diagnostic().and_then(|m| m.best_rerank(&scored));
         // A successful rerank pool covers the request. Never let its unjudged
         // tail back in through the score floor, quotas, MMR or AutoCut.
         scored.retain_mut(|h| {
             let bd = h.score_breakdown.as_mut().unwrap();
-            if !keep_all && ((recalled.verify_vector_only && bd.rerank < 0.35)
-                || (best.is_some() && !bd.rerank_applied)) {
+            if (recalled.verify_vector_only && bd.rerank < VECTOR_HIT_FLOOR)
+                || (best.is_some() && !bd.rerank_applied) {
                 return false;
             }
             if !bd.rerank_applied || bd.rerank >= 0.20 {
@@ -399,7 +391,8 @@ impl<'a> Engine<'a> {
         scored.sort_by(|a, b| b.score_breakdown.as_ref().unwrap().rerank_applied
             .cmp(&a.score_breakdown.as_ref().unwrap().rerank_applied)
             .then_with(|| b.score.total_cmp(&a.score)));
-        let mut hits = self.hydrate_and_prune(req, &prep, &mut recalled, scored, keep_all, &mut trace);
+        if let Some(m) = trace.diagnostic() { m.scored(&scored, req.min_score, judged, VECTOR_HIT_FLOOR); }
+        let mut hits = self.hydrate_and_prune(req, &prep, &mut recalled, scored, &mut trace);
         if !req.explain {
             for h in &mut hits { h.score_breakdown = None; }
         }
@@ -611,7 +604,7 @@ impl<'a> Engine<'a> {
         prep: &PreparedSearch,
         explain: bool,
         trace: &mut SearchTrace,
-    ) -> RecalledCandidates {
+    ) -> Result<RecalledCandidates> {
         let mut cands = CandidatePool::default();
 
         // A query embedding is only worth paying for when some selected
@@ -949,7 +942,60 @@ impl<'a> Engine<'a> {
         trace.routing.alpha = alpha;
 
         let verify_vector_only = prep.sw.off_topic_lexical_grounding && cands.combined.keyword.is_empty();
-        RecalledCandidates { cands, open_conns, alpha, verify_vector_only, passages: HashMap::new() }
+        if let Some(m) = trace.diagnostic() {
+            let best = |arm: &[(ChunkKey, usize)], scores: &HashMap<ChunkKey, f32>| {
+                arm.iter().filter(|(key, _)| cands.chunk_identity[key].key.1 == m.target)
+                    .min_by_key(|(_, rank)| *rank).map(|(key, rank)| (*rank, scores[key]))
+            };
+            let keyword = best(&cands.combined.keyword, &cands.bm25_norm);
+            let vector = best(&cands.combined.vector, &cands.vec_sim);
+            let excluded = if keyword.is_none() && vector.is_none()
+                && !(prep.ops.excluded.is_empty() && prep.ops.excluded_phrases.is_empty()) {
+                self.find_exclusion(m, phase_ctx, &slots, query_vec.as_deref())?
+            } else {
+                None
+            };
+            if let Some(term) = excluded {
+                m.excluded(term);
+            } else {
+                m.candidates(keyword, vector, !cands.combined.keyword.is_empty(),
+                    !cands.combined.vector.is_empty(), prep.sw.vectors);
+            }
+        }
+        Ok(RecalledCandidates { cands, open_conns, alpha, verify_vector_only, passages: HashMap::new() })
+    }
+
+    /// Prove that a matching chunk would have reached either arm without the
+    /// exclusion. Keep parsed phrases and reuse the query vector and empty slots.
+    fn find_exclusion(
+        &self,
+        miss: &crate::miss::Trace,
+        ctx: PhaseCtx<'_>,
+        slots: &[Mutex<CollectionSlot>],
+        query_vec: Option<&[f32]>,
+    ) -> Result<Option<String>> {
+        let ops = ctx.ops;
+        let mut positive = ops.clone();
+        positive.excluded.clear();
+        positive.excluded_phrases.clear();
+        let ctx = PhaseCtx { ops: &positive, ..ctx };
+        for (idx, name) in ctx.names.iter().enumerate() {
+            if !miss.homes.contains(name) { continue; }
+            self.run_phase1_slot(idx, &ctx, slots);
+            if query_vec.is_some() { self.run_phase2_slot(idx, &ctx, query_vec, slots); }
+            let slot = slots[idx].lock().unwrap_or_else(|e| e.into_inner());
+            let Some(conn) = &slot.conn else { continue };
+            let chunks = slot.lex_hits.iter().chain(&slot.hint_hits).flatten()
+                .map(|h| (&h.path, &h.chunk_id))
+                .chain(slot.vec_rows.iter().map(|h| (&h.path, &h.chunk_id)));
+            for (path, id) in chunks {
+                if path != &miss.target { continue; }
+                if let Some(term) = crate::miss::matching_exclusion(conn, id, ops, ctx.tok_opts)? {
+                    return Ok(Some(term));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Stage 3: rank on pure relevance. Bonuses only affect the final order.
@@ -983,6 +1029,12 @@ impl<'a> Engine<'a> {
             if prep.sw.off_topic_signal && top_vec_sim.is_some_and(|v| v < self.cfg.provider.off_topic.low) {
                 trace.notes.push("vector_only_low_cosine".into());
                 trace.notes.push("suppressed:low_confidence_vector_only".into());
+                if let Some(m) = trace.diagnostic() {
+                    m.suppressed(top_vec_sim, format!(
+                        "No keyword matches. The best cosine similarity was below {}, so search suppressed all vector candidates before reranking.",
+                        self.cfg.provider.off_topic.low
+                    ));
+                }
                 return None;
             }
         }
@@ -1167,10 +1219,8 @@ impl<'a> Engine<'a> {
         prep: &PreparedSearch,
         recalled: &mut RecalledCandidates,
         mut scored: Vec<Hit>,
-        keep_all: bool,
         trace: &mut SearchTrace,
     ) -> Vec<Hit> {
-        if keep_all { return scored; }
         // The files projection only needs a quota of one. It never reads
         // bodies for diversity or deduplicates different files by content.
         let files_view = req.view == crate::model::SearchView::Files;
@@ -1206,6 +1256,7 @@ impl<'a> Engine<'a> {
             });
         }
         let mut kept = prune::filter_hits(scored, &opts);
+        if let Some(m) = trace.diagnostic() { m.filtered(&kept); }
         if opts.mmr_lambda < 1.0 && req.limit > 1 && kept.len() > 1 {
             kept.truncate(req.limit.max(40));
             let t = Instant::now();
@@ -1217,6 +1268,7 @@ impl<'a> Engine<'a> {
             trace.hydrate_elapsed += t.elapsed();
         }
         let mut pruned = prune::mmr(kept, req.limit, opts.mmr_lambda, &recalled.passages);
+        if let Some(m) = trace.diagnostic() { m.selected(&pruned, req.limit); }
 
         // AutoCut: drop the tail when the score curve falls off a cliff.
         let autocut = crate::autocut::AutoCutOptions {
@@ -1227,6 +1279,7 @@ impl<'a> Engine<'a> {
         let dropped = apply_autocut(&mut pruned, &autocut);
         if dropped > 0 {
             trace.notes.push(format!("autocut:{dropped}"));
+            if let Some(m) = trace.diagnostic() { m.autocut(&pruned, dropped); }
         }
 
         // Files view: `prune` already returned one chunk per
@@ -1343,7 +1396,7 @@ impl<'a> Engine<'a> {
     /// already built here, so starting the refresh later costs the caller
     /// nothing at all.
     ///
-    /// `allow_auto_sync == false` (the `crate::miss` replay path) must not touch
+    /// `allow_auto_sync == false` (diagnostic searches) must not touch
     /// the index, so it returns no notes.
     fn refresh_notes(
         &self,
@@ -1853,27 +1906,33 @@ impl<'a> Engine<'a> {
 }
 
 fn should_log_slow_search(allow_auto_sync: bool, took_ms: u128) -> bool {
-    // A miss trace replays the pipeline and must not double-count the query.
+    // Exclude diagnostic searches from ordinary search telemetry.
     allow_auto_sync && took_ms >= 3000
 }
 
 /// Per-search timing, routing telemetry, and diagnostic notes threaded across
 /// the pipeline stages of [`Engine::search_inner`].
-struct SearchTrace {
+struct SearchTrace<'a> {
     started: Instant,
     routing: Routing,
     notes: Vec<String>,
     hydrate_elapsed: Duration,
+    miss: Option<&'a mut crate::miss::Trace>,
 }
 
-impl SearchTrace {
-    fn new() -> Self {
+impl<'a> SearchTrace<'a> {
+    fn new(miss: Option<&'a mut crate::miss::Trace>) -> Self {
         Self {
             started: Instant::now(),
             routing: Routing::default(),
             notes: Vec::new(),
             hydrate_elapsed: Duration::ZERO,
+            miss,
         }
+    }
+
+    fn diagnostic(&mut self) -> Option<&mut crate::miss::Trace> {
+        self.miss.as_deref_mut().filter(|t| t.dropped_at.is_none())
     }
 }
 
@@ -4506,7 +4565,7 @@ recency_half_life_days = 3650.0
 }
 
 /// Item 29 (zero embedding when every selected collection has `embed=false`) and
-/// Item 34 (the rerank soft-budget helper), plus the Item 41 `keep_all` pool path.
+/// Item 34 (the rerank soft-budget helper).
 #[cfg(test)]
 mod dynamic_caps {
     use super::*;
@@ -4830,70 +4889,6 @@ embed = true
         let _ = fs::remove_dir_all(&root);
     }
 
-    // ---- Item 41: search_pool_no_sync keeps every fused candidate ----------
-
-    #[test]
-    fn search_pool_no_sync_returns_every_fused_candidate_past_the_limit() {
-        let (url, _log) = start_stub();
-        let root = std::env::temp_dir().join(format!("keen-pool-all-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let vault = root.join("vault");
-        fs::create_dir_all(&vault).unwrap();
-        for i in 0..5 {
-            fs::write(
-                vault.join(format!("d{i}.md")),
-                format!("# 现金流 {i}\n\n现金流是资金流入与流出的时间序列，第{i}篇。\n"),
-            )
-            .unwrap();
-        }
-        let idx = root.join("state");
-        index("wiki", &vault, &idx, false, &url);
-
-        let cfg: Config = toml::from_str(&format!(
-            r#"
-[provider]
-kind = "none"
-
-[search]
-full_blood = false
-autocut_enabled = false
-per_document_quota = false
-dedup_adjacent = false
-mmr = false
-
-[[collections]]
-name = "wiki"
-path = {}
-include_by_default = true
-embed = false
-"#,
-            serde_json::json!(vault)
-        ))
-        .unwrap();
-        let engine = Engine::new(&cfg, idx.clone());
-
-        // A normal search honours the limit.
-        let normal = {
-            let mut r = req("现金流", &["wiki"], crate::switches::Mode::Hybrid);
-            r.limit = 10;
-            engine.search(&r).unwrap()
-        };
-        assert!(normal.hits.len() >= 5, "five matching docs: {}", normal.hits.len());
-
-        // A normal search with a small limit is capped, but the pool search
-        // returns every fused candidate in a single pass.
-        let mut pool_req = req("现金流", &["wiki"], crate::switches::Mode::Hybrid);
-        pool_req.limit = 3;
-        let capped = engine.search(&pool_req).unwrap();
-        assert_eq!(capped.hits.len(), 3, "normal search must respect req.limit");
-        let pool = engine.search_pool_no_sync(&pool_req, None).unwrap();
-        assert!(
-            pool.hits.len() > pool_req.limit,
-            "pool must return more than req.limit: {}",
-            pool.hits.len()
-        );
-        let _ = fs::remove_dir_all(&root);
-    }
 }
 
 // ---- Wave 2: files view, strict-exact fast path, contexts, rerank dedup -----
@@ -5604,27 +5599,39 @@ include_by_default = true
         let _ = fs::remove_dir_all(&root);
     }
 
-    fn verification_fixture(name: &str) -> (PathBuf, Config) {
+    fn verification_fixture(name: &str) -> (PathBuf, Config, Arc<[AtomicUsize; 2]>) {
         let root = fresh_root(name);
         let vault = root.join("vault");
         fs::create_dir_all(&vault).unwrap();
         for i in 0..20 {
             fs::write(vault.join(format!("{i}.md")), format!("# evidence {i}\n\npassage {i}")).unwrap();
         }
-        let embed = crate::testutil::start_stub_response(|req| {
-            let data: Vec<_> = (0..req["input"].as_array().unwrap().len())
-                .map(|i| serde_json::json!({"index":i,"embedding":[1,0,0,0,0,0,0,0]})).collect();
+        let calls = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+        let embeds = calls.clone();
+        let embed = crate::testutil::start_stub_response(move |req| {
+            embeds[0].fetch_add(1, Ordering::SeqCst);
+            let data: Vec<_> = req["input"].as_array().unwrap().iter().enumerate().map(|(i, text)| {
+                let text = text.as_str().unwrap();
+                let (x, y) = if text.contains("passage 19") { (0, 1) }
+                    else if text.contains("passage ") && !text.contains("passage 0") { (1, 1) }
+                    else if text == "distant" { (-1, 0) } else { (1, 0) };
+                serde_json::json!({"index":i,"embedding":[x,y,0,0,0,0,0,0]})
+            }).collect();
             serde_json::json!({"data":data}).to_string()
         });
-        let rr = crate::testutil::start_stub_response(|req| {
+        let reranks = calls.clone();
+        let rr = crate::testutil::start_stub_response(move |req| {
+            reranks[1].fetch_add(1, Ordering::SeqCst);
             let n = req["documents"].as_array().unwrap().len();
+            let other = if req["query"] == "cliff" { 0.40 } else { 0.25 };
             let best = match req["query"].as_str() {
                 Some("paraphrase") if n == 16 => 0.71,
+                Some("cliff") => 0.90,
                 Some("unrelated") => 0.54,
                 _ => 0.25,
             };
             let results: Vec<_> = (0..n)
-                .map(|i| serde_json::json!({"index":i,"relevance_score":if i == 15 { best } else { 0.25 }})).collect();
+                .map(|i| serde_json::json!({"index":i,"relevance_score":if i == 15 { best } else { other }})).collect();
             serde_json::json!({"results": results}).to_string()
         });
         let cfg: Config = toml::from_str(&format!(r#"
@@ -5642,12 +5649,88 @@ path = {}
 "#, serde_json::json!(vault))).unwrap();
         let idx = root.join("state");
         index_coll("wiki", &vault, &idx, Some(&embed));
-        (root, cfg)
+        calls[0].store(0, Ordering::SeqCst);
+        (root, cfg, calls)
+    }
+
+    #[test]
+    fn miss_distinguishes_content_dedup_from_a_full_limit() {
+        let root = fresh_root("miss-dedup");
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        for path in ["a.md", "b.md"] {
+            fs::write(vault.join(path), "# evidence\n\nidentical passage").unwrap();
+        }
+        let idx = root.join("state");
+        index_coll("wiki", &vault, &idx, None);
+        let cfg: Config = toml::from_str(&format!(
+            "[provider]\nkind = 'none'\n[[collections]]\nname = 'wiki'\npath = {}", serde_json::json!(vault)
+        )).unwrap();
+        let result = Engine::new(&cfg, idx.clone()).search(&request("evidence", &["wiki"], 10)).unwrap();
+        assert_eq!(result.hits.len(), 1);
+        let other = if result.hits[0].path == "a.md" { "b.md" } else { "a.md" };
+        let report = crate::miss::analyze(&cfg, &idx, &crate::miss::MissRequest {
+            query: "evidence", target_path: other, collections: vec!["wiki".into()], filter: None,
+        }).unwrap();
+        assert_eq!(report.dropped_at.as_deref(), Some("prune_or_limit"));
+        let reason = &report.stages.last().unwrap().detail;
+        assert!(reason.contains("duplicate") && !reason.contains("filled"), "{reason}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn miss_distinguishes_an_inactive_reranker_from_failed_or_weak_verification() {
+        let (root, mut cfg, _) = verification_fixture("miss-verification");
+        for (url, detail) in [
+            (cfg.reranker.base_url.clone(), "0.540"),
+            (String::new(), "off_topic_lexical_grounding"),
+            (crate::testutil::start_stub_response(|_| "{}".to_string()), "failed"),
+        ] {
+            cfg.reranker.base_url = url;
+            let report = crate::miss::analyze(&cfg, &root.join("state"), &crate::miss::MissRequest {
+                query: "unrelated", target_path: "0.md", collections: vec!["wiki".into()], filter: None,
+            }).unwrap();
+            assert_eq!(report.dropped_at.as_deref(), Some("off_topic_suppression"));
+            assert!(report.stages.last().unwrap().detail.contains(detail), "{report:#?}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn miss_traces_real_vector_decisions_without_repeating_model_requests() {
+        let (root, mut cfg, calls) = verification_fixture("miss-vectors");
+        cfg.search.query_cache_enabled = false;
+        for (query, path, reason, reranks) in [
+            ("paraphrase", "0.md", "vector_verification", 1),
+            ("paraphrase", "19.md", "rerank_window", 1),
+            ("unrelated", "0.md", "off_topic_suppression", 1),
+            ("distant", "0.md", "off_topic_suppression", 0),
+            ("evidence absent", "0.md", "off_topic_suppression", 1),
+            ("cliff", "0.md", "autocut", 1),
+            ("paraphrase -0", "0.md", "query_exclusion", 1),
+        ] {
+            cfg.search.limit = if query == "cliff" { 20 } else { 10 };
+            let report = crate::miss::analyze(&cfg, &root.join("state"), &crate::miss::MissRequest {
+                query, target_path: path, collections: vec!["wiki".into()], filter: None,
+            }).unwrap();
+            let counts = calls.each_ref().map(|n| n.swap(0, Ordering::SeqCst));
+            assert_eq!((report.dropped_at.as_deref(), counts), (Some(reason), [1, reranks]), "{report:#?}");
+            if reason != "query_exclusion" {
+                assert!(report.stages.iter().any(|s| s.stage == "vector_candidates" && s.survived), "{report:#?}");
+            }
+            if reason == "vector_verification" {
+                let stage = report.stages.last().unwrap();
+                assert_eq!(stage.score, Some(0.25));
+                assert!(stage.detail.contains("0.35"));
+            }
+            assert!(!report.notes.iter().any(|n| n.starts_with("index_refresh:")));
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn vector_only_needs_a_verified_small_pool_even_with_a_high_cosine() {
-        let (root, cfg) = verification_fixture("verify");
+        let (root, cfg, _) = verification_fixture("verify");
         let engine = Engine::new(&cfg, root.join("state"));
         for (query, rerank, count) in [("paraphrase", None, 1), ("unrelated", None, 0), ("paraphrase", Some(false), 0)] {
             let r = engine.search(&SearchRequest {rerank, ..request(query, &["wiki"], 10)}).unwrap();
@@ -5660,17 +5743,12 @@ path = {}
                 assert!(has_note(&r, "suppressed:low_confidence_vector_only"));
             }
         }
-        for query in ["unrelated", "paraphrase"] {
-            let req = SearchRequest { rerank: None, ..request(query, &["wiki"], 10) };
-            let pool = engine.search_pool_no_sync(&req, None).unwrap();
-            assert_eq!(pool.hits.len(), 20, "miss needs every candidate for {query}");
-        }
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn fallback_suppression_respects_grounding_and_signal_opt_outs() {
-        let (root, mut cfg) = verification_fixture("or-gate");
+        let (root, mut cfg, _) = verification_fixture("or-gate");
         let req = SearchRequest { rerank: Some(true), ..request("evidence absent", &["wiki"], 10) };
         for (signal, grounding) in [(true, true), (true, false), (false, true)] {
             cfg.search.full_blood = signal;
