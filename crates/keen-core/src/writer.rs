@@ -314,6 +314,13 @@ fn prepare_db(plan: &IndexPlan<'_>) -> Result<(Connection, bool)> {
     for (k, v) in pairs {
         upsert_meta(&conn, k, v)?;
     }
+    // An empty index has no legacy targets to extract. Mark it before the
+    // first document commit so even an interrupted build only needs resolution.
+    conn.execute(
+        "INSERT INTO meta(k, v) SELECT ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM docs)
+         ON CONFLICT(k) DO NOTHING",
+        [crate::backlink::LINKS_META, crate::backlink::LINKS_DIRTY],
+    )?;
     Ok((conn, format_changed))
 }
 
@@ -3296,6 +3303,104 @@ mod background_refresh_tests {
 
     fn stamp(db: &Path) -> Option<SyncStamp> {
         parse_stamp(&fs::read_to_string(sync_lock_path(db)).unwrap())
+    }
+
+    fn links_fixture(name: &str) -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("keen-w-links-{name}-{}", std::process::id()));
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        fs::write(vault.join("a.md"), "---\nsources: b\n---\n").unwrap();
+        fs::write(vault.join("b.md"), "target").unwrap();
+        fs::write(vault.join("c.md"), "---\nsources: b\n---\nbody").unwrap();
+        (vault, root.join("c.sqlite"))
+    }
+
+    #[test]
+    fn fresh_links_keep_frontmatter_sources_even_without_chunks() {
+        let (vault, db) = links_fixture("full");
+        let plan = plan_for(&vault, &db);
+        let first = index_collection(&plan, IndexMode::Manual).unwrap();
+        assert_eq!((first.chunks_written, first.links_resolved), (2, 2));
+        assert_eq!(index_collection(&plan, IndexMode::Manual).unwrap().links_resolved, 2);
+        fs::remove_dir_all(vault.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn fresh_links_from_targeted_index_skip_backfill() {
+        let (vault, db) = links_fixture("paths");
+        // A schema-only DB is empty too. Fail if an upgrade pass tries to
+        // discard and re-extract the targets just written by the path indexer.
+        open_rw(&db, 8, "int8").unwrap().execute_batch(
+            "CREATE TRIGGER reject_backfill BEFORE DELETE ON link_targets
+             BEGIN SELECT RAISE(ABORT, 'unexpected backfill'); END;",
+        ).unwrap();
+        let plan = plan_for(&vault, &db);
+        let paths = ["a.md".into(), "b.md".into(), "c.md".into()];
+        let first = index_paths(&plan, &paths, false).unwrap();
+        assert_eq!((first.errors, first.links_resolved), (0, 2), "{first:?}");
+        fs::remove_dir_all(vault.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn legacy_links_backfill_preserves_chunkless_targets_and_retries_resolution() {
+        use crate::backlink::{LINKS_DIRTY, LINKS_META, LINKS_REV};
+        let (vault, db) = links_fixture("legacy");
+        let plan = plan_for(&vault, &db);
+        index_collection(&plan, IndexMode::Manual).unwrap();
+        let conn = open_rw(&db, 8, "int8").unwrap();
+        conn.execute_batch(
+            "DELETE FROM meta WHERE k = 'links_rev';
+             DELETE FROM links;
+             DELETE FROM link_targets;
+             INSERT INTO link_targets VALUES ('a.md', 'b'), ('c.md', 'a');
+             CREATE TRIGGER fail_resolution BEFORE INSERT ON links
+             BEGIN SELECT RAISE(ABORT, 'resolution failed'); END;",
+        ).unwrap();
+        let failed = index_collection(&plan, IndexMode::Manual).unwrap();
+        assert_eq!((failed.errors, failed.unchanged), (1, 3));
+        assert_eq!(get_meta(&conn, LINKS_META).as_deref(), Some(LINKS_DIRTY));
+        conn.execute_batch(
+            "DROP TRIGGER fail_resolution;
+             CREATE TRIGGER reject_backfill BEFORE DELETE ON link_targets
+             BEGIN SELECT RAISE(ABORT, 'unexpected second backfill'); END;",
+        ).unwrap();
+        let retry = index_collection(&plan, IndexMode::Manual).unwrap();
+        assert_eq!((retry.errors, retry.chunks_written, retry.links_resolved), (0, 0, 2));
+        assert_eq!(crate::backlink::indegrees(&conn).get("b.md"), Some(&2));
+        assert_eq!(get_meta(&conn, LINKS_META).as_deref(), Some(LINKS_REV));
+        drop(conn);
+        fs::remove_dir_all(vault.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn forced_path_repairs_lost_links_without_reembedding_other_notes() {
+        let (vault, db) = links_fixture("force");
+        let (url, log) = start_stub();
+        let cfg: crate::config::Config = toml::from_str(&format!(
+            "[provider]\nkind = 'openai-compatible'\nbase_url = '{url}'\nmodel = 'mock-embed'\nnative_dims = 8\n"
+        )).unwrap();
+        let embedder = Embedder::from_config(&cfg).unwrap().unwrap();
+        let mut plan = IndexPlan {
+            provider_id: embedder.provider_id(),
+            model_id: embedder.model_id(),
+            embed: Some(EmbedPass { embedder: &embedder, concurrency: 1, max_pending: 0 }),
+            ..plan_for(&vault, &db)
+        };
+        assert_eq!(index_collection(&plan, IndexMode::Manual).unwrap().embedded, 2);
+        let conn = open_rw(&db, 8, "int8").unwrap();
+        conn.execute_batch(
+            "DELETE FROM link_targets WHERE src_path = 'a.md';
+             DELETE FROM links WHERE src_path = 'a.md';",
+        ).unwrap();
+        plan.embed = None;
+        let target = ["a.md".into()];
+        assert_eq!(index_paths(&plan, &target, false).unwrap().links_resolved, 1);
+        let restored = index_paths(&plan, &target, true).unwrap();
+        assert_eq!((restored.updated, restored.chunks_written, restored.links_resolved), (1, 0, 2));
+        assert_eq!(crate::vector::count_vectors(&conn).unwrap(), 2);
+        assert_eq!(log.lock().unwrap().len(), 2);
+        drop(conn);
+        fs::remove_dir_all(vault.parent().unwrap()).unwrap();
     }
 
     #[test]
