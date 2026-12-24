@@ -416,6 +416,41 @@ fn every_tool_succeeds_with_one_block_and_structured_content() {
 }
 
 #[test]
+fn offline_health_tracks_unreadable_notes_without_a_model_backlog() {
+    let env = Env::new();
+    let mut c = Client::start(&env);
+    let file = env.root.join("vault/draft.md");
+    for (body, expected) in [(&[0xff][..], "degraded"), (b"Repaired draft", "ok")] {
+        std::fs::write(&file, body).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_keen")).arg("index")
+            .arg("--config").arg(&env.config).arg("--index-dir").arg(&env.index_dir).output().unwrap();
+        assert_eq!(result.status.success(), expected == "ok", "{result:?}");
+        let health = payload(&c.call("keen_doctor", json!({})));
+        assert_eq!(health["status"], expected, "{health}");
+        let stats = payload(&c.call("keen_status", json!({})));
+        assert_eq!(stats["collections"][0]["failed_documents"], usize::from(expected != "ok"));
+        assert_eq!(stats["collections"][0]["vectors_pending"], 0);
+    }
+}
+
+#[test]
+fn inactive_embedding_credentials_do_not_break_offline_health() {
+    let env = Env::new();
+    let cfg = std::fs::read_to_string(&env.config).unwrap();
+    let key = json!(env.root.join("unused.key"));
+    for provider in ["kind = 'none'", "kind = 'openai-compatible'\nmodel = 'unused'\nbase_url = 'http://127.0.0.1:9'"] {
+        let cfg = cfg.replace("kind = \"none\"", &format!("{provider}\napi_key_file = {key}"));
+        std::fs::write(&env.config, format!("{cfg}\nembed = false\n")).unwrap();
+        let mut c = Client::start(&env);
+        let health = payload(&c.call("keen_doctor", json!({})));
+        assert_eq!(health["status"], "ok", "{health}");
+        let status = payload(&c.call("keen_status", json!({})));
+        assert!(status["capabilities"].as_array().unwrap().iter().any(|v|
+            v["name"] == "vectors" && v["state"] == "off"));
+    }
+}
+
+#[test]
 fn status_and_doctor_accept_omitted_or_empty_arguments_but_reject_null() {
     let env = Env::new();
     let mut c = Client::start(&env);

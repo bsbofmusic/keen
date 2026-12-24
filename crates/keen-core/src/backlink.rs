@@ -190,11 +190,14 @@ pub fn source_targets(meta_json: &str) -> Vec<String> {
     let is_target = |key: &str| matches!(key, "sources.resource" | "sources.path");
     let explicit = pairs.clone().any(|(key, _)| is_target(key));
     for (key, val) in pairs {
-        let mapped = if explicit { is_target(key) } else { key.starts_with("sources.") };
+        let structured = is_target(key);
+        let mapped = if explicit { structured } else { key.starts_with("sources.") };
         if key != "sources" && !mapped {
             continue;
         }
-        for part in val.split(',') {
+        // YAML lists already repeat the key. A path or resource is one target,
+        // even when the filename contains a comma. Keep legacy comma lists.
+        for part in val.split(|c| c == ',' && !structured) {
             if let Some(t) = normalize_target(part) {
                 if seen.insert(t.clone()) {
                     out.push(t);
@@ -596,6 +599,14 @@ mod tests {
         assert_eq!(source_targets(r#"{"extra":[["sources.book","legacy"]]}"#), ["legacy"]);
         assert!(source_targets("{}").is_empty());
         assert!(source_targets("not json").is_empty());
+    }
+
+    #[test]
+    fn structured_sources_keep_commas_in_the_target_name() {
+        let raw = "---\nsources:\n  - path: a,b.md\n  - resource: c,d.md\n  - path: e.md\n  - f, g\n  - h\n---\n";
+        let doc = crate::parse::parse_document("note.md", raw, 0, 0);
+        let meta = serde_json::to_string(&doc.frontmatter).unwrap();
+        assert_eq!(source_targets(&meta), ["a,b", "c,d", "e", "f", "g", "h"]);
     }
 
     #[test]

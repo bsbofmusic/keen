@@ -480,7 +480,9 @@ pub fn read_key(path: Option<&str>) -> Result<Option<String>> {
 /// Probe a provider without embedding anything expensive.
 pub fn probe(cfg: &Config) -> Vec<(String, bool, String)> {
     let mut out = Vec::new();
-    match read_key(cfg.provider.api_key_file.as_deref()) {
+    let active = cfg.vectors_enabled() && cfg.collections.iter().any(|c| c.embed);
+    match read_key(cfg.provider.api_key_file.as_deref().filter(|_| active)) {
+        Ok(None) if !active => out.push(("api_key".into(), true, "embedding disabled".into())),
         Ok(Some(_)) => out.push(("api_key".into(), true, "readable".into())),
         // Local servers (ollama, llama-server, vLLM, TEI) need no key.
         Ok(None) => out.push(("api_key".into(), true, "no key file configured".into())),
@@ -492,7 +494,7 @@ pub fn probe(cfg: &Config) -> Vec<(String, bool, String)> {
     out.push((
         "vectors".into(),
         true,
-        if cfg.vectors_enabled() {
+        if active {
             format!("{} @ {}", cfg.provider.model, cfg.provider.base_url)
         } else {
             "disabled (pure BM25F)".into()

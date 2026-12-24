@@ -159,16 +159,18 @@ pub struct Mechanism {
 }
 
 /// Per-collection index statistics.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct CollectionStats {
     pub name: String,
     pub docs: i64,
     pub chunks: i64,
     pub vectors: i64,
     pub profile_hash: String,
+    pub profile_mismatch: bool,
+    pub failed_documents: usize,
     pub built_at: String,
     pub stale: bool,
-    /// Why the collection could not be read, when it exists but is unusable.
+    /// A read failure or invalid embedding configuration.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

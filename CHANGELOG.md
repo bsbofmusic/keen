@@ -4,6 +4,25 @@ All notable changes to `keen` are documented here, ordered from newest to oldest
 
 Future work · [Keen roadmap](README.md#keen-roadmap) · [Upstream candidates](README.md#upstream-candidates) · [Code we can retire](README.md#when-to-remove-local-code)
 
+## [v0.6.3](https://github.com/bsbofmusic/keen/releases/tag/v0.6.3) (2026-12-24)
+
+**Upgrade from v0.6.2.** Keep the same embedding profile and chunking strategy. Search immediately using your existing indexes and vectors. Restart any long-running MCP process to load the new binary. The Docker build defaults to `v0.6.3`. External dependencies and configuration keys are unchanged.
+
+### Indexing and recovery
+
+- `prune` checks database ownership before listing or deleting an orphan group. Unrecognized SQLite files, detached sidecars and unrelated cache files stay in place. Continue to keep backups outside the index directory.
+- A failed read preserves the last searchable copy and excludes its text from new embedding requests and the send limit. Healthy notes can still be embedded. Repair the failed path and index again.
+- A partial or interrupted chunking change requires a complete pass before the new format can be trusted. Run a full collection index after switching strategies, including when switching back.
+- Manual batches check names, roots and dimensions before writing. Background refresh continues past a bad collection. An explicit truncation above a known native dimension is rejected before embedding.
+- `embed = false` collections can refresh without embedding credentials or a false vector backlog. `--no-embed` still defers work for one run on a hybrid collection.
+
+### Search and diagnostics
+
+- CLI and MCP diagnostics surface incompatible embedding profiles and failed documents. A lexical hit cannot hide a mismatched profile in `doctor --smoke-query`. A query needs only one compatible vector collection to use semantic retrieval. Without one, it skips query embedding.
+- An explicit `sources.path` or `sources.resource` keeps a comma inside the filename. Plain comma-separated source lists still work. Unchanged historical links are retained. [Refresh the declaring note](https://github.com/bsbofmusic/keen/blob/v0.6.3/docs/ARCHITECTURE.md#repair-a-missing-backlink) if it was affected.
+
+The [audit summary](https://github.com/bsbofmusic/keen/blob/v0.6.3/README.md#what-the-audit-found) includes the original synthetic retrieval results and seven remaining limits.
+
 ## [v0.6.2](https://github.com/bsbofmusic/keen/releases/tag/v0.6.2) (2026-12-24)
 
 **Upgrading from v0.6.1.** Keep your embedding profile and your current `window` or `markdown` strategy. The index format, `profile_hash`, `text_hash` and `chunk_id` are unchanged. You can search the existing index and reuse its vectors immediately.

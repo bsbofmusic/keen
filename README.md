@@ -23,17 +23,41 @@ Say you remember “money I can’t get back” but your note says “sunk costs
 
 Point `keen` at a folder of `.md` files such as Obsidian notes, project docs or exported chats. **Keyword, phrase and YAML metadata searches work offline** without an API key. To search by meaning, connect an OpenAI-compatible embedding service. You can also add a Cohere-compatible reranker.
 
-**Upgrading from v0.6.1 to v0.6.2?** Keep your embedding profile and current chunking strategy (`window` or `markdown`). The index format and profile hash are unchanged. You can search immediately and reuse existing vectors. [Release notes](CHANGELOG.md#v062-2026-12-24)
+**Upgrading from v0.6.2 to v0.6.3?** Keep the same embedding profile and chunking strategy to reuse the index and its vectors immediately. Restart long-running `keen mcp` processes. If an older index split a source path at a comma, [refresh just the note declaring the link](docs/ARCHITECTURE.md#repair-a-missing-backlink). [Release notes](CHANGELOG.md#v063-2026-12-24)
 
-| What changed | v0.6.1 | v0.6.2 |
-| :--- | :--- | :--- |
-| Turn off automatic reranking | `full_blood = true` could override `enabled = false` under `[reranker]`. | Explicit `false` wins. Omit `enabled` to let the default `full_blood = true` use a configured URL and model. |
-| Diagnose a missing note | In one uncached test, `keen miss` made three embedding and three reranking requests and blamed the result limit. | In the same test, one request to each model showed the note scored 0.25 on rerank, below the 0.35 cutoff. |
-| Read two files with identical paragraphs | A paragraph rejected in one file could hide its copy in the other. | Only passages that pass filtering count toward duplicate checks and file limits. |
+### What the audit found
 
-After setting `enabled = false` under `[reranker]`, restart any running `keen mcp` process to reload the config. To skip reranking immediately for one search, pass `rerank: false`.
+All 758 repository tests passed on v0.6.2. On Linux we also tried 216 switch combinations, made 251 MCP tool calls and checked 142 retrieval assertions across 10 synthetic collections with 155 notes. The eight fixes below cover data loss, unintended costs and misleading results.
 
-If a v0.6.1 index lost a `sources` link from a note containing only YAML frontmatter, [repair just that source note](docs/ARCHITECTURE.md#repair-a-missing-backlink) with `keen index --collection notes --path a.md --force --no-embed`. Use the collection and path of the note containing `sources`. Avoid this on notes with a body because it clears their vectors. Fresh indexes keep these links.
+| Situation | What v0.6.3 does |
+| :--- | :--- |
+| An unrelated SQLite backup sits beside the indexes | `keen prune` lists only recognizable orphan indexes and disabled query caches. Unidentified files stay in place. |
+| A note awaiting embedding becomes unreadable | The last readable copy stays searchable. Its old text is excluded from embedding and the send limit until a successful retry. |
+| Keywords still work after a model change breaks semantic search | `doctor` and `keen_doctor` report degraded recall. Search skips query embedding when no selected collection has usable vectors. |
+| A collection requests 16 dimensions from a model configured to return 8 | Keen catches impossible truncation before creating the index or paying for a request. |
+| You change chunking for one file or interrupt a collection-wide switch | The next full pass checks chunking again so a partial conversion cannot masquerade as a complete one. |
+| The last collection in a batch has a typo or a missing directory | Manual indexing checks all selected names and roots before writing. Background refresh can still update healthy collections independently. |
+| A keyword-only collection shares a config with hybrid collections | Indexing an `embed = false` collection alone needs no embedding credentials and reports zero pending vectors. |
+| `sources.path` or `sources.resource` names `a,b.md` | The link resolves to one filename. Plain `sources` strings still support comma-separated entries. |
+
+<details>
+<summary>Retrieval results, seven remaining limits and upstream work</summary>
+
+**Check the passage before relying on a high score.** In an eight-note offline test on v0.6.2, the right note ranked first for all 12 answerable questions. Three of four unanswerable questions still returned notes. A separate [bilingual test](docs/SEMANTIC-CHECK.md) ran 1,536 searches across 12 model and storage combinations. With default int8 storage and the BGE reranker, E5 and BGE embeddings each put the right note first on 20 of 32 answerable queries and returned a passage on 7 of 96 unanswerable ones. A seven-kilogram weight limit scored 0.9907 for a question about bag dimensions. Verify numbers, units and conditions in the source. These small fixtures target failure cases and cannot predict accuracy on your notes.
+
+| Remaining limit | Practical workaround |
+| :--- | :--- |
+| Raw YAML values named `title`, `path` or `tag` can differ from the built-in fields | Filter on the actual title, relative file path and `tags` list. Notes with only YAML have no chunks and may be absent from metadata counts. |
+| Custom numbers compare as text | `seats > 9` can miss `12`. Use equality or compare numbers after retrieval. |
+| Bare words like `path`, `heading` and `src` can match index labels | Quote the words, then read the matching lines. |
+| A trailing missing ID can push a tight byte budget over the limit | Retry with `next_chunk_bytes` to leave room for a resume cursor. |
+| Moving text and leaving a redirect can cost an extra embedding | Index the new location before changing the old note to improve reuse. |
+| The scanner can skip ordinary `releases/` subdirectories or equal-size edits preserving the exact timestamp | Disable `latest_release_only` for ordinary folders. Use `--force` on known edits, allowing for re-embedding costs. |
+| A killed first `init` can leave an index of uncertain ownership | Inspect the files and retry with a different collection name or index directory. |
+
+Keen controls indexing and when to call a model. For vector math, tokenization and Markdown parsing, prefer [upstream implementations](#upstream-candidates) once a stable release passes compatibility, retrieval and cost checks.
+
+</details>
 
 ## Design Creed
 
@@ -224,7 +248,7 @@ Resume a truncated read with `--from-line <next_line>` or the remaining IDs star
 
 ## How a query becomes a result
 
-Run `keen status` to inspect the **34 mechanisms and 18 switches** in v0.6.2.
+Run `keen status` to inspect the **34 mechanisms and 18 switches**.
 
 | What you want to do | How keen handles it |
 | :--- | :--- |
@@ -256,7 +280,7 @@ Run `keen search --query "cashflow" --explain`. Check `routing.switches` for thi
 
 ## Current components and roadmap
 
-**Upstream components in v0.6.2.** Dependabot checks Cargo dependencies and GitHub Actions weekly. See the [dependency table](docs/ARCHITECTURE.md#upstream-dependencies) for exact versions of direct dependencies.
+**Upstream components in v0.6.3.** Dependabot checks Cargo dependencies and GitHub Actions weekly. See the [dependency table](docs/ARCHITECTURE.md#upstream-dependencies) for exact versions of direct dependencies.
 
 | Layer | Public Crate | Role |
 | :--- | :--- | :--- |
@@ -267,7 +291,7 @@ Run `keen search --query "cashflow" --explain`. Check `routing.switches` for thi
 
 ### Keen roadmap
 
-**Count how many results you have to read to reach the source.** Moving the right note from eighth to first saves seven checks. For a question the vault cannot answer, count the irrelevant hits instead. The tables below cover proposals. See the [changelog](CHANGELOG.md#v062-2026-12-24) for shipped features.
+**Count how many results you have to read to reach the source.** Moving the right note from eighth to first saves seven checks. For a question the vault cannot answer, count the irrelevant hits instead. The tables below cover proposals. See the [changelog](CHANGELOG.md#v063-2026-12-24) for shipped features.
 
 | Idea | Decision | Why |
 | :--- | :--- | :--- |
@@ -307,4 +331,4 @@ Run `keen search --query "cashflow" --explain`. Check `routing.switches` for thi
 
 ## Changelog & License
 
-See the [release history through v0.6.2](CHANGELOG.md). Licensed under [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`). Section 2 defines excluded parties and the terms for independent users.
+See the [release history](CHANGELOG.md). Licensed under [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`). Section 2 defines excluded parties and the terms for independent users.

@@ -657,7 +657,7 @@ impl<'a> Engine<'a> {
         let fits_collections = |v: &[f32]| {
             prep.names.iter()
                 .filter_map(|name| self.cfg.collection(name))
-                .filter(|collection| collection.embed)
+                .filter(|c| c.embed && self.cfg.validate_embedding_dims(c).is_ok())
                 .all(|collection| vector::validate_embedding_prefix(v, self.cfg.dims_for(collection)).is_ok())
         };
         let mut cache_key: Option<String> = None;
@@ -723,56 +723,42 @@ impl<'a> Engine<'a> {
             explain,
         };
 
-        // Phase 1: overlap query embedding (on cache miss) with local lexical
-        // retrieval across collections.
+        // The first usable vector slot starts the one query request. Reuse
+        // the slot's read-only probe so even a cold miss opens each DB once.
+        let fetch = embedder.as_ref().filter(|_| need_embed).map(|e| move || {
+            let start = Instant::now();
+            let result = e.embed_query(&prep.clean_query);
+            (Some(result), start.elapsed())
+        });
         let (embed_result, embed_elapsed, bm25_elapsed) =
             if parallel && (need_embed || granted_helpers > 0) {
                 std::thread::scope(|sc| {
-                    let embed_handle = if need_embed {
-                        embedder.as_ref().map(|e| {
-                            sc.spawn(|| {
-                                let t_e = Instant::now();
-                                let res = e.embed_query(&prep.clean_query);
-                                (res, t_e.elapsed())
-                            })
-                        })
-                    } else {
-                        None
-                    };
+                    let worker = std::sync::OnceLock::new();
                     let t_lex = Instant::now();
                     run_work_stealing(&work_order, granted_helpers, |idx| {
-                        self.run_phase1_slot(idx, &phase_ctx, &slots);
+                        self.run_phase1_slot(idx, &phase_ctx, &slots, || {
+                            if let Some(fetch) = fetch {
+                                worker.get_or_init(|| sc.spawn(fetch));
+                            }
+                        });
                     });
                     let bm25_elapsed = t_lex.elapsed();
-                    let (embed_result, embed_elapsed) = match embed_handle {
-                        Some(h) => match h.join() {
-                            Ok((res, dur)) => (Some(res), dur),
-                            Err(_) => (
-                                Some(Err(anyhow::anyhow!("embedding worker panicked"))),
-                                Duration::ZERO,
-                            ),
-                        },
+                    let (embed_result, embed_elapsed) = match worker.into_inner() {
+                        Some(h) => h.join().unwrap_or_else(|_| (
+                            Some(Err(anyhow::anyhow!("embedding worker panicked"))), Duration::ZERO,
+                        )),
                         None => (None, Duration::ZERO),
                     };
                     (embed_result, embed_elapsed, bm25_elapsed)
                 })
             } else {
-                let (embed_result, embed_elapsed) = if need_embed {
-                    if let Some(e) = &embedder {
-                        let t_e = Instant::now();
-                        let res = e.embed_query(&prep.clean_query);
-                        (Some(res), t_e.elapsed())
-                    } else {
-                        (None, Duration::ZERO)
-                    }
-                } else {
-                    (None, Duration::ZERO)
-                };
+                let mut usable = false;
                 let t_lex = Instant::now();
                 for idx in 0..prep.names.len() {
-                    self.run_phase1_slot(idx, &phase_ctx, &slots);
+                    self.run_phase1_slot(idx, &phase_ctx, &slots, || usable = true);
                 }
                 let bm25_elapsed = t_lex.elapsed();
+                let (embed_result, embed_elapsed) = fetch.filter(|_| usable).map(|f| f()).unwrap_or_default();
                 (embed_result, embed_elapsed, bm25_elapsed)
             };
 
@@ -973,7 +959,7 @@ impl<'a> Engine<'a> {
         let ctx = PhaseCtx { ops: &positive, ..ctx };
         for (idx, name) in ctx.names.iter().enumerate() {
             if !miss.homes.contains(name) { continue; }
-            self.run_phase1_slot(idx, &ctx, slots);
+            self.run_phase1_slot(idx, &ctx, slots, || {});
             if query_vec.is_some() { self.run_phase2_slot(idx, &ctx, query_vec, slots); }
             let slot = slots[idx].lock().unwrap_or_else(|e| e.into_inner());
             let Some(conn) = &slot.conn else { continue };
@@ -1577,6 +1563,7 @@ impl<'a> Engine<'a> {
         idx: usize,
         ctx: &PhaseCtx<'_>,
         slots: &[Mutex<CollectionSlot>],
+        on_vectors: impl FnOnce(),
     ) {
         let name = &ctx.names[idx];
         let Some(collection) = self.cfg.collection(name) else {
@@ -1613,19 +1600,23 @@ impl<'a> Engine<'a> {
         // plausible nonsense. Offline (no embedder) there is no vector arm
         // and therefore nothing to mismatch.
         let mut profile_ok = true;
-        if let Some(e) = ctx.embedder {
+        if let Some(e) = ctx.embedder.filter(|_| collection.embed) {
             let want = schema::profile_hash(
                 e.provider_id(),
                 e.model_id(),
                 dims,
                 &collection.quantization,
             );
-            if let Err(err) = schema::check_profile(&conn, &want) {
+            if let Err(err) = self.cfg.validate_embedding_dims(collection) {
+                slot.notes.push(format!("vector_unavailable:{name}: {err:#}"));
+                profile_ok = false;
+            } else if let Err(err) = schema::check_profile(&conn, &want) {
                 slot.notes.push(format!("profile_mismatch:{name}: {err:#}"));
                 profile_ok = false;
             }
         }
         let has_vectors = stored_vectors && profile_ok;
+        if has_vectors { on_vectors(); }
         slot.has_vectors = has_vectors;
         slot.vectorless = !has_vectors;
         slot.dims = dims;
@@ -1775,46 +1766,73 @@ impl<'a> Engine<'a> {
     }
 
     pub fn orphan_indexes_with_switches(&self, sw: &crate::switches::Switches) -> Result<Vec<OrphanIndex>> {
-        let mut found: std::collections::BTreeMap<String, OrphanIndex> = std::collections::BTreeMap::new();
+        let mut out = Vec::new();
         let dir = self.index_dir.join("collections");
-        if dir.is_dir() {
+        if dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
             for entry in std::fs::read_dir(&dir).with_context(|| format!("read {}", dir.display()))? {
                 let entry = entry?;
-                let file = entry.file_name().to_string_lossy().into_owned();
-                let name = ["-wal", "-shm", ".sync"]
-                    .iter()
-                    .find_map(|suffix| file.strip_suffix(&format!(".sqlite{suffix}")))
-                    .or_else(|| file.strip_suffix(".sqlite"));
-                let Some(name) = name else { continue };
-                if self.cfg.collection(name).is_some() {
+                let file = entry.file_name();
+                let Some(name) = file.to_str().and_then(|s| s.strip_suffix(".sqlite")) else { continue };
+                if self.cfg.collection(name).is_some() || name.is_empty() {
                     continue;
                 }
-                let o = found.entry(name.to_string()).or_insert_with(|| OrphanIndex {
-                    kind: "collection",
-                    name: name.to_string(),
-                    bytes: 0,
-                    files: Vec::new(),
-                });
-                o.bytes += entry.metadata()?.len();
-                o.files.push(entry.path());
+                out.extend(Self::orphan_index(entry.path(), Some(name)));
             }
+            out.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         }
-        let mut out: Vec<OrphanIndex> = found.into_values().collect();
         if !sw.query_cache {
-            let mut files = Vec::new();
-            let mut bytes = 0;
-            for suffix in ["", "-wal", "-shm"] {
-                let p = self.index_dir.join(format!("query_cache.db{suffix}"));
-                if let Ok(m) = std::fs::metadata(&p) {
-                    bytes += m.len();
-                    files.push(p);
-                }
-            }
-            if !files.is_empty() {
-                out.push(OrphanIndex { kind: "query_cache", name: "query_cache".into(), bytes, files });
-            }
+            out.extend(Self::orphan_index(self.index_dir.join("query_cache.db"), None));
         }
         Ok(out)
+    }
+
+    /// A suffix alone never establishes ownership. Even read-only SQLite can
+    /// create WAL/SHM files, so inspect only the checkpointed main database.
+    fn orphan_index(path: PathBuf, collection: Option<&str>) -> Option<OrphanIndex> {
+        use rusqlite::OpenFlags;
+        let main = path.symlink_metadata().ok()?;
+        if !main.is_file() {
+            return None;
+        }
+        let raw = path.to_str()?;
+        // Escape URI delimiters, including a possible leading // authority.
+        let uri = raw.replace('%', "%25").replace('?', "%3F").replace('#', "%23").replace("//", "%2F%2F");
+        let conn = rusqlite::Connection::open_with_flags(
+            format!("file:{uri}?immutable=1"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        ).ok()?;
+        let (kind, name, suffixes): (_, _, &[&str]) = if let Some(name) = collection {
+            let app: i64 = conn.query_row("PRAGMA application_id", [], |r| r.get(0)).ok()?;
+            if app != schema::APPLICATION_ID {
+                return None;
+            }
+            conn.prepare("SELECT docs.path, chunks.chunk_id FROM docs JOIN chunks USING(path)").ok()?;
+            ("collection", name, &["-wal", "-shm", ".sync"])
+        } else {
+            if !crate::qcache::QueryCache::owns_database(&conn) {
+                return None;
+            }
+            ("query_cache", "query_cache", &["-wal", "-shm"])
+        };
+        let mut bytes = main.len();
+        let mut files = vec![path.clone()];
+        for suffix in suffixes {
+            let sidecar = PathBuf::from(format!("{raw}{suffix}"));
+            match sidecar.symlink_metadata() {
+                Ok(m) if m.is_file() => {
+                    // A cache has no application ID. Uncheckpointed changes
+                    // could include unrelated tables invisible to this probe.
+                    if collection.is_none() && *suffix == "-wal" && m.len() != 0 {
+                        return None;
+                    }
+                    bytes += m.len();
+                    files.push(sidecar);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return None,
+            }
+        }
+        Some(OrphanIndex { kind, name: name.into(), bytes, files })
     }
 
     /// Delete the orphans [`Engine::orphan_indexes`] lists, and nothing else.
@@ -1850,38 +1868,29 @@ impl<'a> Engine<'a> {
 
     /// Per-collection statistics, for `keen status`.
     pub fn status(&self) -> Vec<crate::model::CollectionStats> {
-        let mut out = Vec::new();
-        for c in &self.cfg.collections {
+        self.cfg.collections.iter().map(|c| {
             let db = self.db_path(&c.name);
-            if !db.exists() {
-                out.push(crate::model::CollectionStats {
-                    name: c.name.clone(),
-                    docs: 0,
-                    chunks: 0,
-                    vectors: 0,
-                    profile_hash: String::new(),
-                    built_at: String::new(),
-                    stale: true,
-                    error: None,
-                });
-                continue;
-            }
-            // A collection that cannot be read is reported, not dropped: a
-            // corrupt file used to vanish from `status` and from `doctor`.
-            let stats = schema::open_ro(&db)
-                .and_then(|conn| crate::writer::collection_stats(&conn, &c.name));
-            out.push(stats.unwrap_or_else(|err| crate::model::CollectionStats {
+            let unavailable = |error| crate::model::CollectionStats {
                 name: c.name.clone(),
-                docs: 0,
-                chunks: 0,
-                vectors: 0,
-                profile_hash: String::new(),
-                built_at: String::new(),
                 stale: true,
-                error: Some(format!("{err:#}")),
-            }));
-        }
-        out
+                error,
+                ..Default::default()
+            };
+            if !db.exists() {
+                return unavailable(None);
+            }
+            let mut stats = match schema::open_ro(&db)
+                .and_then(|conn| crate::writer::collection_stats(&conn, &c.name))
+            {
+                Ok(stats) => stats,
+                Err(err) => return unavailable(Some(format!("unreadable: {err:#}"))),
+            };
+            stats.error = self.cfg.validate_embedding_dims(c).err().map(|e| e.to_string());
+            let p = &self.cfg.provider;
+            stats.profile_mismatch = c.embed && self.cfg.vectors_enabled() && !stats.profile_hash.is_empty()
+                && stats.profile_hash != schema::profile_hash(&p.kind, &p.model, self.cfg.dims_for(c), &c.quantization);
+            stats
+        }).collect()
     }
 }
 
@@ -3206,6 +3215,10 @@ mod hot_swap {
 
     /// Two collections over two vaults, both embedded through the local stub.
     fn build(name: &str) -> Fixture {
+        build_with_dims(name, 8)
+    }
+
+    fn build_with_dims(name: &str, first_dims: usize) -> Fixture {
         let (url, _log) = start_stub();
         let root = std::env::temp_dir().join(format!("keen-hot-{}-{}", name, std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -3224,7 +3237,7 @@ mod hot_swap {
                 collection: coll,
                 scan: ScanOptions::default(),
                 chunk: ChunkOptions::default(),
-                dims: 8,
+                dims: if coll == "a" { first_dims } else { 8 },
                 quant: "int8",
                 provider_id: e.provider_id(),
                 model_id: e.model_id(),
@@ -3321,21 +3334,48 @@ include_by_default = true
     }
 
     #[test]
+    fn only_compatible_vector_collections_trigger_query_embedding() {
+        let f = build("compatible");
+        let (url, requests) = start_stub();
+        for parallel in [false, true] {
+            let mut cfg = cfg_for(&url, &f.vault, "[search]\nquery_cache_enabled=false\nauto_sync=false");
+            cfg.search.parallel = parallel;
+            cfg.collections[0].mrl_dimensions = Some(4);
+            cfg.collections[0].embed = false;
+            let search = |cfg: &Config| Engine::new(cfg, f.idx.clone()).search(&req("现金流")).unwrap();
+            let mixed = search(&cfg);
+            assert!(!mixed.notes.iter().any(|n| n.starts_with("profile_mismatch")), "{:?}", mixed.notes);
+            assert!(mixed.routing.unwrap().alpha > 0.0);
+            assert_eq!(requests.lock().unwrap().len(), 1);
+            requests.lock().unwrap().clear();
+            cfg.provider.model = "other".into();
+            let lexical = search(&cfg);
+            assert_eq!(lexical.routing.unwrap().alpha, 0.0);
+            assert_eq!(lexical.hits.len(), 2);
+            assert!(requests.lock().unwrap().is_empty());
+            cfg.provider.model = "mock-embed".into();
+            cfg.provider.native_dims = 4;
+            cfg.collections[1].mrl_dimensions = Some(8);
+            assert_eq!(search(&cfg).routing.unwrap().alpha, 0.0);
+            assert!(requests.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
     fn query_cache_checks_the_selected_collection_dimensions() {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
 
-        let root = std::env::temp_dir().join(format!("keen-mrl-cache-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        let f = build_with_dims("mrl-cache", 4);
         let bad_prefix = Arc::new(AtomicBool::new(true));
         let stub_prefix = bad_prefix.clone();
         let url = crate::testutil::start_stub_response(move |_| {
             let head = if stub_prefix.load(Ordering::Relaxed) { 0.0 } else { 1.0 };
             serde_json::json!({ "data": [{ "index": 0, "embedding": [head, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0] }] }).to_string()
         });
-        let mut cfg = cfg_for(&url, &root, "[search]\nauto_sync = false\n");
+        let mut cfg = cfg_for(&url, &f.vault, "[search]\nauto_sync = false\n");
         cfg.collections[0].mrl_dimensions = Some(4);
-        let engine = Engine::new(&cfg, root.join("state"));
+        let engine = Engine::new(&cfg, f.idx);
         let cache_hit = |collection: &str| {
             let response = engine.search(&SearchRequest {
                 collections: vec![collection.into()],
@@ -3350,7 +3390,11 @@ include_by_default = true
         bad_prefix.store(false, Ordering::Relaxed);
         assert!(!cache_hit("a"), "a must retry rather than use b's cached vector");
         assert!(cache_hit("a"), "the repaired vector is now reusable for a");
-        fs::remove_dir_all(root).unwrap();
+        // An invalid width in a cannot make b pay to repeat this query.
+        let idx = engine.index_dir;
+        cfg.collections[0].mrl_dimensions = Some(16);
+        let mixed = Engine::new(&cfg, idx).search(&req("cashflow")).unwrap();
+        assert!(mixed.routing.unwrap().cache_hit);
     }
 
     #[test]
@@ -3381,98 +3425,6 @@ include_by_default = true
         let b = stats.iter().find(|s| s.name == "b").unwrap();
         assert!(a.error.is_some(), "the broken collection reports itself: {a:?}");
         assert!(b.error.is_none() && b.chunks > 0, "{b:?}");
-    }
-
-    #[test]
-    fn prune_orphans_skips_collection_while_sync_lock_is_held() {
-        let f = build("orphans-locked");
-        // Only `a` is configured any more, so `b` is an orphan.
-        let cfg: Config = toml::from_str(&format!(
-            r#"
-[provider]
-kind = "openai-compatible"
-base_url = "{}"
-model = "mock-embed"
-native_dims = 8
-
-[[collections]]
-name = "a"
-path = {}
-include_by_default = true
-"#,
-            f.url,
-            serde_json::json!(f.vault.join("a"))
-        ))
-        .unwrap();
-        let e = Engine::new(&cfg, f.idx.clone());
-        let orphan = f.idx.join("collections/b.sqlite");
-        assert!(orphan.exists());
-        assert!(e.orphan_indexes().unwrap().iter().any(|o| o.name == "b"));
-
-        // A refresh still owns `b`: the sidecar is there and its lock is held.
-        let holder = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(f.idx.join("collections/b.sqlite.sync"))
-            .unwrap();
-        crate::autosync::try_lock(&holder).unwrap();
-
-        assert!(e.prune_orphans().unwrap().is_empty(), "a collection a refresh owns is never deleted");
-        assert!(orphan.exists(), "the running refresh keeps its database");
-        assert!(e.orphan_indexes().unwrap().iter().any(|o| o.name == "b"), "still an orphan, just not yet");
-
-        drop(holder);
-        assert_eq!(e.prune_orphans().unwrap().len(), 1);
-        assert!(!orphan.exists(), "once the lock is free the orphan goes");
-
-        let _ = fs::remove_dir_all(f.idx.parent().unwrap());
-    }
-
-    #[test]
-    fn removed_collections_and_a_disabled_cache_leave_nothing_unreported() {
-        let f = build("orphans");
-        // Collection `b` is dropped from the config; the cache is switched off.
-        let cfg: Config = toml::from_str(&format!(
-            r#"
-[provider]
-kind = "openai-compatible"
-base_url = "{}"
-model = "mock-embed"
-native_dims = 8
-
-[search]
-full_blood = false
-query_cache_enabled = false
-
-[[collections]]
-name = "a"
-path = {}
-include_by_default = true
-"#,
-            f.url,
-            serde_json::json!(f.vault.join("a"))
-        ))
-        .unwrap();
-        fs::write(f.idx.join("query_cache.db"), b"x").unwrap();
-        fs::write(f.idx.join("collections/b.sqlite-wal"), b"wal").unwrap();
-        let e = Engine::new(&cfg, f.idx.clone());
-        let orphans = e.orphan_indexes().unwrap();
-        let names: Vec<(&str, &str)> = orphans.iter().map(|o| (o.kind, o.name.as_str())).collect();
-        assert_eq!(names, vec![("collection", "b"), ("query_cache", "query_cache")], "{orphans:?}");
-        assert!(orphans[0].files.len() >= 2 && orphans[0].bytes > 0);
-        // Searching and status never touch them, and `a` is not an orphan.
-        assert!(e.search(&req("现金流")).unwrap().hits.len() == 1);
-
-        let pruned = e.prune_orphans().unwrap();
-        assert_eq!(pruned.len(), 2);
-        assert!(e.orphan_indexes().unwrap().is_empty(), "pruning twice finds nothing");
-        assert!(f.idx.join("collections/a.sqlite").exists(), "a configured collection is never pruned");
-        assert!(!f.idx.join("collections/b.sqlite").exists());
-        assert!(!f.idx.join("query_cache.db").exists());
-        // The collection that stays is intact.
-        assert!(e.search(&req("现金流")).unwrap().hits.len() == 1);
     }
 }
 
@@ -3819,16 +3771,112 @@ groups = [["K8s", "Kubernetes"]]"#,
     }
 
     #[test]
-    fn orphan_indexes_ignores_diag_logs() {
-        let (idx, cfg) = build("orphans-diag", "");
-        std::fs::write(idx.join("keen.log"), "{}\n").unwrap();
-        std::fs::write(idx.join("keen.log.1"), "{}\n").unwrap();
+    fn prune_ignores_foreign_databases_logs_and_unowned_sidecars() {
+        let (idx, cfg) = build("orphans-foreign", "query_cache_enabled = false");
+        let e = Engine::new(&cfg, idx.clone());
+        let foreign = e.db_path("other");
+        rusqlite::Connection::open(&foreign).unwrap()
+            .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE notes(body);").unwrap();
+        let original = fs::read(&foreign).unwrap();
+        let files = [
+            "keen.log", "keen.log.1", "collections/plain.sqlite", "collections/other.sqlite.sync",
+            "collections/lone.sqlite-wal", "collections/lone.sqlite-shm", "collections/lone.sqlite.sync",
+            "query_cache.db-wal", "query_cache.db-shm",
+        ];
+        for path in files {
+            fs::write(idx.join(path), b"keep").unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(e.db_path("wiki"), e.db_path("alias")).unwrap();
+
+        let listed = e.orphan_indexes().unwrap();
+        let removed = e.prune_orphans().unwrap();
+        assert!(listed.is_empty() && removed.is_empty(), "{listed:?} / {removed:?}");
+        assert!(!foreign.with_extension("sqlite-wal").exists());
+        assert!(!foreign.with_extension("sqlite-shm").exists());
+        assert_eq!(fs::read(foreign).unwrap(), original);
+        for path in files {
+            assert_eq!(fs::read(idx.join(path)).unwrap(), b"keep");
+        }
+    }
+
+    #[test]
+    fn prune_skips_a_collection_marker_without_the_index_tables() {
+        let (idx, cfg) = build("orphans-partial", "");
         let e = Engine::new(&cfg, idx);
+        let path = e.db_path("partial");
+        rusqlite::Connection::open(&path).unwrap()
+            .pragma_update(None, "application_id", schema::APPLICATION_ID).unwrap();
+        assert!(e.orphan_indexes().unwrap().is_empty());
+        assert!(e.prune_orphans().unwrap().is_empty());
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn prune_keeps_a_foreign_query_cache_database() {
+        let (idx, cfg) = build("orphans-cache", "query_cache_enabled = false");
+        let cache = idx.join("query_cache.db");
+        let e = Engine::new(&cfg, idx);
+        for mixed in [false, true] {
+            // Even a real cache may share a database with unrelated data.
+            let ddl = if mixed {
+                crate::qcache::QueryCache::open(&cache, 16).unwrap();
+                "CREATE TABLE notes(body);"
+            } else {
+                "CREATE TABLE query_cache(body);"
+            };
+            let conn = rusqlite::Connection::open(&cache).unwrap();
+            conn.execute_batch(ddl).unwrap();
+            // The unrelated table might still be in the WAL.
+            assert!(e.orphan_indexes().unwrap().is_empty());
+            drop(conn);
+            assert!(e.orphan_indexes().unwrap().is_empty());
+            assert!(e.prune_orphans().unwrap().is_empty());
+            assert!(cache.exists());
+            fs::remove_file(&cache).unwrap();
+        }
+    }
+
+    #[test]
+    fn prune_orphans_skips_collection_while_sync_lock_is_held() {
+        let (idx, mut cfg) = build("orphans-locked", "");
+        cfg.collections.clear();
+        let e = Engine::new(&cfg, idx);
+        let orphan = e.db_path("wiki");
+        let lock = crate::autosync::sync_lock_path(&orphan);
+        let holder = fs::OpenOptions::new().read(true).write(true).open(&lock).unwrap();
+        crate::autosync::try_lock(&holder).unwrap();
+        assert!(e.prune_orphans().unwrap().is_empty());
+        assert!(orphan.exists() && lock.exists());
+        assert_eq!(e.orphan_indexes().unwrap()[0].name, "wiki");
+        drop(holder);
+        assert_eq!(e.prune_orphans().unwrap().len(), 1);
+        assert!(!orphan.exists() && !lock.exists());
+    }
+
+    #[test]
+    fn prune_removes_only_dropped_collections_and_a_disabled_cache() {
+        let (idx, cfg) = build("orphans", "query_cache_enabled = false");
+        let cache = idx.join("query_cache.db");
+        crate::qcache::QueryCache::open(&cache, 16).unwrap();
+        let e = Engine::new(&cfg, idx);
+        let orphan = e.db_path("old#%20");
+        schema::open_rw(&orphan, 8, "int8").unwrap();
+        let wal = orphan.with_extension("sqlite-wal");
+        fs::write(&wal, []).unwrap();
+
         let orphans = e.orphan_indexes().unwrap();
-        assert!(
-            orphans.iter().all(|o| o.files.iter().all(|f| !f.ends_with("keen.log") && !f.ends_with("keen.log.1"))),
-            "diag logs must never be treated as orphans: {orphans:?}"
-        );
+        let names: Vec<_> = orphans.iter().map(|o| (o.kind, o.name.as_str())).collect();
+        assert_eq!(names, [("collection", "old#%20"), ("query_cache", "query_cache")]);
+        assert!(orphans[0].files.contains(&wal) && orphans[0].bytes > 0);
+        assert!(orphan.exists() && cache.exists());
+        assert!(!orphan.with_extension("sqlite-shm").exists());
+        assert!(!cache.with_extension("db-wal").exists());
+        assert!(!e.search(&ask("资金流", 1)).unwrap().hits.is_empty());
+        assert_eq!(e.prune_orphans().unwrap().len(), 2);
+        assert!(!orphan.exists() && !wal.exists() && !cache.exists());
+        assert!(e.orphan_indexes().unwrap().is_empty());
+        assert!(!e.search(&ask("资金流", 1)).unwrap().hits.is_empty());
     }
 }
 
@@ -4656,6 +4704,8 @@ mod dynamic_caps {
             let e = crate::provider::Embedder::from_config(&cfg).unwrap().unwrap();
             index_collection(
                 &IndexPlan {
+                    provider_id: e.provider_id(),
+                    model_id: e.model_id(),
                     embed: Some(EmbedPass { embedder: &e, concurrency: 1, max_pending: 0 }),
                     ..plan
                 },
@@ -4859,9 +4909,10 @@ embed = true
             serde_json::json!(v_vec)
         ))
         .unwrap();
-        let _ = Engine::new(&cfg, idx.clone())
+        let mixed = Engine::new(&cfg, idx.clone())
             .search(&req("现金流", &["lex", "vec"], crate::switches::Mode::Hybrid))
             .unwrap();
+        assert!(mixed.routing.unwrap().alpha > 0.0, "{:?}", mixed.notes);
         assert_eq!(log.lock().unwrap().len(), 1, "one embed collection => exactly one query embedding");
         let _ = fs::remove_dir_all(&root);
     }
