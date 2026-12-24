@@ -11,27 +11,31 @@
 [![Rust](https://img.shields.io/badge/Rust-1.90%2B-58a6ff?style=flat-square&logo=rust)](Cargo.toml)
 [![MCP](https://img.shields.io/badge/MCP-stdio%20就绪-a371f7?style=flat-square)](#3-接入-ai-agentmcp)
 
-[English](README.md) · **简体中文** · [更新日志](CHANGELOG.md) · [架构与完整参考](docs/ARCHITECTURE.md)
+[English](README.md) · **简体中文** · [更新日志](CHANGELOG.md) · [自研路线](#自研路线) · [公版路线](#公版路线) · [架构与完整参考](docs/ARCHITECTURE.md)
 
 </div>
 
-把 `keen` 指向任意 `.md` 文件夹（Obsidian 笔记库、项目文档、导出聊天记录），命令行直接搜，AI Agent 通过 MCP 直接搜。
+**你得翻多少篇笔记，才能找到想核对的那几行原文？**
 
-- **只读笔记。** 每个集合一份 SQLite 索引，随时可重建。[v0.6.0 的 Linux x86-64 静态程序](https://github.com/bsbofmusic/keen/releases/tag/v0.6.0)解压后实测约 17 MB。
-- **默认离线。** 不用密钥就能搜关键词、短语和 YAML 元数据。接入兼容 OpenAI 的嵌入接口即可混合检索，还可选配兼容 Cohere 的重排接口。延迟和内存占用见[实测记录](docs/ARCHITECTURE.md#measured-numbers)。
-- **方便 Agent 调用。** 命令行输出 JSON，MCP 通过官方 Rust SDK（`rmcp`）走 `stdio`。
+比如，你只记得“回不来的钱”，笔记里写的却是“沉没成本”。搜原话可能一条都找不到。按意思搜，又可能翻出一堆催款记录。
 
-**从 v0.6.0 升到 v0.6.1**，保持原嵌入配置和默认 `window` 分块即可。下次 `keen index` 会跳过未改动的文档，原有向量全部复用。详见[更新日志](CHANGELOG.md#v061-2026-12-23)。
+`keen` 可以把两种找法合起来。先找用词相同或意思相近的段落，再挑出最切题的几条，带上文件路径和行号。你和 AI Agent 都能直接回到原文核对。
+
+只要是存放 `.md` 文件的目录就能搜，比如 Obsidian 笔记库、项目文档或导出的聊天记录。**默认离线**，不用密钥就能搜关键词、短语和 YAML 属性。按意思搜需要接入兼容 OpenAI 的嵌入服务，还可以选配兼容 Cohere 的重排服务。
+
+**从 v0.6.0 升到 v0.6.1**，沿用原来的嵌入配置和分块方式（`window` 或 `markdown`）即可。下次 `keen index` 会跳过未改动的文档，复用原有向量。详见[更新日志](CHANGELOG.md#v061-2026-12-23)。
 
 ## 设计信条
 
-`keen` 这门小钢炮，靠五条规矩保持轻巧。
+| 实际问题 | keen 的做法 |
+| :--- | :--- |
+| 哪份内容说了算？ | 以原始 Markdown 为准。keen 只读笔记，每个集合的 SQLite 索引都能重建。 |
+| 第一轮漏掉的答案，重排能找回来吗？ | 不能。先用关键词找原话，用向量找近义表达。只搜指定范围时，先过滤，再选最相关的段落。 |
+| 前十条都在重复同一段话怎么办？ | 去掉重复段落，让不同内容排上来。命令行和 MCP 先返回片段，需要时再按行号和字节上限读原文。 |
+| 笔记没变，为什么要再付一次嵌入费？ | 嵌入配置兼容、正文相同时复用向量。由你决定何时换模型或分块方式。 |
+| 搜一个文件夹，需要维护多少东西？ | 一个可执行文件就够。存储、解析、向量运算和协议交给公版库。上游补齐能力，就删掉对应的本地补丁。 |
 
-1. **极简极薄。** Linux、macOS 和 Windows 各用一个可执行文件，无需 Docker、守护进程或内置大模型。
-2. **公版造底盘。** 存储、解析、向量计算、HTTP/TLS 和 MCP 协议交给上游库。
-3. **用好 SQLite。** 把 FTS5 加权 BM25、KNN 前筛和轻量排序串起来，再按 Agent 的字节预算返回原文。
-4. **先做减法。** 上游补齐能力，就删掉本地补丁和重复实现。
-5. **保护存量向量。** 升级沿用兼容索引。换嵌入配置、换分块方式，由用户决定。
+Linux、macOS、Windows 都无需 Docker 或常驻服务。[v0.6.1 的 Linux x86-64 静态程序](https://github.com/bsbofmusic/keen/releases/tag/v0.6.1)解压后为 16.28 MiB。[查看耗时和内存实测](docs/ARCHITECTURE.md#measured-numbers)
 
 ## 快速上手（3 步跑通）
 
@@ -202,53 +206,86 @@ keen doctor --smoke-query "现金流"
 
 ## 一次查询怎样得到结果
 
-| 环节 | 检索规则 |
+v0.6.1 沿用原来的 **34 项机制、18 个开关**，改了筛选和打分的方式。用 `keen status` 查看本机启用了哪些功能。
+
+| 你想做什么 | keen 怎么处理 |
 | :--- | :--- |
-| 精确查找 | 省略模式时，`E0425`、`/mcp/keen` 和引号短语可跳过嵌入与重排。显式传 `--mode hybrid` 可绕过快路径。词法检索会对照原文核验裸写的 `a/b/c` 和 `C++`。裸写 `C++` 仍可召回向量结果，两路都要字面匹配时请加引号。 |
-| 词法与排除 | SQLite FTS5 加权 BM25 排序。引号查询每轮只排一次，按顺序逐条核验。词法、向量和邻近检索统一检查路径、标题、章节、正文和标签五个原始字段，`-path`、`-status`、`-source` 不会因系统生成的字段名误删结果。 |
-| 中日韩文本 | `Keen语义搜索` 未命中时可按 `Keen 语义搜索` 重试。无空格长句从首尾共取最多 32 个不同的二元组，先试少见的组合。 |
-| 元数据过滤 | 纯文档条件下，向量检索每篇只检查一次元数据，按命中路径展开切片再做 KNN。涉及 `heading`、`text` 或下推排除条件时仍逐块检查。 |
-| 相关性验证 | 默认开启词面校验。词法零命中时，余弦相似度太低就停止，否则最多取 16 条向量候选交给重排验证。跨语种、换说法也有机会命中，未验证通过的结果会被拦下。`keen miss` 可区分原因。 |
-| 重排 | 预算允许时优先保留每个集合的第一名。从 SQLite 取标题、章节和正文，拼好后相同的输入只打一次分。只有第一名有直接词法证据，`margin_bypass` 才能按分差跳过重排。`--rerank on` 可绕过这项规则。 |
-| 排序 | RRF 合并候选，按初始位置和词法证据调整重排权重。重排分极低时取消加分，业务日期加分放在重排后。重排成功后只返回已评分候选。 |
-| 多样性 | 启用 MMR 时先按 `text_hash` 去掉完全相同的正文。按 `seq` 判断相邻切片，应用单篇配额后，MMR 用字符三元组的 Jaccard 相似度比较正文。AutoCut 在分数陡降处截尾。`--files` 保留正文相同的不同文件。 |
+| 精确搜 `C++` | 关键词检索会回到原文核对符号。连语义结果也要包含这个写法，就搜 `"C++"`。省略模式时，`E0425`、`/mcp/keen` 和引号短语可以跳过模型调用，`--mode hybrid` 会关闭这条捷径。 |
+| 排除某个词 | `-path` 会检查路径、标题、章节、正文和标签。系统自己加的 `path` 字样不算。`-status`、`-source` 同理。 |
+| 中英文连着搜 | `Keen语义搜索` 没找到时，会拆成 `Keen 语义搜索` 再试。中日韩长句会从两头取最多 32 组不同的相邻字，先试少见的组合。 |
+| 只搜符合条件的笔记 | 按文档属性筛选时，每篇只查一次。按章节、正文筛选或提前排除词语时，仍逐段查。[一次实测](docs/ARCHITECTURE.md#measured-numbers)中，带过滤的向量检索耗时中位数从 1,618 ms 降到 201 ms，前 80 条的顺序和距离都没变。 |
+| 换个说法搜 | 搜“回不来的钱”，也可能找到“沉没成本”。默认情况下，关键词没命中且语义足够接近时，keen 可以多调用一次已配置的重排模型，复核最多 16 条。没通过的结果不会显示。 |
+| 同时搜几个库 | 名额够时，每个库的第一名都能参加重排。模型一起看标题、章节和正文，相同输入只打一次分。重排成功后只返回打过分的结果。 |
+| 指定重排 | 只有第一名直接命中关键词，`margin_bypass` 才能因分差大而跳过重排。加 `--rerank on`，分差再大也会请求重排。 |
+| 少看重复内容 | 返回多个片段且启用 MMR（`mmr_lambda < 1`）时，先去掉相同正文，再降低相似段落的排名。相邻片段按分块序号判断。AutoCut 在分数陡降处截尾。想保留内容相同的不同文件，用 `--files`。 |
 
-## 公版底盘与未来科技树
+<details>
+<summary>重排模型在总分里占多少？</summary>
 
-所有基础层由上游稳定 crate 承载，每周通过 Dependabot 自动跟踪：
+v0.6.0 固定给重排模型 60% 权重。v0.6.1 借鉴 [QMD](https://github.com/tobi/qmd) 的做法，按初始名次和关键词命中情况调整。重排成功后，从上往下取第一条符合的规则。
+
+| 情况 | 原始检索分 | 模型分 | 结果 |
+| :--- | ---: | ---: | :--- |
+| 关键词零命中，只靠语义复核 | 0% | 100% | 最高分不到 0.55，整批不返回。否则只保留至少 0.35 分的结果，不加分。 |
+| 缺少直接关键词命中，或模型分低于 0.20 | 25% | 75% | 模型分低于 0.20 时，时间、词距和反向链接都不再加分。 |
+| 直接命中，初排第 1 至 3 名 | 75% | 25% | 精确命中的笔记更容易保住靠前位置。 |
+| 直接命中，初排第 4 至 10 名 | 60% | 40% | 兼顾原始排序和段落内容。 |
+| 直接命中，初排第 11 名及以后 | 40% | 60% | 给排名靠后的相关段落更多上升机会。 |
+
+运行 `keen search --query "现金流" --explain`，在每条结果的 `score_breakdown` 里看 `rerank_applied`。只有值为 `true` 时才会显示 `rerank_weight`。[完整打分规则](docs/ARCHITECTURE.md#fusion-reranking-and-verification)
+
+</details>
+
+## 现用组件与未来路线
+
+v0.6.1 用到的主要组件见下表。Dependabot 每周检查 Cargo 依赖和 GitHub Actions。[直接依赖版本表](docs/ARCHITECTURE.md#upstream-dependencies)
 
 | 底层模块 | 公版 Crate | 职责 |
 | :--- | :--- | :--- |
 | 命令行与扫盘 | `clap` · `ignore` | 参数校验与兼容 `.gitignore` 的并发扫盘 |
 | YAML 与 Markdown | `serde-saphyr 3.1` · `pulldown-cmark` · `text-splitter` | 文件头解析、识别代码围栏、可选结构分块 |
 | 存储、全文与向量 | `rusqlite 0.44` · SQLite FTS5 · `sqlite-vec 0.1.9` | 每个集合一份索引、加权 BM25 与 KNN 前筛 |
-| MCP 与网络 | `rmcp 3.17` · `tokio 1.55` · `ureq` · `rustls` | 官方 MCP `stdio` 服务与同步 HTTP/TLS |
+| MCP 与网络 | `rmcp 3.17` · `tokio 1.55` · `ureq` | 官方 MCP `stdio` 服务与同步 HTTP，`ureq` 通过 `rustls` 提供 TLS。 |
 
-### 1. 跟踪上游与本地代码退役条件
+### 自研路线
 
-`sqlite-vec` 锁定 `=0.1.9`。`0.1.10-alpha.4` 的合并源码包缺少编译时引用的 C 源文件（[#387](https://github.com/asg017/sqlite-vec/issues/387)）。升级前先用稳定版验证存量索引和五个发行目标。
+**先看用户得翻几条结果才能找到原文。** 如果原来排第八的正确答案现在排第一，这次改动就省了七次查看。库里没有答案时，还要看会不会把无关笔记推上来。下面是候选方案，已上线的功能见[更新日志](CHANGELOG.md#v061-2026-12-23)。
 
-| 跟踪项 | 何时采用或退役本地代码 |
-| :--- | :--- |
-| 精确向量扫描 | 实测 x86 AVX2 int8 [#379](https://github.com/asg017/sqlite-vec/pull/379)、ARM NEON int8 [#377](https://github.com/asg017/sqlite-vec/pull/377)、跳过筛空的块 [#330](https://github.com/asg017/sqlite-vec/pull/330)、堆选优 [#378](https://github.com/asg017/sqlite-vec/pull/378) 和运行时 CPU 分派 [#307](https://github.com/asg017/sqlite-vec/pull/307)。核验 float32 余弦与归一化的 f64 累加精度 [#376](https://github.com/asg017/sqlite-vec/pull/376)。 |
-| 近似检索 | 沿用精确 KNN。等 DiskANN [#348](https://github.com/asg017/sqlite-vec/pull/348) 和 IVF [#350](https://github.com/asg017/sqlite-vec/pull/350) 修复忽略 `rowid IN` 的问题，且距离约束通过验证 [#308](https://github.com/asg017/sqlite-vec/issues/308) / [#316](https://github.com/asg017/sqlite-vec/pull/316)，再比较召回、延迟与迁移成本。 |
-| Linux musl | 两个 musl 目标都能脱离 BSD 类型别名编译后，删掉 `scripts/musl-compat.h` 和强制引入参数（[#314](https://github.com/asg017/sqlite-vec/issues/314)）。 |
-| Markdown 与中日韩分词 | [text-splitter#1434](https://github.com/benbrandt/text-splitter/issues/1434) 跟踪内联 `data:image` 的 base64 折叠与偏移保持。默认继续用 `window`。词典分词的收益能抵消体积和 FTS 重建成本时再评估。 |
-| 构建与诊断 | 等项目采用的 `cargo-dist` 默认生成 `actions/checkout@v7` 后，删除 `actions/checkout = "v7"` 覆盖（[#2508](https://github.com/axodotdev/cargo-dist/pull/2508)）。最低 Rust 版本升至 1.91 后，用 [`str::floor_char_boundary`](https://doc.rust-lang.org/std/primitive.str.html#method.floor_char_boundary) 替换 `diaglog::floor_char_slice`。 |
+| 想改什么 | 现在怎么选 | 为什么 |
+| :--- | :--- | :--- |
+| 用同一批问题比较新旧版本 | 优先做评测 | 先标出应该找到的笔记，再看第一条正确答案排第几、前十条有几条有用。也要测库里答不了的问题。 |
+| 沿 `[[wikilink]]` 多找一层 | 先做小实验 | 有时搜到的是会议纪要，答案却在它引用的决策记录里。先只跟一层链接，看能多找回多少答案、会慢多少。 |
+| 自动补同义词 | 先用 `--lex` 和同义词组 | 搜俗称可能漏掉正式名称。等这类漏检多了，再测自动补词能找回多少笔记、带来多少无关结果。 |
+| 把几篇笔记放在一起重排 | 等接口稳定，按需开启 | 有些问题得合看两篇才有答案。先测能否找齐证据，再算多花的时间和模型调用费。 |
+| 把路径和标题写进向量 | 等下次主动换模型 | 只看“适用范围”很难知道它讲的是哪份合同。加标题可能有用，但得重算向量，等本来就要重算时再试。 |
+| 用 [NumKong（原 SimSIMD）](https://github.com/ashvardanian/NumKong) 自建扫描器 | 暂缓 | 算距离可能更快，但读数据、做过滤、选前 K 名都要自己维护。先看公版能快多少。 |
+| 用二进制向量粗筛 | 暂缓 | 1,024 维按每维 1 位只占 128 字节，但第一轮漏掉的答案，精排也找不回来。还得多维护一份索引。 |
 
-### 2. 演进路线
+### 公版路线
 
-下面是候选方向。
+**算得更快，得先保证找对范围。** 假设只搜已发布的笔记，全库前十恰好都是草稿。先取十条再删草稿，结果就是空的。先排除草稿，原来排第十一的正式稿就能排第一。这也是 `keen` 目前保留 [sqlite-vec 0.1.9](https://github.com/asg017/sqlite-vec/releases/tag/v0.1.9) 精确检索的原因。
 
-- 用真实查询和预期笔记路径建立评测集，以 nDCG、MRR 检验排序变化。
-- 用 SQLite 试验沿 `[[wikilink]]` 多走一步，验证能否改善召回。
-- 等下次更换模型、确实需要重嵌时，再评估给**嵌入文本**加路径和标题。
-- 等接口稳定且误拦率可接受后，再评估为跨笔记问题选配推理型重排。
-- 扩词继续交给调用方的 `--lex`。如果命令行直搜经常置信度过低，再评估本地扩词。
+| 公版方案 | 现在怎么选 | 能省什么，还差什么 |
+| :--- | :--- | :--- |
+| `sqlite-vec` 新版 | 继续用 `0.1.9` | `0.1.10-alpha.4` 的源码包缺文件 [#387](https://github.com/asg017/sqlite-vec/issues/387)。等稳定版能在五个平台构建、搜旧库再升。 |
+| int8 并行计算 | 跟踪 AVX2 [#379](https://github.com/asg017/sqlite-vec/pull/379) 和 NEON [#377](https://github.com/asg017/sqlite-vec/pull/377) | 让 x86 和 ARM 一次算多维距离。还要能识别旧 CPU，自动换回通用算法 [#307](https://github.com/asg017/sqlite-vec/pull/307)。 |
+| 跳过整块无关数据 | 跟踪 [#330](https://github.com/asg017/sqlite-vec/pull/330) | 一整块数据都不符合条件，就连这块的向量也不用读。只搜一小部分笔记时最值得测。 |
+| 更快选出前 K 名 | 跟踪 [#378](https://github.com/asg017/sqlite-vec/pull/378) | 用堆保留目前最好的 K 条，省去反复扫描。分数相同时要保持原来的顺序。 |
+| 提高 float32 计算精度 | 跟踪 [#376](https://github.com/asg017/sqlite-vec/pull/376) | 用 f64 累加，减少数值极大或极小时算错距离、排错顺序的风险。 |
+| DiskANN [#348](https://github.com/asg017/sqlite-vec/pull/348) 和 IVF [#350](https://github.com/asg017/sqlite-vec/pull/350) | 等过滤修好 | 大库可以少扫很多向量，但部分版本会忽略 `rowid IN`。等行过滤和距离限制 [#308](https://github.com/asg017/sqlite-vec/issues/308)、[#316](https://github.com/asg017/sqlite-vec/pull/316) 都修好，再测快多少、漏多少。 |
+| [sqlite-vector](https://github.com/sqliteai/sqlite-vector/tree/1.2.0) | 备选，尚未接入 | 它能把向量存得更小，但读写方式和 `vec0` 不同。先拿旧库副本试迁移，再比速度和漏检率。 |
+| [Lindera 词典分词](https://github.com/lindera/lindera-sqlite) | 继续逐字检索 | 分词可能改善中日韩复合词检索，但要额外下载词典、重建全文索引。先用短词、专名和混写查询比较准确率。 |
 
-### 3. 小钢炮自己做什么
+### 哪些本地代码可以退役
 
-把 Markdown 排序、原文核验、字节预算和诊断留在一起。只改行号时复用向量，`links` 为空时跳过逐条入度查询，检索结束后按集合加锁刷新索引。
+| 可以删什么 | 等谁补上 | 什么时候删 |
+| :--- | :--- | :--- |
+| `scripts/musl-compat.h` 和强制引入参数 | sqlite-vec [#314](https://github.com/asg017/sqlite-vec/issues/314) | 去掉补丁后，Linux x86-64 和 ARM64 的 musl 静态包都能编译、运行。 |
+| 结构分块前折叠内联图片的代码 | [text-splitter #1434](https://github.com/benbrandt/text-splitter/issues/1434) | 上游能跳过 `data:image`，原文行号、分块边界和 `text_hash` 都不变。默认 `window` 仍保留这项处理。 |
+| 指定 `actions/checkout` 版本的配置 | [cargo-dist #2508](https://github.com/axodotdev/cargo-dist/pull/2508) 已合并 | 项目用的生成器默认输出 v7，五端打包和安装都跑通。 |
+| 截断日志用的 `diaglog::floor_char_slice` | Rust 1.91 的 [`str::floor_char_boundary`](https://doc.rust-lang.org/std/primitive.str.html#method.floor_char_boundary) | 最低 Rust 版本升到 1.91，按字节截断时中文和表情仍然完整。 |
+
+[怎样比较新旧方案的准确率、耗时和索引成本](docs/ARCHITECTURE.md#upgrade-and-retirement-criteria)
 
 ## 更新日志与许可
 

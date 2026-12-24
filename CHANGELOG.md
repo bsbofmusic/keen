@@ -2,24 +2,37 @@
 
 All notable changes to `keen` are documented here, ordered from newest to oldest.
 
+Future work · [Keen roadmap](README.md#keen-roadmap) · [Upstream candidates](README.md#upstream-candidates) · [Code we can retire](README.md#when-to-remove-local-code)
+
 ## [v0.6.1](https://github.com/bsbofmusic/keen/releases/tag/v0.6.1) (2026-12-23)
 
-**Upgrading from v0.6.0.** Keep the same embedding profile and default `window` chunking to reuse 100% of your existing index and vectors. `FORMAT_REV`, `profile_hash`, `text_hash` and `chunk_id` are unchanged. The next incremental `keen index` skips unchanged documents. The upgrade requires no re-embedding.
+**Upgrading from v0.6.0.** Keep your embedding profile and current chunking strategy (`window` or `markdown`). The next `keen index` skips unchanged notes and reuses their vectors. No re-embedding is required. `FORMAT_REV`, `profile_hash`, `text_hash` and `chunk_id` are unchanged.
 
 ### Search, ranking, and filtering
 
-- A successful rerank keeps judged candidates ahead of the unjudged tail. Search never fills vacancies from that tail. Each collection gets its top hit into the pool as space allows. QMD-style position-aware blending protects direct matches near the top. A very low rerank score carries more weight and cancels bonuses. Business-date recency now applies after reranking.
-- A cross-language query or paraphrase with no lexical hits can pass a rerank check on up to 16 vector candidates. Low cosine still stops the query early. With default grounding, unverified results stay hidden. `keen miss` distinguishes low cosine from missing lexical support and failed verification.
-- `--rerank on` overrides `margin_bypass`. Automatic bypass requires direct lexical evidence for the leading hit. `full_blood = true` respects explicit `false` values for `query_cache_enabled` and `off_topic_lexical_grounding`, just as it does for `auto_sync`.
-- Reranking reads the title, section and passage from SQLite without reopening Markdown files. It folds long inline base64 images and sends identical rendered inputs once per request. The new `[reranker]` key `instruct` defaults to a retrieval instruction for model names containing `qwen3` and is omitted for other models. Set `instruct = ""` to disable it.
-- With diversity enabled, `chunks.text_hash` removes exact copies. MMR compares character trigrams by Jaccard similarity in place of a same-file penalty. It loads missing passages only after adjacency and per-file limits have narrowed the pool.
-- Document-only vector filters use `docs` and `idx_chunks_path` to evaluate JSON once per document without a schema change. On a 157,933-chunk reference collection, median filtered KNN time fell from 1,618 to 201 ms (about 8× faster). Four alternating runs with the same query vector returned identical top-80 row IDs and distances in order.
-- Lexical, vector and proximity searches check exclusions against the same five original fields. Generated labels alone no longer trigger `-path`, `-status` or `-source`. The strict exact shortcut recognizes routes such as `/mcp/keen`. Lexical search verifies bare tokens such as `C++` and `a/b/c` against the original fields.
-- Long CJK queries sample up to 32 distinct bigrams from both ends. Mixed queries such as `Keen语义搜索` retry at script boundaries. Quoted lookups stream one ranked FTS query per pass, avoiding repeated sorts for pagination. Collections with empty `links` skip per-hit in-degree lookups.
+A reranker can only score passages that reach it. v0.6.1 gives paraphrases and smaller collections a chance to reach that step, then keeps duplicates from crowding out other results. `keen status` still lists 34 mechanisms and 18 switches.
+
+| Search feature | v0.6.0 | v0.6.1 |
+| --- | --- | --- |
+| Paraphrases and translations | A keyword miss could hide a good semantic match. | By default, weak vector matches still stop early. A configured reranker can check up to 16 stronger matches in one extra call. `keen miss` explains why a search came up empty. |
+| Several collections | One large collection could fill every rerank slot. | Give each collection’s top hit a slot as space allows, then fill by relevance. |
+| Rerank weights | The model always had 60% of the score. | QMD-style weighting protects strong keyword matches near the top. Scores below 0.20 carry more weight and lose all bonuses. Recency applies after reranking. `--explain` shows `rerank_weight` for scored hits. |
+| Final results | Unscored hits could outrank scored hits. | After a successful rerank, return only scored hits, even if that leaves fewer than requested. |
+| `margin_bypass` | A wide lead could skip an explicit rerank request. | The leader must match the query terms directly to skip reranking on a wide lead. `--rerank on` overrides this shortcut. |
+| What the model sees | Passage text alone. | Send title, section and passage from SQLite. Fold long inline base64 images and send identical inputs once. `[reranker].instruct` defaults to a retrieval instruction for `qwen3` models only. Set `instruct = ""` to omit it. |
+| Duplicate passages | MMR penalized a second hit from the same file. | With diversity active, `text_hash` removes copies across files. MMR compares character trigrams by Jaccard similarity after adjacency and per-file limits. `--files` keeps distinct files. |
+| Document filters | The same metadata could be checked for every chunk. | Check it once per document using `docs` and `idx_chunks_path`. Heading, body and pushed-down exclusion filters still run per chunk. |
+| Symbols and exclusions | Search could lose symbols or exclude a note because of a generated label. | Check `C++` and `a/b/c` against the original fields. The exact shortcut recognizes `/mcp/keen`. All three search paths check exclusions such as `-path`, `-status` and `-source` against the same five original fields. |
+| Long and mixed CJK queries | Terms near the end could be lost. Mixed scripts could miss without spaces. | Sample up to 32 distinct character pairs from both ends. Retry `Keen语义搜索` as `Keen 语义搜索`. |
+
+**Filtered KNN benchmark.** One metadata filter selected 9,122 of 157,933 chunks. Across four alternating runs with the same query vector, median time for this step fell from 1,618 to 201 ms (about 8×). All 80 row IDs and distances matched in order each time.
+
+- `full_blood = true` respects explicit `false` values for `query_cache_enabled` and `off_topic_lexical_grounding`, just as it does for `auto_sync`.
+- Quoted lookups stream one ranked FTS query per pass, avoiding repeated sorts for pagination. Collections with empty `links` skip per-hit in-degree lookups.
 
 ### Chunking, reading, and diagnostics
 
-- New and refreshed chunks report the last content line in `line_end` without changing `chunk.text` or `text_hash`. `dedup_adjacent` uses chunk `seq` so a long single line can yield several nonadjacent hits.
+- New and refreshed chunks report the last content line in `line_end` without changing `chunk.text` or `text_hash`. Unchanged documents keep their stored line ranges. `dedup_adjacent` uses chunk `seq` so a long single line can yield several nonadjacent hits.
 - If one source line exceeds `get --max-bytes`, the hint gives the required budget and suggests `keen get --ids <chunk_id>`. Reducing `--max-lines` cannot split a line.
 - `keen doctor` scans up to 1 MiB across the active and rotated diagnostic logs for 24-hour counts, including slow searches. `counts_24h_truncated` still flags partial coverage. Every append uses non-blocking `try_lock` to keep both logs within 2 MiB combined under concurrent writes.
 
