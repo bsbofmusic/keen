@@ -603,8 +603,12 @@ impl Collection {
     /// sitting directly in a directory whose name equals the prefix
     /// (`api` next to `api/`) is not "inside" it and does not match.
     pub fn describe_path(&self, rel_path: &str) -> Option<(Option<String>, &str)> {
+        #[cfg(windows)]
         let unified = rel_path.replace('\\', "/");
+        #[cfg(windows)]
         let mut rel = unified.as_str();
+        #[cfg(not(windows))]
+        let mut rel = rel_path;
         if let Some(rest) = rel.strip_prefix("./") {
             rel = rest;
         }
@@ -1240,15 +1244,26 @@ mrl_dimensions = 512
         );
     }
 
-    /// Backslash-separated paths (filesystem input) and slash-padded or
-    /// backslash-padded config keys must normalize to the same directory.
+    #[cfg(unix)]
     #[test]
-    fn separators_are_normalized_on_both_sides() {
-        let c = described_collection();
+    fn literal_backslashes_do_not_select_a_directory_description() {
         assert_eq!(
-            c.describe_path(r"policy\2026\a.md"),
+            described_collection().describe_path(r"api\note.md"),
+            Some((None, "Personal knowledge base"))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_paths_match_slash_separated_descriptions() {
+        assert_eq!(
+            described_collection().describe_path(r"policy\2026\a.md"),
             Some((Some("policy/2026".into()), "This year's decision log"))
         );
+    }
+
+    #[test]
+    fn config_separators_and_leading_slashes_are_normalized() {
         let mut trailing = Collection {
             description: None,
             ..Collection::default()

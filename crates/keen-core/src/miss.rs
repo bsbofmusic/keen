@@ -9,7 +9,7 @@ use crate::filter::{self, CompiledFilter};
 use crate::model::Hit;
 use crate::query::Operators;
 use crate::schema;
-use crate::search::{extract_tags_text, Engine, SearchRequest};
+use crate::search::{extract_tags, operator_fields, Engine, SearchRequest};
 use crate::tokenize::TokenizeOptions;
 use anyhow::{Context, Result};
 use rusqlite::types::Value;
@@ -335,8 +335,8 @@ pub(crate) fn matching_exclusion(
         |r| Ok([r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?]),
     ).optional()?;
     let Some([path, title, heading, text, meta_json]) = fields else { return Ok(None) };
-    let tags = extract_tags_text(&meta_json);
-    let fields = [path.as_str(), &title, &heading, &text, &tags];
+    let tags = extract_tags(&meta_json);
+    let fields = operator_fields([&path, &title, &heading, &text], &tags);
     for term in &ops.excluded {
         let only = Operators { excluded: vec![term.clone()], ..Operators::default() };
         if !only.accepts_fields(&fields, tok_opts) {

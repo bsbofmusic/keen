@@ -491,6 +491,39 @@ fn every_tool_rejects_unknown_arguments_with_a_structured_error() {
 }
 
 #[test]
+fn empty_collections_never_expand_to_default_reads_or_model_calls() {
+    use keen_core::{schema, vector};
+    let endpoint = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    endpoint.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", endpoint.local_addr().unwrap());
+    let env = Env::with_search(&format!(
+        "auto_sync = false\n[reranker]\nbase_url = '{url}'\nmodel = 'rank'\ntimeout_secs = 1"
+    ));
+    let provider = format!(
+        "kind = 'openai-compatible'\nbase_url = '{url}'\nmodel = 'embed'\nnative_dims = 8\nquery_timeout_secs = 1"
+    );
+    let cfg = std::fs::read_to_string(&env.config).unwrap();
+    std::fs::write(&env.config, cfg.replace("kind = \"none\"", &provider)).unwrap();
+    // A compatible vector makes the default collection eligible for query embedding.
+    let db = schema::open_rw(&env.index_dir.join("collections/wiki.sqlite"), 8, "int8").unwrap();
+    let profile = schema::profile_hash("openai-compatible", "embed", 8, "int8");
+    schema::upsert_meta(&db, "profile_hash", &profile).unwrap();
+    vector::write_embeddings(&db, 8, "int8", &[(1, vec![1.0; 8])]).unwrap();
+    drop(db);
+
+    let mut c = Client::start(&env);
+    for (tool, args) in [
+        ("keen_search", json!({ "query": "zebra", "collections": [], "rerank": true })),
+        ("keen_search", json!({ "query": "zebra", "collection": " , ", "rerank": true })),
+        ("keen_get", json!({ "path": "stable.md", "collections": [] })),
+    ] {
+        let result = c.call(tool, args);
+        assert_eq!(endpoint.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(tool_error(&result), "invalid params: collections must name at least one collection");
+    }
+}
+
+#[test]
 fn invalid_arguments_are_tool_errors_not_empty_results() {
     let env = Env::new();
     let mut c = Client::start(&env);

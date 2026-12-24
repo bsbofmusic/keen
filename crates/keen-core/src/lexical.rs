@@ -116,19 +116,19 @@ const BREADCRUMB_RESERVED: &[&str] = &[
     "source_type",
 ];
 
-/// SQLite `GLOB` pattern matching any character that FTS5 `unicode61
-/// remove_diacritics 2` could fold into an ASCII letter or digit (Latin
-/// extended/diacritics, combining marks, presentation ligatures, and fullwidth
+/// SQLite `GLOB` pattern matching characters the index could fold into an
+/// ASCII letter or digit (Latin extended/diacritics, combining marks,
+/// the Kelvin sign, presentation ligatures, and fullwidth
 /// ASCII alphanumerics — deliberately excluding CJK ideographs and Chinese
 /// fullwidth punctuation such as `，` and `：`).
-const DIACRITIC_OR_FULLWIDTH_GLOB: &str = "*[\u{00AA}\u{00B2}-\u{00B5}\u{00B9}-\u{00BA}\u{00C0}-\u{036F}\u{1AB0}-\u{1EFF}\u{2C60}-\u{2C7F}\u{A720}-\u{A7FF}\u{FB00}-\u{FB4F}\u{FE20}-\u{FE2F}\u{FF10}-\u{FF19}\u{FF21}-\u{FF3A}\u{FF41}-\u{FF5A}]*";
+const DIACRITIC_OR_FULLWIDTH_GLOB: &str = "*[\u{00AA}\u{00B2}-\u{00B5}\u{00B9}-\u{00BA}\u{00C0}-\u{036F}\u{1AB0}-\u{1EFF}\u{212A}\u{2C60}-\u{2C7F}\u{A720}-\u{A7FF}\u{FB00}-\u{FB4F}\u{FE20}-\u{FE2F}\u{FF10}-\u{FF19}\u{FF21}-\u{FF3A}\u{FF41}-\u{FF5A}]*";
 
 /// Only push down FTS matches equivalent to [`crate::query::Operators::accepts_bare`]
 /// under the breadcrumb and diacritic guards. Other rows need original-field checks.
 #[derive(Debug, Default)]
 pub(crate) struct PushdownExclusions {
-    /// `(fts_phrase, raw_cjk, is_multi_char)`
-    cjk_phrases: Vec<(String, String, bool)>,
+    /// `(fts_phrase, raw_cjk)`
+    cjk_phrases: Vec<(String, String)>,
     /// `(fts_phrase, lowercase_ascii_word)`
     ascii_words: Vec<(String, String)>,
 }
@@ -148,7 +148,7 @@ pub(crate) fn pushdown_bare_exclusions(
     let mut out = PushdownExclusions::default();
     // FTS is always indexed with `identifier_split = true`; if the caller turned
     // it off for this query, leave all exclusions to field verification.
-    if !tok_opts.identifier_split {
+    if !tok_opts.identifier_split || excluded.is_empty() {
         return out;
     }
     let mut seen = std::collections::HashSet::new();
@@ -159,8 +159,7 @@ pub(crate) fn pushdown_bare_exclusions(
         if raw.chars().all(crate::tokenize::is_cjk_char) {
             let toks = crate::tokenize::index_text_with(raw, tok_opts);
             if !toks.is_empty() && seen.insert(toks.clone()) {
-                let is_multi = raw.chars().nth(1).is_some();
-                out.cjk_phrases.push((format!("\"{toks}\""), raw.clone(), is_multi));
+                out.cjk_phrases.push((format!("\"{toks}\""), raw.clone()));
             }
             continue;
         }
@@ -179,18 +178,6 @@ pub(crate) fn pushdown_bare_exclusions(
     out
 }
 
-/// Guard ensuring none of the five metadata fields injected into the FTS
-/// breadcrumb (`date`, `status`, `confidence`, `source_type`, `extra.type`)
-/// contains non-ASCII characters (so a CJK match cannot come from breadcrumbs).
-const META_BREADCRUMB_ASCII_SQL: &str = "json_valid(c2.meta_json) \
-    AND length(COALESCE(json_extract(c2.meta_json, '$.date'), '')) = octet_length(COALESCE(json_extract(c2.meta_json, '$.date'), '')) \
-    AND length(COALESCE(json_extract(c2.meta_json, '$.status'), '')) = octet_length(COALESCE(json_extract(c2.meta_json, '$.status'), '')) \
-    AND length(COALESCE(json_extract(c2.meta_json, '$.confidence'), '')) = octet_length(COALESCE(json_extract(c2.meta_json, '$.confidence'), '')) \
-    AND length(COALESCE(json_extract(c2.meta_json, '$.source_type'), '')) = octet_length(COALESCE(json_extract(c2.meta_json, '$.source_type'), '')) \
-    AND NOT EXISTS (SELECT 1 FROM json_each(c2.meta_json, '$.extra') e \
-        WHERE json_extract(e.value, '$[0]') = 'type' \
-          AND length(COALESCE(json_extract(e.value, '$[1]'), '')) != octet_length(COALESCE(json_extract(e.value, '$[1]'), '')))";
-
 impl PushdownExclusions {
     pub(crate) fn append_sql(&self, rowid: &str, clauses: &mut Vec<String>, args: &mut Vec<Value>) {
         // Each exclusion runs its guards inside a `c.id NOT IN (SELECT c2.id ...)`
@@ -198,34 +185,24 @@ impl PushdownExclusions {
         // SQLite resolves the FTS hit set first and probes `chunks` by primary key,
         // so `GLOB` / `json_extract` / `json_each` never scan non-matching rows
         // even on a 200k+ chunk collection.
-        for (fts_phrase, raw, is_multi) in &self.cjk_phrases {
+        for (fts_phrase, raw) in &self.cjk_phrases {
             args.push(Value::Text(fts_phrase.clone()));
             let p_fts = args.len();
-            if *is_multi {
-                args.push(Value::Text(raw.clone()));
-                let p_raw = args.len();
-                // Multi-char CJK could theoretically bridge the end of a
-                // CJK breadcrumb heading into the start of `chunks.text`.
-                // Confirm either a real substring in one of the indexed
-                // text columns or that heading+path are pure ASCII.
-                clauses.push(format!(
-                    "{rowid} NOT IN (SELECT c2.id FROM chunks c2 LEFT JOIN docs d2 ON d2.path = c2.path \
-                     WHERE c2.id IN (SELECT rowid FROM fts WHERE fts MATCH ?{p_fts}) \
-                     AND {META_BREADCRUMB_ASCII_SQL} \
-                     AND (INSTR(c2.text, ?{p_raw}) > 0 \
-                          OR INSTR(COALESCE(c2.heading, ''), ?{p_raw}) > 0 \
-                          OR INSTR(COALESCE(d2.title, ''), ?{p_raw}) > 0 \
-                          OR INSTR(c2.path, ?{p_raw}) > 0 \
-                          OR (length(COALESCE(c2.heading, '')) = octet_length(COALESCE(c2.heading, '')) \
-                              AND length(c2.path) = octet_length(c2.path))))"
-                ));
-            } else {
-                clauses.push(format!(
-                    "{rowid} NOT IN (SELECT c2.id FROM chunks c2 \
-                     WHERE c2.id IN (SELECT rowid FROM fts WHERE fts MATCH ?{p_fts}) \
-                     AND {META_BREADCRUMB_ASCII_SQL})"
-                ));
-            }
+            args.push(Value::Text(raw.clone()));
+            let p_raw = args.len();
+            // FTS includes breadcrumbs, joins tags and drops '-' and '_'.
+            // Only a raw hit within one original field proves exclusion.
+            clauses.push(format!(
+                "{rowid} NOT IN (SELECT c2.id FROM chunks c2 LEFT JOIN docs d2 ON d2.path = c2.path \
+                 WHERE c2.id IN (SELECT rowid FROM fts WHERE fts MATCH ?{p_fts}) \
+                 AND (INSTR(c2.text, ?{p_raw}) > 0 \
+                      OR INSTR(COALESCE(c2.heading, ''), ?{p_raw}) > 0 \
+                      OR INSTR(COALESCE(d2.title, ''), ?{p_raw}) > 0 \
+                      OR INSTR(c2.path, ?{p_raw}) > 0 \
+                      OR (json_valid(c2.meta_json) AND json_type(c2.meta_json, '$.tags') = 'array' \
+                          AND EXISTS (SELECT 1 FROM json_each(c2.meta_json, '$.tags') t \
+                                      WHERE t.type = 'text' AND INSTR(t.value, ?{p_raw}) > 0))))"
+            ));
         }
         if !self.ascii_words.is_empty() {
             args.push(Value::Text(DIACRITIC_OR_FULLWIDTH_GLOB.to_string()));
@@ -244,11 +221,14 @@ impl PushdownExclusions {
                 let p_fts = args.len();
                 args.push(Value::Text(lower.clone()));
                 let p_low = args.len();
+                // Leave irregular tag shapes to extract_tags, which ignores non-strings.
                 let fields = "lower(c2.path || ' ' || coalesce(d2.title, '') || ' ' || coalesce(c2.heading, '') || ' ' || c2.text || ' ' || coalesce(json_extract(c2.meta_json, '$.tags'), ''))";
                 clauses.push(format!(
                     "{rowid} NOT IN (SELECT c2.id FROM chunks c2 LEFT JOIN docs d2 ON d2.path = c2.path \
                      WHERE c2.id IN (SELECT rowid FROM fts WHERE fts MATCH ?{p_fts}) \
-                     AND {META_BREADCRUMB_ASCII_SQL} \
+                     AND json_valid(c2.meta_json) \
+                     AND COALESCE(json_type(c2.meta_json, '$.tags'), 'array') = 'array' \
+                     AND NOT EXISTS (SELECT 1 FROM json_each(c2.meta_json, '$.tags') t WHERE t.type != 'text') \
                      AND INSTR(lower(COALESCE(json_extract(c2.meta_json, '$.date'), '')), ?{p_low}) = 0 \
                      AND INSTR(lower(COALESCE(json_extract(c2.meta_json, '$.status'), '')), ?{p_low}) = 0 \
                      AND INSTR(lower(COALESCE(json_extract(c2.meta_json, '$.confidence'), '')), ?{p_low}) = 0 \
@@ -623,8 +603,8 @@ fn run_quoted_match(
         // would wrap it into a huge span.
         let line_start: u32 = raw_row.get(6)?;
         let line_end: u32 = raw_row.get(7)?;
-        let tags = crate::search::extract_tags_text(&meta);
-        let original: [&str; 5] = [&path, &title, &heading, &text, &tags];
+        let tags = crate::search::extract_tags(&meta);
+        let original = crate::search::operator_fields([&path, &title, &heading, &text], &tags);
         if !quoted.accepts_fields(&original) || !q.ops.accepts_bare(&original, opts) {
             continue;
         }
@@ -1525,6 +1505,12 @@ mod selective_bigram_tests {
 
     #[test]
     fn bare_and_quoted_exclusions_ignore_index_only_breadcrumbs() {
+        // The index lowercases the Kelvin sign to 'k', while SQLite lower() leaves it intact.
+        let conn = conn_with(&["status=Key token"]);
+        conn.execute("UPDATE chunks SET text = 'token', meta_json = ?1", [r#"{"status":"Key"}"#]).unwrap();
+        let ops = crate::query::Operators::parse("token -key").unwrap();
+        assert_eq!(search_ops(&conn, &LexQuery::new(&ops, 10)).unwrap().0.len(), 1);
+
         let conn = conn_with(&["[path] [src] status=draft 沉没成本 café", "沉没成本 path status draft cafe"]);
         conn.execute("UPDATE chunks SET text = '沉没成本 café', meta_json = ?1 WHERE id = 1", [r#"{"status":"draft"}"#]).unwrap();
         for ex in ["-path", "-status", "-draft", r#"-"path""#, "-cafe"] {

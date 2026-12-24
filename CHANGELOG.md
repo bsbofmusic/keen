@@ -4,6 +4,15 @@ All notable changes to `keen` are documented here, ordered from newest to oldest
 
 Future work · [Keen roadmap](README.md#keen-roadmap) · [Upstream candidates](README.md#upstream-candidates) · [Code we can retire](README.md#when-to-remove-local-code)
 
+## [v0.6.4](https://github.com/bsbofmusic/keen/releases/tag/v0.6.4) (2026-12-24)
+
+**Upgrading from v0.6.2 or v0.6.3.** Keep the same embedding profile and chunking strategy to reuse existing indexes and vectors. This release supersedes v0.6.3.
+
+- Linux filenames keep literal `\` characters. For affected collections, run `keen index --collection <name>` once after upgrading. A targeted `--path` refresh leaves stale `/` entries behind. `index_paths` reuses the `ignore` matcher within each batch.
+- With `latest_release_only = true`, indexed older files still on disk stay searchable until unreadable files in the newest release are fixed or removed.
+- `init --force` refuses an existing index before staging a config. Choose a new `--name` or switch `--index-dir` with a separate `--config`. If sharing the config, keep using the paths now included in `next`.
+- CLI and MCP reject explicitly empty collection selections before searching or calling models. Quoted phrases cannot span separate tags.
+
 ## [v0.6.3](https://github.com/bsbofmusic/keen/releases/tag/v0.6.3) (2026-12-24)
 
 **Upgrade from v0.6.2.** Keep the same embedding profile and chunking strategy. Search immediately using your existing indexes and vectors. Restart any long-running MCP process to load the new binary. The Docker build defaults to `v0.6.3`. External dependencies and configuration keys are unchanged.

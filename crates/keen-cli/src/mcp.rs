@@ -353,7 +353,8 @@ fn uint<'de, D: Deserializer<'de>>(d: D) -> Result<Option<usize>, D::Error> {
 }
 
 /// Merge `collections` and `collection` into one ordered, de-duplicated list.
-fn collection_names(given: [Option<Collections>; 2]) -> Vec<String> {
+fn collection_names(given: [Option<Collections>; 2]) -> Result<Vec<String>> {
+    let explicit = given.iter().any(Option::is_some);
     let mut out: Vec<String> = Vec::new();
     for part in given.into_iter().flatten().flat_map(|c| match c {
         Collections::Many(v) => v,
@@ -365,7 +366,10 @@ fn collection_names(given: [Option<Collections>; 2]) -> Vec<String> {
             }
         }
     }
-    out
+    if explicit && out.is_empty() {
+        return Err(bad("collections must name at least one collection"));
+    }
+    Ok(out)
 }
 
 fn search(cfg: &Config, index_dir: &Path, config_path: &Path, a: SearchArgs) -> Result<Value> {
@@ -392,7 +396,7 @@ fn search(cfg: &Config, index_dir: &Path, config_path: &Path, a: SearchArgs) -> 
     let engine = Engine::with_config_path(cfg, index_dir.to_path_buf(), config_path.to_path_buf());
     let response = engine.search(&SearchRequest {
         query: &query,
-        collections: collection_names([a.collections, a.collection]),
+        collections: collection_names([a.collections, a.collection])?,
         limit,
         min_score,
         filter: a.filter,
@@ -413,7 +417,7 @@ fn get(cfg: &Config, index_dir: &Path, a: GetArgs) -> Result<Value> {
         a.ids.unwrap_or_default(), a.path.as_deref(), a.from_line, a.max_lines, a.max_bytes,
         "either ids or path is required",
     ).map_err(bad)?;
-    request.fetch(cfg, index_dir, &collection_names([a.collections, a.collection]))
+    request.fetch(cfg, index_dir, &collection_names([a.collections, a.collection])?)
 }
 
 /// Same payload as `keen status`: the CLI and the MCP tool are one report, so a
@@ -516,7 +520,7 @@ mod tests {
     fn collections_accept_both_spellings_and_both_shapes() {
         let names = |v: Value| -> Result<Vec<String>> {
             let a = parse::<GetArgs>(args(v))?;
-            Ok(collection_names([a.collections, a.collection]))
+            collection_names([a.collections, a.collection])
         };
         assert_eq!(names(json!({ "collections": ["wiki", "brain"] })).unwrap(), ["wiki", "brain"]);
         assert_eq!(names(json!({ "collections": "wiki, brain" })).unwrap(), ["wiki", "brain"]);
@@ -524,7 +528,9 @@ mod tests {
         assert_eq!(names(json!({ "collection": ["sessions"] })).unwrap(), ["sessions"]);
         assert_eq!(names(json!({ "collections": ["a", "b,a"], "collection": "c,b" })).unwrap(), ["a", "b", "c"]);
         assert!(names(json!({})).unwrap().is_empty());
-        assert!(names(json!({ "collections": null, "collection": "" })).unwrap().is_empty());
+        assert!(names(json!({ "collections": null, "collection": null })).unwrap().is_empty());
+        assert!(names(json!({ "collections": null, "collection": "" })).is_err());
+        assert!(names(json!({ "collections": [] })).is_err());
         // Any other shape is an error, never "every collection".
         for bad in [json!({ "collections": 3 }), json!({ "collections": ["wiki", 3] }), json!({ "collection": {} })] {
             let e = names(bad.clone()).unwrap_err().to_string();

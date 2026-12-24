@@ -123,7 +123,7 @@ struct InitArgs {
     /// Path to a 0600 API key file (optional; omit for local ollama/vLLM)
     #[arg(long, value_name = "FILE")]
     api_key_file: Option<PathBuf>,
-    /// Overwrite an existing config file
+    /// Overwrite an existing config file only if the target index does not exist
     #[arg(long)]
     force: bool,
     #[command(flatten)]
@@ -444,6 +444,15 @@ fn distinct(values: Vec<String>) -> Vec<String> {
     out
 }
 
+fn requested_collections(values: Vec<String>) -> Result<Vec<String>> {
+    let explicit = !values.is_empty();
+    let names = distinct(values);
+    if explicit && names.is_empty() {
+        bail!("--collection must name at least one collection");
+    }
+    Ok(names)
+}
+
 fn load_config(common: &Common) -> Result<(Config, PathBuf)> {
     let cfg = Config::load(&config_path_of(common))?;
     Ok((cfg, index_dir_of(common)))
@@ -502,11 +511,7 @@ fn run_index(
 
     // `all` is a keyword, not a collection name; keep it spelled the same way
     // on every verb even though `search` has no use for it.
-    let use_defaults = args.collections.is_empty();
-    let requested = distinct(args.collections);
-    if !use_defaults && requested.is_empty() {
-        bail!("--collection must name at least one collection");
-    }
+    let requested = requested_collections(args.collections)?;
     if !args.paths.is_empty() {
         if requested.is_empty() {
             bail!("--path requires an explicit single --collection <name>");
@@ -772,7 +777,7 @@ fn cmd_search(args: SearchArgs) -> Result<()> {
     let engine = Engine::with_config_path(&cfg, index_dir, config_path_of(&args.common));
     let resp = engine.search(&SearchRequest {
         query: &args.query,
-        collections: distinct(args.collections),
+        collections: requested_collections(args.collections)?,
         limit,
         min_score,
         filter: args.filter,
@@ -796,7 +801,7 @@ fn cmd_get(args: GetArgs) -> Result<()> {
         args.ids, args.path.as_deref(), args.from_line, args.max_lines, args.max_bytes,
         "either --ids or --path is required",
     )?;
-    let v = request.fetch(&cfg, &index_dir, &distinct(args.collections))?;
+    let v = request.fetch(&cfg, &index_dir, &requested_collections(args.collections)?)?;
     if args.max_bytes.is_some() {
         print_json_capped(&v);
     } else {
@@ -816,7 +821,7 @@ fn cmd_miss(args: MissArgs) -> Result<()> {
         &keen_core::miss::MissRequest {
             query: &args.query,
             target_path: &args.path,
-            collections: distinct(args.collections),
+            collections: requested_collections(args.collections)?,
             filter: args.filter,
         },
     )?;
@@ -911,18 +916,17 @@ fn cmd_init(args: InitArgs) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(e) => return Err(e).with_context(|| format!("stat {}", config_path.display())),
     };
-    let previous = if config_exists {
-        match Config::load(&config_path) {
-            Ok(cfg) => Some(cfg),
-            Err(_) if args.force => None,
-            Err(err) => return Err(err),
-        }
-    } else {
-        None
-    };
     // Index rows use vault-relative paths. Reuse requires a matching vault in
     // the current config. The collection lock also serializes competing inits.
     let db_exists = db.try_exists()?;
+    if db_exists && args.force {
+        bail!("collection `{collection}` already has an index. Before using --force, remove it, choose a new --name, or change both --index-dir and --config. If sharing the config, keep passing the new --index-dir");
+    }
+    let previous = if config_exists && !args.force {
+        Some(Config::load(&config_path)?)
+    } else {
+        None
+    };
     if db_exists {
         let indexed_root = previous.as_ref().and_then(|cfg| cfg.collection(&collection))
             .and_then(|c| std::fs::canonicalize(&c.path).ok());
@@ -933,13 +937,12 @@ fn cmd_init(args: InitArgs) -> Result<()> {
     let key_file = args.api_key_file.as_deref().map(|path| {
         path.to_str().context("API key file path is not valid UTF-8")
     }).transpose()?;
-    let (cfg, staged) = if config_exists && !args.force {
-        let cfg = previous.context("existing config could not be loaded")?;
+    let (cfg, staged) = if let Some(cfg) = previous {
         let configured = cfg.collection(&collection).with_context(|| {
             format!("{} has no collection `{collection}`; choose its --name or use --force to replace it", config_path.display())
         })?;
         if std::fs::canonicalize(&configured.path)? != abs_vault {
-            bail!("collection `{collection}` already points to {}; pass --force to replace the config", configured.path);
+            bail!("collection `{collection}` already points to {}. Use --force only with a fresh index", configured.path);
         }
         if let Some((base_url, model, dims)) = &hybrid {
             let p = &cfg.provider;
@@ -947,7 +950,7 @@ fn cmd_init(args: InitArgs) -> Result<()> {
             if p.kind != "openai-compatible" || p.base_url.trim_end_matches('/') != base_url.trim_end_matches('/')
                 || p.model != *model || p.native_dims != *dims || p.api_key_file.as_deref() != key_file
             {
-                bail!("the supplied provider differs from {}; pass --force to replace the config", config_path.display());
+                bail!("the supplied provider differs from {}. Use --force only with a fresh index", config_path.display());
             }
         }
         (cfg, None)
@@ -973,9 +976,21 @@ fn cmd_init(args: InitArgs) -> Result<()> {
     };
 
     let hybrid = cfg.vectors_enabled() && cfg.collection(&collection).is_some_and(|c| c.embed);
-    let mut next = vec![format!("keen search --collection {collection} --query \"...\""), "keen doctor".to_string()];
+    let mut paths = String::new();
+    for (flag, path) in [("--config", &args.common.config), ("--index-dir", &args.common.index_dir)] {
+        if let Some(path) = path {
+            let path = path.to_string_lossy().replace('\'', "'\\''");
+            let sep = if path.starts_with('-') { "=" } else { " " };
+            paths.push_str(&format!(" {flag}{sep}'{path}'"));
+        }
+    }
+    let sep = if collection.starts_with('-') { "=" } else { " " };
+    let mut next = vec![
+        format!("keen search --collection{sep}{collection} --query \"...\"{paths}"),
+        format!("keen doctor{paths}"),
+    ];
     if hybrid {
-        next.push(format!("keen index --collection {collection}"));
+        next.push(format!("keen index --collection{sep}{collection}{paths}"));
     }
     let output = json!({
         "config": config_path.to_string_lossy(),
@@ -984,7 +999,7 @@ fn cmd_init(args: InitArgs) -> Result<()> {
         "mode": if hybrid { "hybrid" } else { "offline" },
         "next": next,
     });
-    let mut fresh_db = if staged.is_some() && !db_exists {
+    let mut fresh_db = if staged.is_some() {
         Some(FreshInitIndex::new(&db)?)
     } else {
         None
