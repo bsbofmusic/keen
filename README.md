@@ -31,6 +31,8 @@ Point `keen` at a folder of `.md` files such as Obsidian notes, project docs or 
 | Diagnose a missing note | In one uncached test, `keen miss` made three embedding and three reranking requests and blamed the result limit. | In the same test, one request to each model showed the note scored 0.25 on rerank, below the 0.35 cutoff. |
 | Read two files with identical paragraphs | A paragraph rejected in one file could hide its copy in the other. | Only passages that pass filtering count toward duplicate checks and file limits. |
 
+After setting `enabled = false` under `[reranker]`, restart any running `keen mcp` process to reload the config. To skip reranking immediately for one search, pass `rerank: false`.
+
 If a v0.6.1 index lost a `sources` link from a note containing only YAML frontmatter, [repair just that source note](docs/ARCHITECTURE.md#repair-a-missing-backlink) with `keen index --collection notes --path a.md --force --no-embed`. Use the collection and path of the note containing `sources`. Avoid this on notes with a body because it clears their vectors. Fresh indexes keep these links.
 
 ## Design Creed

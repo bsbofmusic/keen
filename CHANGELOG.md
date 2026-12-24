@@ -34,6 +34,8 @@ In an uncached `keen miss` test, two vector-only candidates scored 0.90 and 0.25
 
 Indexing no longer maintains a redundant list of paths awaiting vectors. File access checks, failure handling and protection against incomplete scans still apply.
 
+`keen index --path` preserves spaces in filenames, so `--force` targets the intended note. If indexing stops after a document update or deletion, the next pass resolves pending backlinks even when no files have changed.
+
 The CLI and MCP share the search engine’s UTF-8 limits of 2,048 bytes per query and 512 bytes per hint. Both accept up to eight hints, counting repeats. Oversized input still gives a CLI error with exit 1 or an MCP tool error with `isError: true`.
 
 **Repair only a missing link from a frontmatter-only note.** If `a.md` contains only YAML with `sources: b` and the v0.6.1 index lost its link to `b.md`, rebuild the source `a.md` once. `links_rev` stays at `2`, so an unchanged note will otherwise be skipped. Replace `notes` and `a.md` with the collection and relative source path.

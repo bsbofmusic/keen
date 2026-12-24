@@ -31,6 +31,8 @@
 | 排查漏检 | 一次未命中缓存的测试中，`keen miss` 调了 3 次嵌入、3 次重排，还误报结果名额已满。 | 同一测试中，两种模型各调 1 次。没找到的那篇重排只得了 0.25 分，低于 0.35 分的门槛。 |
 | 两个文件都有相同的段落 | 一段话在第一个文件里被筛掉，第二个文件里的副本也可能跟着消失。 | 只有通过筛选的段落才参与去重、占用文件名额。 |
 
+在 `[reranker]` 下设好 `enabled = false` 后，重启正在运行的 `keen mcp` 进程才能读到新配置。想让当次搜索立即跳过重排，传 `rerank: false` 即可。
+
 如果一篇笔记只有 YAML 文件头，v0.6.1 的索引又丢了它的 `sources` 链接，就用 `keen index --collection notes --path a.md --force --no-embed` [单独修复这篇笔记](docs/ARCHITECTURE.md#repair-a-missing-backlink)。把 `notes` 和 `a.md` 换成写有 `sources` 的笔记所属集合和相对路径。别对有正文的笔记这样操作，否则会清掉它的向量。新建索引会保留这类链接。
 
 ## 设计信条

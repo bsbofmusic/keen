@@ -157,7 +157,7 @@ pub fn analyze(cfg: &Config, index_dir: &Path, req: &MissRequest<'_>) -> Result<
     if let Some((rank, score)) = t.locate(&result.hits) {
         t.dropped_at = None;
         t.push("final", true, Some(score), Some(rank), format!(
-            "Search returns the file at #{rank} of {} with score {}.", result.hits.len(), num(score)
+            "Search returns the file at #{rank} of {} with score {score:?}.", result.hits.len()
         ));
     } else if t.dropped_at.is_none() {
         t.drop_at("rrf_fusion", None, "Neither arm returned a chunk of this file.".into());
@@ -232,7 +232,7 @@ impl Trace {
             ("vector_candidates", "Vector", vector, any_vector),
         ] {
             let detail = match best {
-                Some((rank, score)) => format!("{arm} recalled the file at rank {rank} with score {}.", num(score)),
+                Some((rank, score)) => format!("{arm} recalled the file at rank {rank} with score {score:?}."),
                 None if any => format!("{arm} returned candidates, but none from this file."),
                 None if stage == "vector_candidates" && !vectors_enabled => "Vector search is off for this query.".into(),
                 None => format!("{arm} returned no candidates for this query."),
@@ -247,7 +247,7 @@ impl Trace {
     pub fn fused(&mut self, hits: &[Hit]) {
         if let Some((rank, score)) = self.locate(hits) {
             self.push("rrf_fusion", true, Some(score), Some(rank), format!(
-                "The file's best chunk ranked #{rank} of {} before reranking, with score {}.", hits.len(), num(score)
+                "The file's best chunk ranked #{rank} of {} before reranking, with score {score:?}.", hits.len()
             ));
         }
     }
@@ -258,7 +258,7 @@ impl Trace {
 
     pub fn ungrounded(&mut self, best: Option<f32>, floor: f32, rerank_enabled: bool) {
         let reason = match best {
-            Some(s) => format!("The top rerank score {} was below {floor}.", num(s)),
+            Some(s) => format!("The top rerank score {s:?} was below {floor:?}."),
             None if !rerank_enabled => "Reranking is off or unavailable. Enable a reranker to verify matches, \
                 or set off_topic_lexical_grounding=false in [search] to accept unverified matches \
                 at the risk of false positives.".into(),
@@ -280,12 +280,12 @@ impl Trace {
             let passed = score >= floor;
             let verdict = if passed { "clears" } else { "is below" };
             self.push("relevance_floor", passed, Some(score), Some(rank), format!(
-                "Its best eligible score {} {verdict} min_score {}.", num(score), num(floor)
+                "Its best eligible score {score:?} {verdict} min_score {floor:?}."
             ));
             if !passed { self.dropped_at = Some("relevance_floor"); }
         } else if let Some(score) = judged {
             self.drop_at("vector_verification", Some(score), format!(
-                "The vector-only batch passed, but this file's best rerank score {} was below {vector_floor}.", num(score)
+                "The vector-only batch passed, but this file's best rerank score {score:?} was below {vector_floor:?}."
             ));
         } else {
             self.drop_at("rerank_window", None,
@@ -318,16 +318,6 @@ impl Trace {
                 "AutoCut removed {dropped} hit(s) below the score cliff, including this file."
             ));
         }
-    }
-}
-
-/// A score for a sentence: three decimals, or scientific notation when that
-/// would print a nonzero score as `0.000` (BM25 on a tiny corpus).
-fn num(x: f32) -> String {
-    if x != 0.0 && x.abs() < 0.0005 {
-        format!("{x:.2e}")
-    } else {
-        format!("{x:.3}")
     }
 }
 
@@ -625,12 +615,24 @@ include_by_default = true
     }
 
     #[test]
+    fn verification_explains_the_unrounded_score_below_the_cutoff() {
+        let mut trace = Trace::new(&MissRequest {
+            query: QUERY, target_path: "a.md", collections: vec![], filter: None,
+        });
+        trace.scored(&[], 0.0, Some(0.3499), 0.35);
+        let report = trace.finish();
+        let detail = &stage(&report, "vector_verification").detail;
+        assert!(detail.contains("0.3499 was below 0.35"), "{detail}");
+    }
+
+    #[test]
     fn min_score_above_the_target_is_the_relevance_floor() {
         let (_root, idx, vault) = build("floor");
         let mut cfg = config(&vault, "");
-        cfg.search.min_score = 1.01;
+        cfg.search.min_score = 1.0001;
         let r = miss(&cfg, &idx, "a.md", None).unwrap();
         assert_eq!(r.dropped_at.as_deref(), Some("relevance_floor"), "{r:#?}");
+        assert!(stage(&r, "relevance_floor").detail.contains("1.0001"), "{r:#?}");
         assert!(!search_returns(&cfg, &idx, "a.md", None));
     }
 

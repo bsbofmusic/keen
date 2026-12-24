@@ -323,20 +323,19 @@ pub fn resolve_target_path(
     raw: &str,
     collection: &str,
 ) -> Result<(String, PathBuf)> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if raw.trim().is_empty() {
         anyhow::bail!("--path must not be blank");
     }
-    let rel_input = Path::new(trimmed);
+    let rel_input = Path::new(raw);
     if rel_input.is_absolute() {
         anyhow::bail!(
-            "path `{trimmed}` must be relative to collection `{collection}`, not absolute"
+            "path `{raw}` must be relative to collection `{collection}`, not absolute"
         );
     }
     for comp in rel_input.components() {
         if matches!(comp, Component::ParentDir | Component::RootDir | Component::Prefix(_)) {
             anyhow::bail!(
-                "path traversal is not allowed in `{trimmed}` (collection `{collection}`)"
+                "path traversal is not allowed in `{raw}` (collection `{collection}`)"
             );
         }
     }
@@ -345,16 +344,16 @@ pub fn resolve_target_path(
         .with_context(|| format!("collection `{collection}` root {}", vault_root.display()))?;
     let candidate = root_canon.join(rel_input);
     let file_canon = candidate.canonicalize().with_context(|| {
-        format!("path `{trimmed}` does not exist inside collection `{collection}`")
+        format!("path `{raw}` does not exist inside collection `{collection}`")
     })?;
     if !file_canon.starts_with(&root_canon) {
         anyhow::bail!(
-            "path `{trimmed}` escapes collection `{collection}` root {}",
+            "path `{raw}` escapes collection `{collection}` root {}",
             vault_root.display()
         );
     }
     if !file_canon.is_file() {
-        anyhow::bail!("path `{trimmed}` is not a regular file in collection `{collection}`");
+        anyhow::bail!("path `{raw}` is not a regular file in collection `{collection}`");
     }
     let rel = file_canon
         .strip_prefix(&root_canon)
@@ -991,6 +990,15 @@ fn run_prescan_plan(
     Ok(report)
 }
 
+/// Commit the need to resolve edges with each document change. Missing and
+/// older revisions must still trigger a full target backfill.
+fn mark_links_dirty(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    use crate::backlink::{LINKS_DIRTY, LINKS_META, LINKS_REV};
+    tx.prepare_cached("UPDATE meta SET v = ?1 WHERE k = ?2 AND v = ?3")?
+        .execute([LINKS_DIRTY, LINKS_META, LINKS_REV])?;
+    Ok(())
+}
+
 /// Resolve the backlink edge table once per run when anything changed or the
 /// index predates `links_rev`. Idle runs keep their existing edges in O(1).
 ///
@@ -1248,7 +1256,7 @@ fn write_document(
     // raw targets are stored here; resolving them needs the full document set
     // and happens once per index run (`rebuild_links`).
     crate::backlink::write_document_targets_with_wikilinks(&tx, &doc.path, &wikilinks, &meta_json)?;
-
+    mark_links_dirty(&tx)?;
     clear_cached_stats(&tx)?;
     tx.commit()?;
     Ok((written, reused))
@@ -1618,6 +1626,7 @@ fn delete_document(conn: &Connection, path: &str) -> Result<()> {
     // delete can no longer fail with a missing table.
     tx.execute("DELETE FROM link_targets WHERE src_path = ?1", [path])
         .with_context(|| format!("delete link targets of {path}"))?;
+    mark_links_dirty(&tx)?;
     clear_cached_stats(&tx)?;
     tx.commit()?;
     Ok(())
@@ -2846,11 +2855,16 @@ mod mock_embedding_tests {
         let c_before = doc_row("c.md");
 
         // Invalid / traversal / missing paths fail explicitly before touching DB.
-        for bad in ["", "../outside.md", "/etc/passwd", "no-such-file.md"] {
+        for bad in ["", "  ", "../outside.md", "/etc/passwd", "no-such-file.md", " a.md"] {
             assert!(
                 index_paths(&mk(true), &[bad.to_string()], true).is_err(),
                 "expected error for `{bad}`"
             );
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&db, vault.join(" a.md")).unwrap();
+            assert!(resolve_target_path(&vault, " a.md", "c").unwrap_err().to_string().contains("escapes"));
         }
 
         // Incremental `--path a.md` without `--force` skips unchanged file.
@@ -3236,9 +3250,12 @@ mod background_refresh_tests {
     #[test]
     fn fresh_links_keep_frontmatter_sources_even_without_chunks() {
         let (vault, db) = links_fixture("full");
+        fs::write(vault.join("a.md"), "---\nsources: [{resource: b, kind: msg}]\n---\n").unwrap();
+        fs::write(vault.join("msg.md"), "not a source").unwrap();
         let plan = plan_for(&vault, &db);
         let first = index_collection(&plan, IndexMode::Manual).unwrap();
-        assert_eq!((first.chunks_written, first.links_resolved), (2, 2));
+        assert_eq!((first.chunks_written, first.links_resolved), (3, 2));
+        assert_eq!(crate::backlink::indegrees(&open_existing(&db).unwrap()).get("b.md"), Some(&2));
         assert_eq!(index_collection(&plan, IndexMode::Manual).unwrap().links_resolved, 2);
         fs::remove_dir_all(vault.parent().unwrap()).unwrap();
     }
@@ -3274,8 +3291,10 @@ mod background_refresh_tests {
              CREATE TRIGGER fail_resolution BEFORE INSERT ON links
              BEGIN SELECT RAISE(ABORT, 'resolution failed'); END;",
         ).unwrap();
+        // A document commit must not turn a missing revision into a finished backfill.
+        fs::write(vault.join("b.md"), "edited target").unwrap();
         let failed = index_collection(&plan, IndexMode::Manual).unwrap();
-        assert_eq!((failed.errors, failed.unchanged), (1, 3));
+        assert_eq!((failed.errors, failed.updated), (1, 1));
         assert_eq!(get_meta(&conn, LINKS_META).as_deref(), Some(LINKS_DIRTY));
         conn.execute_batch(
             "DROP TRIGGER fail_resolution;
@@ -3286,6 +3305,29 @@ mod background_refresh_tests {
         assert_eq!((retry.errors, retry.chunks_written, retry.links_resolved), (0, 0, 2));
         assert_eq!(crate::backlink::indegrees(&conn).get("b.md"), Some(&2));
         assert_eq!(get_meta(&conn, LINKS_META).as_deref(), Some(LINKS_REV));
+        drop(conn);
+        fs::remove_dir_all(vault.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn idle_index_resolves_links_after_an_interrupted_edit_or_deletion() {
+        let (vault, db) = links_fixture("interrupted");
+        let plan = plan_for(&vault, &db);
+        assert_eq!(index_collection(&plan, IndexMode::Manual).unwrap().links_resolved, 2);
+        let conn = open_rw(&db, 8, "int8").unwrap();
+        // Stop after the document commit but before finalize_links.
+        conn.execute_batch(
+            "CREATE TRIGGER interrupt BEFORE INSERT ON meta WHEN NEW.k = 'built_at'
+             BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
+        ).unwrap();
+        fs::write(vault.join("a.md"), "no link").unwrap();
+        assert!(index_paths(&plan, &["a.md".into()], false).unwrap_err().to_string().contains("interrupted"));
+        let retry = index_collection(&plan, IndexMode::Manual).unwrap();
+        assert_eq!((retry.unchanged, retry.links_resolved), (3, 1));
+        fs::remove_file(vault.join("b.md")).unwrap();
+        assert!(index_collection(&plan, IndexMode::Manual).unwrap_err().to_string().contains("interrupted"));
+        let retry = index_collection(&plan, IndexMode::Manual).unwrap();
+        assert_eq!((retry.unchanged, retry.links_resolved), (2, 0));
         drop(conn);
         fs::remove_dir_all(vault.parent().unwrap()).unwrap();
     }
@@ -3315,7 +3357,11 @@ mod background_refresh_tests {
         assert_eq!(index_paths(&plan, &target, false).unwrap().links_resolved, 1);
         let restored = index_paths(&plan, &target, true).unwrap();
         assert_eq!((restored.updated, restored.chunks_written, restored.links_resolved), (1, 0, 2));
+        // A leading space distinguishes this source from its embedded neighbour.
+        fs::write(vault.join(" b.md"), "---\nsources: b\n---\n").unwrap();
+        let spaced = index_paths(&plan, &[" b.md".into()], true).unwrap();
         assert_eq!(crate::vector::count_vectors(&conn).unwrap(), 2);
+        assert_eq!((spaced.indexed, spaced.links_resolved), (1, 3));
         assert_eq!(log.lock().unwrap().len(), 2);
         drop(conn);
         fs::remove_dir_all(vault.parent().unwrap()).unwrap();

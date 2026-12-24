@@ -358,7 +358,7 @@ impl<'a> Engine<'a> {
         const VECTOR_HIT_FLOOR: f32 = 0.35;
         if recalled.verify_vector_only {
             if let Some(rs) = best {
-                trace.notes.push(format!("vector_only_rerank_max:{rs:.4}"));
+                trace.notes.push(format!("vector_only_rerank_max:{rs:?}"));
             }
             match best {
                 Some(rs) if rs >= VECTOR_BATCH_FLOOR => {
@@ -445,15 +445,6 @@ impl<'a> Engine<'a> {
         }
 
         let names = self.resolve_collections(&req.collections)?;
-        if names.is_empty() {
-            trace.notes.push("no collections selected".into());
-            return Ok(PrepareOutcome::Empty(self.empty(
-                req,
-                names,
-                std::mem::take(&mut trace.notes),
-                trace.started,
-            )));
-        }
 
         // Resolve every switch once, here. Nothing below reads `cfg.search.*`
         // directly: a switch with two readers is a switch with two meanings.
@@ -482,21 +473,6 @@ impl<'a> Engine<'a> {
             crate::query::Operators::literal(req.query)
         };
         ops.ensure_quote_anchor()?;
-        if ops.text.trim().is_empty() && ops.phrases.is_empty() {
-            // Preserve the historical routing record on this early return: the
-            // caller asked for a mode and a master switch, so report them even
-            // though nothing was searched.
-            trace.routing.full_blood = base_sw.full_blood;
-            trace.routing.mode = base_sw.mode.as_str().to_string();
-            trace.notes.push("nothing_to_search_for".into());
-            return Ok(PrepareOutcome::Empty(self.empty_routed(
-                req,
-                names,
-                std::mem::take(&mut trace.notes),
-                trace.started,
-                std::mem::take(&mut trace.routing),
-            )));
-        }
 
         // Strict-exact lexical fast path: an unambiguous exact query under the
         // default (omitted) mode, with no explicit rerank, answers from BM25F
@@ -525,6 +501,17 @@ impl<'a> Engine<'a> {
         trace.routing.mode = sw.mode.as_str().to_string();
         if req.explain {
             trace.routing.switches = Some(sw.states.clone());
+        }
+        if names.is_empty() || (ops.text.trim().is_empty() && ops.phrases.is_empty()) {
+            let reason = if names.is_empty() { "no collections selected" } else { "nothing_to_search_for" };
+            trace.notes.push(reason.into());
+            return Ok(PrepareOutcome::Empty(self.empty_routed(
+                req,
+                names,
+                std::mem::take(&mut trace.notes),
+                trace.started,
+                std::mem::take(&mut trace.routing),
+            )));
         }
         if !ops.is_plain() {
             trace.notes.push(format!(
@@ -1447,20 +1434,7 @@ impl<'a> Engine<'a> {
         );
     }
 
-    fn empty(
-        &self,
-        req: &SearchRequest<'_>,
-        collections: Vec<String>,
-        notes: Vec<String>,
-        started: Instant,
-    ) -> SearchResponse {
-        self.empty_routed(req, collections, notes, started, Routing::default())
-    }
-
-    /// Same as [`Engine::empty`], but keeps the routing record so `--explain`
-    /// can still report *why* nothing came back. An empty response without a
-    /// routing block is the one case where "no results" and "no diagnostics"
-    /// become indistinguishable to the caller.
+    /// Keep the resolved switches in `--explain` even when recall never runs.
     fn empty_routed(
         &self,
         req: &SearchRequest<'_>,
@@ -5667,7 +5641,7 @@ include_by_default = true
             let best = match req["query"].as_str() {
                 Some("paraphrase") if n == 16 => 0.71,
                 Some("cliff") => 0.90,
-                Some("unrelated") => 0.54,
+                Some("unrelated") => 0.54999,
                 _ => 0.25,
             };
             let results: Vec<_> = (0..n)
@@ -5691,6 +5665,25 @@ path = {}
         index_coll("wiki", &vault, &idx, Some(&embed));
         calls[0].store(0, Ordering::SeqCst);
         (root, cfg, calls)
+    }
+
+    #[test]
+    fn no_default_collections_still_validates_and_explains_without_model_calls() {
+        let (root, cfg, calls) = verification_fixture("no-defaults");
+        let engine = Engine::new(&cfg, root.join("state"));
+        let mut req = request("paraphrase", &[], 10);
+        req.rerank = Some(true);
+        req.mode = crate::switches::Mode::Lexical;
+        assert!(engine.search(&req).unwrap_err().to_string().contains("cannot be combined"));
+        req.mode = crate::switches::Mode::Hybrid;
+        req.full_blood = Some(false);
+        let response = engine.search(&req).unwrap();
+        assert!(response.hits.is_empty() && has_note(&response, "no collections selected"));
+        let routing = response.routing.unwrap();
+        assert_eq!(routing.mode, "hybrid");
+        assert!(routing.switches.unwrap().iter().any(|s| s.name == "rerank" && s.effective));
+        assert_eq!(calls.each_ref().map(|n| n.load(Ordering::SeqCst)), [0, 0]);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -5743,7 +5736,7 @@ path = {}
     fn miss_distinguishes_an_inactive_reranker_from_failed_or_weak_verification() {
         let (root, mut cfg, _) = verification_fixture("miss-verification");
         for (url, detail) in [
-            (cfg.reranker.base_url.clone(), "0.540"),
+            (cfg.reranker.base_url.clone(), "0.54999 was below 0.55"),
             (String::new(), "off_topic_lexical_grounding"),
             (crate::testutil::start_stub_response(|_| "{}".to_string()), "failed"),
         ] {
@@ -5753,6 +5746,9 @@ path = {}
             }).unwrap();
             assert_eq!(report.dropped_at.as_deref(), Some("off_topic_suppression"));
             assert!(report.stages.last().unwrap().detail.contains(detail), "{report:#?}");
+            if report.stages.last().unwrap().score.is_some() {
+                assert!(report.notes.iter().any(|n| n == "vector_only_rerank_max:0.54999"));
+            }
         }
         let _ = fs::remove_dir_all(&root);
     }

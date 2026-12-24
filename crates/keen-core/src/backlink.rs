@@ -171,9 +171,9 @@ pub fn extract_wikilinks(text: &str) -> Vec<String> {
 
 /// The `sources:` values a document declares in its frontmatter.
 ///
-/// The parser flattens nested frontmatter into dotted keys, so a `sources:` list
-/// of mappings arrives as `sources.resource = source_doc_1`; both that shape and a
-/// plain `sources = "a, b"` are accepted.
+/// Flattened mappings lose item boundaries. Prefer an explicit resource or path
+/// over sibling attributes like `kind`. Keep plain lists and fall back to the
+/// original dotted keys for collections using other source mappings.
 pub fn source_targets(meta_json: &str) -> Vec<String> {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(meta_json) else {
         return Vec::new();
@@ -183,13 +183,15 @@ pub fn source_targets(meta_json: &str) -> Vec<String> {
     let Some(extra) = v.get("extra").and_then(|e| e.as_array()) else {
         return out;
     };
-    for pair in extra {
-        let Some(arr) = pair.as_array() else { continue };
-        if arr.len() != 2 {
-            continue;
-        }
-        let (Some(key), Some(val)) = (arr[0].as_str(), arr[1].as_str()) else { continue };
-        if key != "sources" && !key.starts_with("sources.") {
+    let pairs = extra.iter().filter_map(|pair| {
+        let [key, val] = pair.as_array()?.as_slice() else { return None };
+        Some((key.as_str()?, val.as_str()?))
+    });
+    let is_target = |key: &str| matches!(key, "sources.resource" | "sources.path");
+    let explicit = pairs.clone().any(|(key, _)| is_target(key));
+    for (key, val) in pairs {
+        let mapped = if explicit { is_target(key) } else { key.starts_with("sources.") };
+        if key != "sources" && !mapped {
             continue;
         }
         for part in val.split(',') {
@@ -585,6 +587,13 @@ mod tests {
         assert_eq!(source_targets(meta), ["source_doc_1"]);
         let meta = r#"{"extra":[["sources","a, b"]]}"#;
         assert_eq!(source_targets(meta), ["a", "b"]);
+        let meta = r#"{"extra":[["sources","a"],["sources.kind","msg"],["sources.resource","b"],["sources.title","note"]]}"#;
+        assert_eq!(source_targets(meta), ["a", "b"]);
+        let meta = r#"{"extra":[["sources.path","a.md"],["sources.path","b.md"]]}"#;
+        assert_eq!(source_targets(meta), ["a", "b"]);
+        let meta = r#"{"extra":[["sources.resource","a"],["sources.path","b.md"],["sources.kind","msg"]]}"#;
+        assert_eq!(source_targets(meta), ["a", "b"]);
+        assert_eq!(source_targets(r#"{"extra":[["sources.book","legacy"]]}"#), ["legacy"]);
         assert!(source_targets("{}").is_empty());
         assert!(source_targets("not json").is_empty());
     }

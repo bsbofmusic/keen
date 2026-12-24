@@ -301,6 +301,8 @@ The stamp records a clean timestamp, `spawning`, `running` or `backoff`. A live 
 
 Suppose `a.md` consists entirely of YAML frontmatter with `sources: b`, pointing to `b.md`. There is no paragraph to search in `a.md`, but the reference contributes to the backlink count for `b.md`. A fresh full or targeted index now resolves the targets collected while reading each note. It skips a second extraction pass that could lose links from notes without chunks.
 
+For `sources: [{resource: b, kind: msg}, {path: c.md}]`, keen links to `b.md` and `c.md`. With `resource` or `path` present, it ignores sibling attributes such as `kind`.
+
 `links_rev` stays at `2`. A v0.6.1 index missing such a link will keep skipping the unchanged source. **Only for an affected frontmatter-only source**, substitute its collection and relative path here.
 
 ```bash
