@@ -30,15 +30,15 @@ Use `keen` when someone remembers the meaning but has forgotten the wording.
 
 Start with `keen_search` (MCP) or `keen search --query …` (CLI).
 
-- With `query_operators` on by default, `"exact phrase"` requires
-  verbatim wording in both retrieval paths. Quoted-only queries keep
-  `alpha = 0.0`. `-term` or
+- With `query_operators` on by default, quoted phrases preserve punctuation,
+  ignore case and collapse whitespace in both searches. Spaces between CJK
+  characters are optional. Quoted-only queries keep `alpha = 0.0`. `-term` or
   `-"excluded phrase"` drops chunks matching it in path, title, heading, body or
   frontmatter tags (≤ 16 exclusions). Generated labels alone never trigger
   `-path`, `-status` or `-source`.
 - Omit `mode` to allow the exact shortcut for `/mcp/keen`, `a/b/c` or quoted
   phrases. Bare `C++` gets literal lexical checks but can still match vectors.
-  Quote it to require the spelling in both arms. Explicit `"hybrid"` opts out
+  Quote it to require the symbols in both arms. Explicit `"hybrid"` opts out
   of the shortcut. `"lexical"` skips model calls and rejects `rerank: true`.
 - `full_blood` overrides `[search].full_blood` (default `true`) for one call
   (`--full-blood on|off`). Explicit `false` survives for `[reranker].enabled`,
@@ -187,13 +187,14 @@ from the current index. `--mode lexical` also keeps the child offline with
 `--no-embed`. The automatic exact shortcut alone preserves normal background
 embedding. Set `auto_sync = false` to skip automatic refreshes.
 
-`--no-embed` skips embedding for this
-run. A later hybrid refresh can fill missing vectors. `[index].embed_limit`
-defaults to `0` (unlimited). With a positive `--embed-limit N`, keen checks
-which chunks lack vectors before sending any requests and skips the entire
-embedding pass if more than N are waiting in scope. Check `embed_skipped` and
-`pending_chunks` even after a successful exit. `--embed-all` overrides the cap.
-Three consecutive embedding failures stop further batches.
+`--no-embed` skips embedding for this run. A later hybrid refresh can fill
+missing vectors. `[index].embed_limit` defaults to `0` (unlimited). A positive
+`--embed-limit N` applies **per collection**. Keen checks for missing vectors
+before sending requests and skips embedding for any collection with more than
+N chunks waiting in scope. Two collections with N each can send 2N chunks.
+Check `embed_skipped` and `pending_chunks` even after a successful exit.
+`--embed-all` overrides the cap. Three consecutive embedding failures stop
+further batches.
 
 A manual full index lists ignored Markdown in `ignored_by_ignore_files` and
 individual failures in `failed_documents`. Background refreshes still apply
@@ -239,7 +240,7 @@ check exits 1. Read `notes[]` before trusting a thin or empty search result.
 | `collection_not_embedded:<coll>` | built, but `embed = true` and no vector is stored | re-index with a provider, or accept BM25 |
 | `lex_hint_unavailable:<coll>` | one `lex` lookup failed in that collection | check the hint text |
 | `vector_sparse:<n> hits` | only one or two vector hits | check collection size, filters and vector counts |
-| `vectors_pending > 0` in `keen status` | that many chunks still lack a vector | review costs before `keen index --collection <coll>` |
+| `vectors_pending` in `keen status` | estimated backlog `max(0, chunks - vectors)` for collections set to embed. Stray vector rows can make it too low. | review costs before `keen index --collection <coll>` |
 | `vectors_pending=<n> (vector recall degraded)` in `keen doctor` | lexical search still works, but some vectors are missing. A backlog alone is `degraded` with exit 0. Offline collections are exempt. | `keen index --collection <coll>` after checking the embedding budget |
 | `index` prints `"ok": false, "partial": true` | the pass reports a document, provider, or other indexing error alongside any successful work | read `reports[].first_error`, `reports[].failed_documents`, and `reports[].pending_chunks` |
 | `autocut:<n>` | `n` hits fell below a sharp score drop | inspect a known miss before adjusting `autocut_ratio` |

@@ -155,7 +155,7 @@ Offline initialization writes `embed = false`. To switch to hybrid, configure th
 
 With a compatible profile, incremental indexing reuses unchanged vectors. Descriptions appear in `contexts` only, with the most specific directory taking precedence.
 
-**Control model costs.** A remote embedding service receives the text it embeds. A remote reranker receives the query and selected passages. For one offline search, use `--mode lexical`. This also prevents its background refresh from embedding new text. `keen index --no-embed` skips embedding for that run. A later hybrid refresh can fill missing vectors. [Set an indexing limit](docs/ARCHITECTURE.md#indexing-and-background-refresh)
+**Control model costs.** A remote embedding service receives the text it embeds. A remote reranker receives the query and selected passages. For one offline search, use `--mode lexical`. This also prevents its background refresh from embedding new text. `keen index --no-embed` skips embedding for that run. A later hybrid refresh can fill missing vectors. [Embedding limits apply per collection](docs/ARCHITECTURE.md#indexing-and-background-refresh).
 
 **Rerank instructions.** When `instruct` is absent from `[reranker]`, keen sends a retrieval instruction only for model names containing `qwen3` (case-insensitive). You can supply a custom string for any model. Set `instruct = ""` to omit the field if the endpoint rejects it.
 
@@ -202,7 +202,7 @@ keen search --query "architecture" --filter "status == 'stable' && has:tags"
 # Lightweight per-file view (one entry per file, skips snippets and neighbors)
 keen search --query "architecture" --files
 
-# Original-text phrase & exclusion ("C++" never matches plain "C")
+# Quoted phrase and exclusion ("C++" matches "c++" but skips plain "C")
 keen search --query '"C++" -draft' --mode lexical
 
 # Extra lexical hints (synonyms or cross-language terms)
@@ -226,7 +226,7 @@ Run `keen status` to inspect the **34 mechanisms and 18 switches** in v0.6.2.
 
 | What you want to do | How keen handles it |
 | :--- | :--- |
-| Find `C++` exactly | Keyword search checks the symbols against the original text. Quote `"C++"` to require that spelling in semantic matches too. With no explicit mode, `E0425`, `/mcp/keen` and quoted phrases can skip model calls. `--mode hybrid` disables this shortcut. |
+| Keep the `++` in `C++` | Quote `"C++"` to require the symbols in both keyword and semantic matches. Quoted phrases ignore case and collapse whitespace. Spaces between CJK characters are optional. With no explicit mode, `E0425`, `/mcp/keen` and quoted phrases can skip model calls. `--mode hybrid` disables this shortcut. |
 | Exclude a word | `-path` checks the path, title, heading, body and tags. A `path` label added by keen does not count. The same applies to `-status` and `-source`. |
 | Mix scripts without spaces | If `Keen语义搜索` misses, keen retries as `Keen 语义搜索`. For long CJK queries it samples up to 32 distinct character pairs from both ends and tries rare pairs first. |
 | Search only matching notes | Document filters run once per note. Heading, body and pushed-down exclusion filters still run per passage. In a [v0.6.1 benchmark](docs/ARCHITECTURE.md#measured-numbers), median filtered vector search time fell from 1,618 to 201 ms. The top 80 IDs, order and distances matched. |

@@ -28,7 +28,7 @@ In an uncached `keen miss` test, two vector-only candidates scored 0.90 and 0.25
 | --- | --- | --- |
 | Build a fresh index | A second pass reread notes for backlinks and could lose `sources` from notes containing only YAML frontmatter. | Full and single-file builds use links collected on the first pass. A note can contribute a backlink even when it has no searchable body. |
 | Refresh in the background | A second walk could collect ignored paths for a report that nobody saw. | Apply the same ignore rules, keep warnings and log the outcome. Skip the extra walk and the unused JSON report. A manual full `keen index` still lists ignored Markdown files. |
-| Fill missing vectors | Stray vector rows in an older index could make the backlog look smaller than it was. | With a positive embedding limit, keen rechecks which chunks actually need vectors before sending the first batch. The default remains `0` (unlimited). |
+| Fill missing vectors | Stray vector rows in an older index could make the backlog look smaller than it was. | With a positive embedding limit, keen rechecks each collection’s missing vectors before sending its first batch. The limit applies per collection and defaults to `0` (unlimited). |
 | Repeat hybrid `keen init` | A trailing slash on the same provider URL could look like a change. | Reuse the config when only trailing slashes differ. A different endpoint, model, dimension or key file still fails the check. |
 | Read indexed text | CLI and MCP repeated validation for the same lookup. | `keen get` and `keen_get` validate the request once. The limit of 50 distinct IDs, line and byte budgets and resume cursors are unchanged. |
 
