@@ -39,10 +39,8 @@ pub struct IndexReport {
     /// only bumping `errors`, so a caller can see *which* notes are missing
     /// from the index rather than just how many failures happened.
     pub failed_paths: Vec<(String, String)>,
-    /// Markdown files an ignore file inside the collection root excluded. Only
-    /// non-empty when the root actually holds one (see `ScanReport::ignored`),
-    /// because honouring ignore rules is new in v0.2.0 and a stale rule would
-    /// otherwise remove notes with no trace.
+    /// Markdown files excluded by ignore rules. Only a manual full index
+    /// enumerates them. Background refreshes still apply the same rules.
     pub ignored_by_ignore_files: Vec<String>,
     /// Chunks that have no stored vector after this run (fresh text waiting for
     /// an embedding, or a backlog an interrupted run left behind).
@@ -682,7 +680,7 @@ fn index_collection_locked(
     // its turn begins.
     write_stamp(lock, &stamp_running(now_millis(), last_sync_secs(plan.db_path)))?;
 
-    let outcome = run_full_index(plan);
+    let outcome = run_full_index(plan, mode);
     let stamp = match &outcome {
         Ok((report, conn)) => {
             let text = match backoff_reason(plan, report) {
@@ -736,8 +734,8 @@ fn checkpoint(conn: &Connection, mode: IndexMode) {
 /// Scan, diff and write one collection. Returns the report together with the
 /// open connection so the caller can record `sync_last_secs` and checkpoint
 /// before the stamp is published.
-fn run_full_index(plan: &IndexPlan<'_>) -> Result<(IndexReport, Connection)> {
-    let scan_report = crate::scan::scan_report(plan.vault_root, &plan.scan);
+fn run_full_index(plan: &IndexPlan<'_>, mode: IndexMode) -> Result<(IndexReport, Connection)> {
+    let scan_report = crate::scan::scan_report_in(plan.vault_root, &plan.scan, None, mode == IndexMode::Manual);
     if let Some(err) = &scan_report.walk_error {
         anyhow::bail!("incomplete vault scan: {err}");
     }
@@ -4051,12 +4049,26 @@ mod background_refresh_tests {
         };
         let report = index_collection(&plan, IndexMode::Manual).unwrap();
         assert_eq!(report.indexed, 1);
+        assert_eq!(report.ignored_by_ignore_files, ["ignored.md"]);
         assert_eq!(report.scan_warnings.len(), 1, "{:?}", report.scan_warnings);
         assert!(
             report.scan_warnings[0].contains(".gitignore"),
             "{:?}",
             report.scan_warnings
         );
+        let bg = index_collection(&plan, IndexMode::Background).unwrap();
+        assert_eq!((bg.scanned, bg.unchanged, bg.removed), (1, 1, 0));
+        assert_eq!(bg.scan_warnings, report.scan_warnings);
+        assert!(bg.ignored_by_ignore_files.is_empty());
+
+        // If the next walk cannot even open the root, absence is not a deletion.
+        fs::rename(&vault, root.join("away")).unwrap();
+        let err = index_collection(&plan, IndexMode::Background).unwrap_err();
+        assert!(err.to_string().contains("incomplete vault scan"));
+        let conn = open_ro(&db).unwrap();
+        let kept: String = conn.query_row("SELECT path FROM docs WHERE active = 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, "keep.md");
+        drop(conn);
         let _ = fs::remove_dir_all(&root);
     }
 }
