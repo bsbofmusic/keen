@@ -35,6 +35,12 @@ pub fn start_stub() -> (String, Arc<Mutex<Vec<String>>>) {
 }
 
 pub fn start_stub_response(reply: impl Fn(serde_json::Value) -> String + Send + 'static) -> String {
+    start_stub_with_status(move |req| ("200 OK", reply(req)))
+}
+
+pub fn start_stub_with_status(
+    reply: impl Fn(serde_json::Value) -> (&'static str, String) + Send + 'static,
+) -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
     std::thread::spawn(move || {
@@ -72,10 +78,10 @@ pub fn start_stub_response(reply: impl Fn(serde_json::Value) -> String + Send + 
                 body.resize(len, 0);
                 reader.read_exact(&mut body).unwrap();
             }
-            let out = reply(serde_json::from_slice(&body).unwrap());
+            let (status, out) = reply(serde_json::from_slice(&body).unwrap());
             let _ = write!(
                 stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 out.len(),
                 out
             );

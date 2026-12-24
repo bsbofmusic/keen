@@ -2701,37 +2701,23 @@ mod mock_embedding_tests {
     /// failure streak so a single transient error does not trip the breaker.
     #[test]
     fn consecutive_provider_failures_trip_circuit_breaker() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
 
-        fn start_flaky_stub(fail_predicate: impl Fn(usize) -> bool + Send + Sync + 'static) -> (String, Arc<AtomicUsize>) {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = listener.local_addr().unwrap();
+        fn start_flaky_stub(fail_predicate: impl Fn(usize) -> bool + Send + 'static) -> (String, Arc<AtomicUsize>) {
             let hits = Arc::new(AtomicUsize::new(0));
             let hits_bg = Arc::clone(&hits);
-            std::thread::spawn(move || {
-                for stream in listener.incoming().flatten() {
-                    let mut stream = stream;
-                    let mut buf = vec![0u8; 4096];
-                    let _ = stream.read(&mut buf);
-                    let n = hits_bg.fetch_add(1, Ordering::SeqCst) + 1;
-                    if fail_predicate(n) {
-                        let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail";
-                        let _ = stream.write_all(resp.as_bytes());
-                    } else {
-                        let body = r#"{"data":[{"index":0,"embedding":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}]}"#;
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        );
-                        let _ = stream.write_all(resp.as_bytes());
-                    }
+            let url = crate::testutil::start_stub_with_status(move |req| {
+                assert!(req["input"][0].as_str().unwrap().contains("end of breaker probe"));
+                let n = hits_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                if fail_predicate(n) {
+                    ("500 Internal Server Error", "fail".into())
+                } else {
+                    let body = r#"{"data":[{"index":0,"embedding":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}]}"#;
+                    ("200 OK", body.into())
                 }
             });
-            (format!("http://{addr}/v1"), hits)
+            (url, hits)
         }
 
         // Case 1: always 500 on 6 distinct files (batch_size=1, concurrency=1).
@@ -2747,8 +2733,10 @@ mod mock_embedding_tests {
         let _ = fs::remove_dir_all(&root);
         let vault = root.join("vault");
         fs::create_dir_all(&vault).unwrap();
+        // Force a request larger than a single 4 KiB read, even on loopback.
+        let padding = "x".repeat(5000);
         for i in 0..6 {
-            fs::write(vault.join(format!("n{i}.md")), format!("# Note {i}\n\nDistinct body number {i} for breaker test.\n")).unwrap();
+            fs::write(vault.join(format!("n{i}.md")), format!("# Note {i}\n\n{padding} end of breaker probe\n")).unwrap();
         }
         let db = root.join("c.sqlite");
         let plan = IndexPlan {
@@ -2756,7 +2744,7 @@ mod mock_embedding_tests {
             db_path: &db,
             collection: "c",
             scan: ScanOptions::default(),
-            chunk: ChunkOptions::default(),
+            chunk: ChunkOptions { target_chars: 8192, ..ChunkOptions::default() },
             dims: 8,
             quant: "int8",
             provider_id: embedder.provider_id(),
@@ -2774,7 +2762,7 @@ mod mock_embedding_tests {
 
         // Case 2: fail only the first batch (HTTP calls 1..=3), then succeed on
         // the rest -> streak resets on batch 2 and the remaining 5 chunks embed.
-        let (url2, _) = start_flaky_stub(|n| n <= 3);
+        let (url2, calls2) = start_flaky_stub(|n| n <= 3);
         let cfg2: crate::config::Config = toml::from_str(&format!(
             "[provider]\nkind = \"openai-compatible\"\nbase_url = \"{url2}\"\nmodel = \"mock-embed\"\nnative_dims = 8\nbatch_size = 1\ntimeout_secs = 2\n"
         ))
@@ -2785,7 +2773,7 @@ mod mock_embedding_tests {
             db_path: &db,
             collection: "c",
             scan: ScanOptions::default(),
-            chunk: ChunkOptions::default(),
+            chunk: plan.chunk,
             dims: 8,
             quant: "int8",
             provider_id: embedder2.provider_id(),
@@ -2797,6 +2785,7 @@ mod mock_embedding_tests {
         assert_eq!(r2.embedded, 5, "transient 1-batch error must not abort remaining batches: {r2:?}");
         assert!(r2.embed_skipped.is_none(), "{r2:?}");
         assert_eq!(r2.pending_chunks, 1);
+        assert_eq!(calls2.load(Ordering::SeqCst), 3 + 5);
         let _ = fs::remove_dir_all(&root);
     }
 
