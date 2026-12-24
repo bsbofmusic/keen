@@ -941,15 +941,17 @@ fn run_prescan_plan(
     upsert_meta(conn, FAILED_DOCS_META, &failed_json)?;
 
     if let Some(pass) = &plan.embed {
-        let waiting = pending_chunks(conn)?;
+        let estimate = pending_chunks(conn)?;
+        let (waiting, chars) = if pass.max_pending > 0 && estimate > 0 {
+            crate::vector::pending_embedding_totals(conn)?
+        } else {
+            (estimate, 0)
+        };
         if pass.max_pending > 0 && waiting > pass.max_pending {
-            let avg: f64 = conn
-                .query_row("SELECT COALESCE(AVG(length(text)), 0) FROM chunks", [], |r| r.get(0))
-                .context("estimate chunk size")?;
+            report.pending_chunks = waiting;
             report.embed_skipped = Some(format!(
-                "{waiting} chunks are waiting for a vector (about {} characters), above the limit of {}; \
+                "{waiting} chunks are waiting for a vector (about {chars} characters), above the limit of {}; \
                  nothing was sent to the provider. Re-run with the embed limit raised or removed to confirm.",
-                (waiting as f64 * avg) as u64,
                 pass.max_pending
             ));
         } else if waiting > 0 {
@@ -962,10 +964,11 @@ fn run_prescan_plan(
                 true,
                 &mut report,
             )?;
+            report.pending_chunks = pending_chunks(conn)?;
         }
+    } else if plan.embed_enabled() {
+        report.pending_chunks = pending_chunks(conn)?;
     }
-    // Offline (no provider) a chunk never waits for a vector.
-    report.pending_chunks = if plan.embed_enabled() { pending_chunks(conn)? } else { 0 };
 
     // `built_at` is the time the index content last changed, not the time a
     // new file last appeared.
@@ -1257,8 +1260,8 @@ impl IndexPlan<'_> {
     }
 }
 
-/// Chunks without a stored vector. Every chunk owns exactly one `vec` row and
-/// deletes propagate, so the difference of the two counts is the backlog.
+/// Cheap backlog estimate. Orphaned `vec` rows can hide missing embeddings,
+/// so a positive spend limit must be checked against the dispatch query.
 pub(crate) fn pending_chunks(conn: &Connection) -> Result<usize> {
     let chunks: i64 = conn.query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0))?;
     let vectors = crate::vector::count_vectors(conn)?;
@@ -3607,6 +3610,69 @@ mod background_refresh_tests {
             }),
             ..plan_for(vault, db)
         }
+    }
+
+    #[test]
+    fn embed_limit_counts_a_missing_mapping_before_sending() {
+        let root = std::env::temp_dir().join(format!("keen-w-map-limit-{}", std::process::id()));
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        let db = root.join("c.sqlite");
+        let (url, log) = start_stub();
+        let cfg: crate::config::Config = toml::from_str(&format!(
+            "[provider]\nkind = 'openai-compatible'\nbase_url = '{url}'\nmodel = 'mock-embed'\nnative_dims = 8\n"
+        )).unwrap();
+        let embedder = Embedder::from_config(&cfg).unwrap().unwrap();
+        let mut plan = legacy_blob_plan(&vault, &db, &embedder);
+        plan.embed.as_mut().unwrap().max_pending = 1;
+        fs::write(vault.join("a.md"), "first note").unwrap();
+        assert_eq!(index_collection(&plan, IndexMode::Manual).unwrap().embedded, 1);
+        log.lock().unwrap().clear();
+        let idle = index_collection(&plan, IndexMode::Manual).unwrap();
+        assert_eq!((idle.unchanged, idle.embedded, idle.pending_chunks), (1, 0, 0));
+        assert!(idle.embed_skipped.is_none() && log.lock().unwrap().is_empty());
+
+        let conn = open_rw(&db, 4, "f32").unwrap();
+        conn.execute("DELETE FROM vectors", []).unwrap(); // The stored vec row survives.
+        fs::write(vault.join("b.md"), "second note").unwrap();
+        let result = index_collection(&plan, IndexMode::Manual);
+        assert_eq!(log.lock().unwrap().len(), 0, "{result:?}");
+        let report = result.unwrap();
+        assert_eq!((report.errors, report.embedded, report.pending_chunks), (0, 0, 2));
+        assert!(report.embed_skipped.unwrap().contains("2 chunks"));
+        assert_eq!(crate::vector::count_vectors(&conn).unwrap(), 1);
+        drop(conn);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn embed_limit_blocks_the_first_batch_when_orphans_hide_later_batches() {
+        let root = std::env::temp_dir().join(format!("keen-w-orphan-limit-{}", std::process::id()));
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        for i in 1..=3 {
+            fs::write(vault.join(format!("{i}.md")), format!("note {i}")).unwrap();
+        }
+        let db = root.join("c.sqlite");
+        let (url, log) = start_stub();
+        let cfg: crate::config::Config = toml::from_str(&format!(
+            "[provider]\nkind = 'openai-compatible'\nbase_url = '{url}'\nmodel = 'mock-embed'\nnative_dims = 8\nbatch_size = 1\n"
+        )).unwrap();
+        let embedder = Embedder::from_config(&cfg).unwrap().unwrap();
+        let mut plan = legacy_blob_plan(&vault, &db, &embedder);
+        plan.embed.as_mut().unwrap().max_pending = 1;
+        let conn = open_rw(&db, 4, "f32").unwrap();
+        for orphan in [101, 102] {
+            crate::vector::store_blob(&conn, orphan, &crate::vector::f32_blob(&[1.0; 4]), "f32").unwrap();
+        }
+        let report = index_collection(&plan, IndexMode::Background).unwrap();
+        assert_eq!(log.lock().unwrap().len(), 0, "{report:?}");
+        assert_eq!((report.errors, report.embedded, report.pending_chunks), (0, 0, 3));
+        assert!(report.embed_skipped.unwrap().contains("3 chunks"));
+        assert!(matches!(stamp(&db), Some(SyncStamp::Backoff { phase, .. }) if phase == "embed_limit"));
+        assert_eq!(crate::vector::count_vectors(&conn).unwrap(), 2);
+        drop(conn);
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn seed_legacy_blob(conn: &Connection, path: &str, seq: i64) -> Vec<u8> {

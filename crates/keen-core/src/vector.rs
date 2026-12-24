@@ -188,6 +188,14 @@ pub const MISSING_VECTORS_SQL: &str = "SELECT c.id, c.chunk_id, c.text, COALESCE
            AND (v.rowid IS NULL OR NOT EXISTS (SELECT 1 FROM vec e WHERE e.rowid = v.rowid))
          ORDER BY c.id ASC LIMIT ?2";
 
+/// Check the full dispatch set before spending a limited budget. Start at the
+/// same cursor as the first batch and lift the page limit inside SQLite.
+pub(crate) fn pending_embedding_totals(conn: &Connection) -> Result<(usize, i64)> {
+    let sql = format!("SELECT COUNT(*), COALESCE(SUM(length(text)), 0) FROM ({MISSING_VECTORS_SQL})");
+    let (count, chars): (i64, i64) = conn.query_row(&sql, [0, -1], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok((usize::try_from(count)?, chars))
+}
+
 pub fn chunks_missing_vectors(
     conn: &Connection,
     after_id: i64,
