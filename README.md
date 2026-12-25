@@ -284,6 +284,39 @@ Run `keen search --query "cashflow" --explain`. Check `routing.switches` for thi
 
 </details>
 
+## Benchmark: Lexical vs. Hybrid (v0.6.4)
+
+A small read-only evaluation (`N = 10`: 9 answerable queries + 1 out-of-vocabulary distractor) on `keen v0.6.4` compared local-only BM25F/FTS5 (`--mode lexical`) against full default hybrid search (`--mode hybrid`, using Alibaba Bailian embedding + rerank). Tests ran against ~28k chunks across ~1,100 Markdown notes (~24.8k chunks in notes and ~3.2k in a curated wiki, excluding draft and chat collections). All 20 searches returned zero errors and no `degraded` flag (0.05% of the notes collection had pending vectors at the time of the run).
+
+| Metric | Lexical (`--mode lexical`) | Hybrid (`--mode hybrid`) | Notes |
+| :--- | ---: | ---: | :--- |
+| Hit@1 (9 answerable) | 44.4% (4/9) | **100.0% (9/9)** | +55.6 pp |
+| Hit@3 / Hit@5 | 66.7% (6/9) | **100.0% (9/9)** | +33.3 pp |
+| MRR@5 | 0.556 | **1.000** | +0.444 |
+| OOV distractor (S05) | 5 false positives | **0 false positives** | Hybrid abstains cleanly |
+| Latency (avg / median) | **56.7 / 38.0 ms** | 1,469.6 / 1,516.2 ms | Lexical is 25.9× faster avg |
+| Latency (min – max) | 13.7 – 148.2 ms | 948.9 – 1,707.9 ms | End-to-end CLI wall-clock |
+
+<details>
+<summary>Per-scenario breakdown (10 community RAG/memory archetypes)</summary>
+
+| ID | Archetype | Lexical | Hybrid | Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| S01 | Exact ID lookup | #1 (0.943) | #1 (0.939) | Tie — lexical 64× faster |
+| S02 | Paraphrase / semantic gap | #2 (0.522) | #1 (0.900) | Hybrid wins (rank + margin) |
+| S03 | Cross-lingual EN↔ZH | Miss | #1 (0.874) | Hybrid wins (lexical miss) |
+| S04 | Abbreviation / alias | #1 (1.000) | #1 (0.765) | Tie — lexical 69× faster |
+| S05 | OOV distractor / abstention | 5 false positives | 0 hits | Hybrid wins (clean reject) |
+| S06 | Multi-hop synthesis | Miss | #1 + #2 (0.866) | Hybrid wins (both targets top-2) |
+| S07 | Temporal / recent change | #2 (0.534) | #1 (0.902) | Hybrid wins (promotes target) |
+| S08 | Conceptual / pain-point | Miss | #1 (0.895) | Hybrid wins (lexical miss) |
+| S09 | Procedural runbook | #1 (0.534) | #1 (0.889) | Tie — lexical 31× faster |
+| S10 | Entity + status filter | #1 (0.509) | #1 (0.808) | Tie — lexical 51× faster |
+
+</details>
+
+**Takeaway and caveat.** Use `--mode lexical` when you already know an exact ID, flag, or technical alias—it ties at `#1` in tens of milliseconds with zero API cost. Use `--mode hybrid` by default for cross-lingual, paraphrased, multi-note, or conceptual queries, and whenever avoiding false positives on unanswerable lookups matters. Because `N = 10` is a small private-vault sample, treat these numbers as directional evidence rather than a general accuracy benchmark.
+
 ## Current components and roadmap
 
 **Upstream components in v0.6.4.** Dependabot checks Cargo dependencies and GitHub Actions weekly. See the [dependency table](docs/ARCHITECTURE.md#upstream-dependencies) for exact versions of direct dependencies.
