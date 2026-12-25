@@ -4,7 +4,7 @@
 
 # keen
 
-**One binary. No daemon. Hybrid search for Markdown vaults and AI agents.**
+**Read-only Rust search for Markdown vaults: BM25, vectors, and reranking for you and your AI agents.**
 
 [![Release](https://img.shields.io/github/v/release/bsbofmusic/keen?style=flat-square&color=ea580c)](https://github.com/bsbofmusic/keen/releases/latest)
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg?style=flat-square)](LICENSE)
@@ -14,6 +14,8 @@
 **English** · [简体中文](README.zh-CN.md) · [Changelog](CHANGELOG.md) · [Keen roadmap](#keen-roadmap) · [Upstream candidates](#upstream-candidates) · [Architecture & Full Reference](docs/ARCHITECTURE.md)
 
 </div>
+
+`keen` turns a folder of Markdown files into fast, read-only memory you and your AI agents can actually recall. It runs locally in Rust with SQLite FTS5 (BM25), optional vector search, and reranking, keeping your notes plain text and under your control.
 
 **How many notes do you have to open to find the few lines you need?**
 
