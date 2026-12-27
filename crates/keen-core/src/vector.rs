@@ -12,7 +12,7 @@
 use crate::filter::CompiledFilter;
 use anyhow::{bail, Result};
 use rusqlite::types::Value;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 /// Build the SQL expression that turns a `float32` blob into the stored form.
 ///
@@ -92,7 +92,34 @@ pub(crate) fn knn_with_filter(
     exclusions: Option<&PushdownExclusions>,
 ) -> Result<Vec<(i64, f32)>> {
     validate_embedding_prefix(query, dims)?;
-    let (sql, args) = build_knn_sql(query, dims, quant, k, filter, exclusions);
+    let mut expr = encode_expr(dims, quant).replace("{BLOB}", "1");
+    let mut blob = f32_blob(query);
+    // Keep the eligibility check, point reads and any MATCH fallback in one
+    // snapshot. A locally opened read-only transaction ends on drop.
+    let _snapshot;
+    if let (1024, "int8", 80, None, Some(path)) =
+        (dims, quant, k, exclusions, filter.and_then(CompiledFilter::exact_path))
+    {
+        _snapshot = conn.is_autocommit().then(|| conn.unchecked_transaction()).transpose()?;
+        let mut stmt = conn.prepare(
+            "SELECT v.rowid FROM chunks c INDEXED BY idx_chunks_path
+             JOIN vectors v ON v.chunk_id = c.chunk_id
+             WHERE c.path = ?1 AND EXISTS (SELECT 1 FROM docs WHERE path = ?1) LIMIT 81",
+        )?;
+        let ids = stmt.query_map([path], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        if ids.len() <= k {
+            blob = conn.query_row(&format!("SELECT {expr}"), [&blob], |r| r.get(0))?;
+            expr = stored_expr_for(quant, "?1");
+            if let Some(hits) = point_distances(conn, &ids, &blob)? {
+                return Ok(hits);
+            }
+        }
+    }
+    let (sql, args) = build_knn_sql(blob, &expr, k, filter, exclusions);
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(rusqlite::params_from_iter(args.iter()), |r| {
         Ok((r.get::<_, i64>(0)?, r.get::<_, f32>(1)?))
@@ -104,17 +131,32 @@ pub(crate) fn knn_with_filter(
     Ok(out)
 }
 
+fn point_distances(conn: &Connection, ids: &[i64], query: &[u8]) -> Result<Option<Vec<(i64, f32)>>> {
+    let mut stmt = conn.prepare(
+        "SELECT vec_distance_cosine(embedding, vec_int8(?1)) FROM vec WHERE rowid = ?2",
+    )?;
+    let mut hits = Vec::with_capacity(ids.len());
+    for &id in ids {
+        match stmt.query_row((query, id), |r| r.get::<_, Option<f32>>(0)).optional()? {
+            None => continue, // mapping exists, embedding is still pending
+            Some(Some(d)) if d.is_finite() => hits.push((id, d)),
+            _ => return Ok(None),
+        }
+    }
+    hits.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+    // Only MATCH knows vec0's tie order.
+    Ok((!hits.windows(2).any(|w| w[0].1 == w[1].1)).then_some(hits))
+}
+
 fn build_knn_sql(
-    query: &[f32],
-    dims: usize,
-    quant: &str,
+    blob: Vec<u8>,
+    expr: &str,
     k: usize,
     filter: Option<&CompiledFilter>,
     exclusions: Option<&PushdownExclusions>,
 ) -> (String, Vec<Value>) {
-    let expr = encode_expr(dims, quant).replace("{BLOB}", "1");
     let mut sql = format!("SELECT rowid, distance FROM vec WHERE embedding MATCH {expr} AND k = ?2");
-    let mut args = vec![Value::Blob(f32_blob(query)), Value::Integer(k.max(1) as i64)];
+    let mut args = vec![Value::Blob(blob), Value::Integer(k.max(1) as i64)];
     let excl = exclusions.filter(|e| !e.is_empty());
 
     if filter.is_some() || excl.is_some() {
@@ -637,6 +679,77 @@ mod tests {
     }
 
     #[test]
+    fn exact_path_points_match_vec0_and_defer_ambiguous_cases() -> Result<()> {
+        let p = tmpdb("exact-path");
+        let conn = open_rw(&p, 1024, "int8")?;
+        conn.execute_batch(
+            "INSERT INTO docs(path, doc_hash, mtime, size, indexed_at) VALUES('a', 'h', 0, 0, 'now');
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<81)
+             INSERT INTO chunks(chunk_id,path,seq,line_start,line_end,text,text_hash)
+             SELECT i, 'a', i, 1, 1, '', '' FROM n;
+             INSERT INTO vectors(rowid,chunk_id,vhash) SELECT 500-id,chunk_id,'' FROM chunks WHERE id<=80;",
+        )?;
+        let mut q = [0.0; 1024];
+        q[0] = 1.0;
+        let mut blob = [0_u8; 1024];
+        blob[0] = 100;
+        for i in 1..=79 {
+            blob[1] = i;
+            conn.execute(
+                "INSERT INTO vec(rowid,embedding) VALUES(?1,vec_int8(?2))",
+                rusqlite::params![500 - i64::from(i), &blob[..]],
+            )?;
+        }
+        let search = |input: &str, k, excl: Option<&PushdownExclusions>| {
+            let f = crate::filter::compile(input, "c")?;
+            knn_with_filter(&conn, &q, 1024, "int8", k, f.as_ref(), excl)
+        };
+        let exact = "((PATH == 'a'))";
+        let bits = |v: Vec<(i64, f32)>| {
+            v.into_iter().map(|(id, d)| (id, d.to_bits())).collect::<Vec<_>>()
+        };
+        let expected = bits(search(exact, 400, None)?);
+        assert_eq!(expected.len(), 79); // 80 mappings, one pending, one unmapped chunk
+        assert_eq!(bits(search(exact, 80, None)?), expected);
+        assert!(conn.is_autocommit());
+        let tx = conn.unchecked_transaction()?;
+        // Hide MATCH-only columns while retaining the actual vec0 point reads.
+        conn.execute_batch("CREATE TEMP VIEW vec AS SELECT rowid, embedding FROM main.vec")?;
+        assert_eq!(bits(search(exact, 80, None)?), expected);
+        assert!(!conn.is_autocommit());
+        let expect_match = |input, k, excl| {
+            let err = search(input, k, excl).unwrap_err();
+            assert!(err.to_string().contains("no such column: distance"), "{input}: {err:#}");
+        };
+        for input in [
+            "path != 'b'", "path startswith 'a'", "date == 'a'", "tag == 'a'",
+            "path == 'a' && has:tags", "has:path || path == 'a'", "path == 'a' || path == 'b'",
+        ] {
+            expect_match(input, 80, None);
+        }
+        expect_match(exact, 400, None);
+        let excl = pushdown_bare_exclusions(&["blocked".into()], Default::default());
+        expect_match(exact, 80, Some(&excl));
+        conn.execute("INSERT INTO main.vec(rowid,embedding) VALUES(420,vec_int8(zeroblob(1024)))", [])?;
+        expect_match(exact, 80, None); // undefined cosine
+        conn.execute("DELETE FROM main.vec WHERE rowid=420", [])?;
+        conn.execute("INSERT INTO main.vec(rowid,embedding) VALUES(420,vec_int8(?1))", [&blob[..]])?;
+        expect_match(exact, 80, None); // two identical distances
+        conn.execute("DROP VIEW temp.vec", [])?;
+        assert_eq!(bits(search(exact, 80, None)?), bits(search(exact, 400, None)?));
+        // With 81 mappings even preparing a point read would fail on `embedding`.
+        conn.execute("INSERT INTO vectors VALUES(419, '81', '')", [])?;
+        conn.execute("CREATE TEMP VIEW vec AS SELECT rowid FROM main.vec", [])?;
+        expect_match(exact, 80, None);
+        conn.execute("DELETE FROM docs", [])?;
+        assert!(search(exact, 80, None)?.is_empty());
+        tx.commit()?;
+        drop(conn);
+        std::fs::remove_file(p)?;
+        Ok(())
+    }
+
+    #[test]
     fn document_filter_probes_one_chunk_then_expands_matching_paths() {
         let p = tmpdb("doc-filter-plan");
         let conn = open_rw(&p, 8, "int8").unwrap();
@@ -651,7 +764,7 @@ mod tests {
             ("has:title && Text between 'a'..'z'", None, false),
         ] {
             let filter = crate::filter::compile(input, "c").unwrap();
-            let (sql, args) = build_knn_sql(&[1.; 8], 8, "int8", 10, filter.as_ref(), exclusions);
+            let (sql, args) = build_knn_sql(vec![1; 8], "vec_int8(?1)", 10, filter.as_ref(), exclusions);
             let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
             let plan = stmt
                 .query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(3))
@@ -672,8 +785,7 @@ mod tests {
             &["blocked".to_string(), "草稿".to_string()],
             crate::tokenize::TokenizeOptions::default(),
         );
-        let q = [1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let (sql, args) = build_knn_sql(&q, 8, "int8", 10, None, Some(&excl));
+        let (sql, args) = build_knn_sql(vec![1; 8], "vec_int8(?1)", 10, None, Some(&excl));
         let explain_sql = format!("EXPLAIN QUERY PLAN {sql}");
         let mut stmt = conn.prepare(&explain_sql).unwrap();
         let plan: Vec<String> = stmt
