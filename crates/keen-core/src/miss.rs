@@ -75,6 +75,7 @@ pub fn analyze(cfg: &Config, index_dir: &Path, req: &MissRequest<'_>) -> Result<
             continue;
         }
         let opened = schema::open_ro(&db).and_then(|conn| {
+            conn.execute_batch("BEGIN DEFERRED")?;
             let n = conn.query_row("SELECT COUNT(*) FROM chunks WHERE path = ?1", [target], |r| r.get::<_, i64>(0))?;
             Ok((conn, n))
         });
@@ -167,6 +168,7 @@ pub fn analyze(cfg: &Config, index_dir: &Path, req: &MissRequest<'_>) -> Result<
 
 /// Only miss analysis constructs a trace. Keep the target's evidence, never a
 /// second copy of the candidate set. A file survives if any of its chunks does.
+#[derive(Clone)]
 pub(crate) struct Trace {
     query: String,
     pub target: String,
