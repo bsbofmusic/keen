@@ -4080,7 +4080,7 @@ mod background_refresh_tests {
         plan.scan.latest_release_only = true;
         plan.embed = pass;
         fs::remove_file(vault.join("gone.md")).unwrap();
-        fs::set_permissions(vault.join(new), fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(vault.join(new), fs::Permissions::from_mode(0o000)).unwrap();
         if File::open(vault.join(new)).is_err() { // Root can bypass permission bits.
             let r = index_collection(&plan, IndexMode::Manual).unwrap();
             assert_eq!((r.errors, r.removed, r.embedded, r.pending_chunks), (1, 1, 0, 0), "{r:?}");
@@ -4164,7 +4164,7 @@ mod background_refresh_tests {
         fs::write(vault.join("ok.md"), "healthy text").unwrap();
         assert_eq!(index_collection(&plan, IndexMode::Manual).unwrap().pending_chunks, 2);
         let perms = fs::metadata(&bad).unwrap().permissions();
-        fs::set_permissions(&bad, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(&bad, fs::Permissions::from_mode(0o000)).unwrap();
         if File::open(&bad).is_ok() { // Root can bypass permission bits.
             fs::remove_dir_all(root).unwrap();
             return;
@@ -4185,7 +4185,7 @@ mod background_refresh_tests {
         assert!(load_failed_docs(&open_ro(&db).unwrap()).is_empty());
 
         // Once embedded, an unchanged note needs no file open on idle refreshes.
-        fs::set_permissions(&bad, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(&bad, fs::Permissions::from_mode(0o000)).unwrap();
         let idle = index_collection(&plan, IndexMode::Background).unwrap();
         assert_eq!((idle.errors, idle.unchanged, idle.embedded), (0, 2, 0));
         fs::remove_dir_all(root).unwrap();
