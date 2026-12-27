@@ -1696,6 +1696,9 @@ impl<'a> Engine<'a> {
         };
         let dims = self.cfg.dims_for(collection);
 
+        if schema::is_legacy(&conn).unwrap_or(false) {
+            slot.notes.push(format!("legacy_index:{name}:run keen migrate --collection {name}"));
+        }
         // Cheap existence probe, not a count: these tables hold hundreds of
         // thousands of rows and the answer is only "any at all".
         let stored_vectors = collection.embed && vector::any_stored(&conn);
@@ -1906,10 +1909,7 @@ impl<'a> Engine<'a> {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
         ).ok()?;
         let (kind, name, suffixes): (_, _, &[&str]) = if let Some(name) = collection {
-            let app: i64 = conn.query_row("PRAGMA application_id", [], |r| r.get(0)).ok()?;
-            if app != schema::APPLICATION_ID {
-                return None;
-            }
+            schema::is_legacy(&conn).ok()?;
             conn.prepare("SELECT docs.path, chunks.chunk_id FROM docs JOIN chunks USING(path)").ok()?;
             ("collection", name, &["-wal", "-shm", ".sync"])
         } else {
@@ -2281,8 +2281,7 @@ fn apply_autocut(hits: &mut Vec<Hit>, opts: &crate::autocut::AutoCutOptions) -> 
     before - hits.len()
 }
 
-/// One resolved vector-arm row: chunk identity plus the raw KNN distance from
-/// sqlite-vec. The collection is filled by the caller that owns the slot.
+/// Chunk identity and raw cosine distance. The caller owns the collection slot.
 struct VectorRow {
     text_hash: String,
     chunk_id: String,

@@ -138,6 +138,9 @@ pub fn collection_check(s: &CollectionStats, embed_configured: bool) -> Value {
     if s.profile_mismatch {
         detail.push_str(" profile_mismatch (restore the embedding profile or rebuild in a fresh index directory)");
     }
+    if s.vector_backend == "sqlite-vec" {
+        detail.push_str(&format!(" legacy read-only index (run keen migrate --collection {})", s.name));
+    }
     if s.failed_documents > 0 {
         detail.push_str(&format!(" failed_documents={} (repair and re-index)", s.failed_documents));
     }
@@ -156,6 +159,8 @@ pub fn collection_check(s: &CollectionStats, embed_configured: bool) -> Value {
 pub fn status_report(cfg: &Config, index_dir: &Path) -> Value {
     let engine = Engine::new(cfg, index_dir.to_path_buf());
     let stats = engine.status();
+    let modern = stats.iter().any(|s| s.vector_backend == "turso");
+    let legacy = stats.iter().any(|s| s.vector_backend == "sqlite-vec");
     let sw = keen_core::switches::Switches::resolve(cfg, None, keen_core::switches::Mode::Hybrid);
     let mut capabilities = keen_core::mechanisms::capabilities_with_switches(cfg, index_dir, &sw);
     if stats.iter().any(|s| s.profile_mismatch || (s.error.is_some() && !s.stale)) {
@@ -170,6 +175,9 @@ pub fn status_report(cfg: &Config, index_dir: &Path) -> Value {
         "index_dir": index_dir.display().to_string(),
         "full_blood": sw.full_blood,
         "vectors_enabled": cfg.vectors_enabled(),
+        "vector_backend": match (modern, legacy) {
+            (true, true) => "mixed", (false, true) => "sqlite-vec", _ => "turso",
+        },
         "reranker_enabled": sw.rerank,
         "switches": sw.states,
         "mechanisms": keen_core::mechanisms::global_with_switches(cfg, &sw),

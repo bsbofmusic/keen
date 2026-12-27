@@ -512,6 +512,7 @@ pub fn collections(cfg: &Config, stats: &[crate::model::CollectionStats]) -> Vec
             "docs": s.docs,
             "chunks": s.chunks,
             "vectors": s.vectors,
+            "vector_backend": if s.stale { None } else { Some(s.vector_backend) },
             // Every chunk owns one stored vector (identical text is embedded
             // once and then copied, not shared), so `chunks - vectors` is the
             // number of chunks still waiting for an embedding: fresh text or an

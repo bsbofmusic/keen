@@ -1666,6 +1666,25 @@ fn prune_lists_and_removes_orphans_only() {
 /// `status` reports every optional capability, so "switched off" is distinct
 /// from "broken".
 #[test]
+fn migration_is_explicit_and_idempotent_without_embedding() {
+    let stub = Stub::start();
+    let sb = stub_sandbox("migrate", &stub);
+    sb.verb("migrate", &[]).assert_code(2);
+    sb.verb("migrate", &["--collection", "wiki"]).assert_code(1);
+    assert!(!sb.index_dir.join("collections/wiki.sqlite").exists());
+    sb.index(&["--no-embed"]);
+    sb.verb("migrate", &["--collection", "all,typo"]).assert_code(1);
+    for selection in ["wiki", "all"] {
+        let report = sb.verb("migrate", &["--collection", selection]).assert_code(0).json();
+        assert_eq!(report["vector_backend"], "turso");
+        assert_eq!(report["collections"][0]["converted"], 0);
+    }
+    let status = sb.verb("status", &[]).assert_code(0).json();
+    assert_eq!(status["collections"][0]["vector_backend"], "turso");
+    assert_eq!(stub.embedded(), 0);
+}
+
+#[test]
 fn status_reports_capabilities() {
     let s = Sandbox::offline("caps", &notes());
     let out = s.verb("status", &[]);

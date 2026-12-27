@@ -33,6 +33,8 @@ pub mod query;
 pub mod search;
 pub mod switches;
 pub mod tokenize;
+mod turso_codec;
+mod turso_store;
 pub mod vector;
 
 #[cfg(test)]

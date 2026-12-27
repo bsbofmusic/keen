@@ -1,8 +1,9 @@
 //! `keen` command line interface.
 //!
-//! Nine verbs:
+//! Commands:
 //!   init    create the config and build the initial keyword index
 //!   index   build/refresh the derived index
+//!   migrate  convert legacy vectors locally without reading any notes
 //!   search  query
 //!   get     fetch chunk text by id or by path
 //!   status  per-collection snapshot
@@ -68,6 +69,8 @@ enum Command {
     Init(InitArgs),
     /// Build or refresh the derived index
     Index(IndexArgs),
+    /// Upgrade existing vector indexes in place, one transaction per collection, without model calls
+    Migrate(MigrateArgs),
     /// Search the indexed collections
     Search(SearchArgs),
     /// Fetch chunk text by id, or an exact line window of a note by path
@@ -152,6 +155,15 @@ struct Common {
     #[arg(long)]
     #[allow(dead_code)]
     json: bool,
+}
+
+#[derive(Args, Debug)]
+struct MigrateArgs {
+    /// Existing collections to upgrade. Pass `all` to include every configured collection.
+    #[arg(long = "collections", visible_alias = "collection", value_name = "NAME", value_delimiter = ',', required = true)]
+    collections: Vec<String>,
+    #[command(flatten)]
+    common: Common,
 }
 
 #[derive(Args, Debug)]
@@ -416,6 +428,7 @@ fn run(command: Command) -> Result<()> {
     match command {
         Command::Init(a) => cmd_init(a),
         Command::Index(a) => cmd_index(a),
+        Command::Migrate(a) => cmd_migrate(a),
         Command::Search(a) => cmd_search(a),
         Command::Get(a) => cmd_get(a),
         Command::Status(c) => cmd_status(&c),
@@ -489,6 +502,30 @@ fn print_json_capped(v: &Value) {
 }
 
 // ------------------------------------------------------------------- commands
+
+fn cmd_migrate(args: MigrateArgs) -> Result<()> {
+    let (cfg, dir) = load_config(&args.common)?;
+    let requested = requested_collections(args.collections)?;
+    let all = requested.iter().any(|n| n == "all");
+    for name in &requested {
+        if name != "all" && cfg.collection(name).is_none() {
+            bail!("unknown collection `{name}`");
+        }
+    }
+    let engine = Engine::new(&cfg, dir);
+    let mut reports = Vec::new();
+    for c in &cfg.collections {
+        if !all && !requested.contains(&c.name) { continue; }
+        let path = engine.db_path(&c.name);
+        if all && !path.try_exists()? && !requested.contains(&c.name) { continue; }
+        let converted = keen_core::schema::migrate(&path)
+            .with_context(|| format!("migrate collection `{}`", c.name))?;
+        reports.push(json!({"name": c.name, "converted": converted}));
+    }
+    if reports.is_empty() { bail!("no existing collections to migrate"); }
+    print_json(&json!({"ok":true, "vector_backend":"turso", "collections":reports}));
+    Ok(())
+}
 
 fn cmd_index(args: IndexArgs) -> Result<()> {
     let (cfg, index_dir) = load_config(&args.common)?;

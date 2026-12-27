@@ -13,6 +13,7 @@ ignore.workspace = true
 pulldown-cmark.workspace = true
 regex.workspace = true
 rusqlite.workspace = true
+scoped-tls.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true
 serde_json.workspace = true
@@ -21,6 +22,7 @@ sqlite-vec.workspace = true
 text-splitter.workspace = true
 ureq.workspace = true
 toml.workspace = true
+turso_core.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # `setsid` and `setpriority` for the detached background refresh child, and

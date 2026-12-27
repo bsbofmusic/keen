@@ -1,16 +1,29 @@
 # keen architecture and reference
 
-`keen` reads Markdown and keeps a derived SQLite index for each collection. The CLI and the five read-only MCP tools share the same Rust search engine. SQLite FTS5 weighted BM25 works offline. An embedding provider adds exact vector search through `sqlite-vec`. A reranker can score passages from either source.
+`keen` reads Markdown and keeps a local SQLite index per collection. The CLI and five read-only MCP tools share the Rust search engine. SQLite FTS5 provides offline weighted BM25. Keen 0.7.0 embeds Turso Core 0.8.4 for exact vector search in new and migrated indexes. Storage needs no cloud account or service. Embedding and reranking providers remain optional.
 
-**Upgrading from v0.6.2–v0.6.4 to v0.6.5.** Keep the current embedding profile and `window` or `markdown` strategy. `FORMAT_REV` stays at `3`, `fts_rev` and `links_rev` at `2`. Existing indexes and vectors work immediately. Unchanged notes retain their stored line ranges and links. If an older index split a structured source at a comma, [repair that note](#repair-a-missing-backlink). See the [changelog](../CHANGELOG.md#v065-2026-12-27) for the other changes.
+**Upgrading to 0.7.0.** Keep the current model settings and chunking strategy. Restart long-running MCP processes. Keen can search legacy and current collections together. [Migrate legacy collections](#migrate-an-existing-index) before refreshing them, including keyword-only indexes.
 
-For Linux filenames containing a literal `\`, run `keen index --collection <name>` once after upgrading. The collection-wide incremental pass removes stale paths recorded with `/`. A targeted `--path` pass cannot remove them.
+### Migrate an existing index
+
+Check `vector_backend` in `keen status` or `keen_status`. Each built collection reports `sqlite-vec` (schema 1, read-only) or `turso` (schema 2, writable). The summary can report `mixed`. Search and background refresh never convert a collection. Stop older writers and keep a consistent backup outside the index directory before converting in place.
+
+```bash
+keen status
+keen migrate --collection notes
+keen status
+keen doctor
+```
+
+Migration is CLI-only. Specify one or more names with `--collection` or `--collections` (repeat or comma-separate), or use `keen migrate --collection all` for all existing configured indexes. A missing explicitly named index fails. Each collection commits separately. If a later one fails, earlier conversions stand. `collections[].converted` counts vectors. Zero can mean a keyword-only conversion or an already current index. Check the backend to confirm.
+
+Under the collection lock, Keen validates the legacy profile, `vec0` declaration and chunk mappings. It imports stored vectors, reads them back and checks the decoded bytes before replacing `vec0` and updating both format markers in one SQLite transaction. A failure rolls back that collection. Migration reads no notes, makes no model calls and preserves FTS, chunk IDs, links and pending embeddings. Run `keen index` separately to pick up source edits. Older binaries cannot open schema 2. To downgrade, restore the pre-migration backup or rebuild separately with the older binary.
 
 ## Install
 
 The [Quick Start](../README.md#quick-start-3-steps) covers the shell and PowerShell installers. Linux builds use static musl on x86-64 and ARM64. macOS supports Intel and Apple Silicon. Windows uses x86-64 MSVC.
 
-Building from source requires Rust 1.90+ and a C toolchain for bundled SQLite and `sqlite-vec`.
+Building from source requires a Rust toolchain compatible with the locked dependencies and a C toolchain for bundled SQLite and legacy `sqlite-vec` support.
 
 ```bash
 cargo build --release --locked
@@ -201,11 +214,13 @@ CLI data goes to stdout as JSON. Top-level argument parsing errors such as `--li
 
 For budgeted document reads, Keen counts chunks and orders their IDs and line starts on one snapshot. It fetches bodies through the first chunk that cannot fit. Narrow metadata still has to be sorted on existing indexes.
 
-The optional `KEEN_OPTIMIZE=1` experiment runs ordinary `PRAGMA optimize` only after a successful manual collection pass that inserts or updates at least two documents. Background refresh, targeted updates and reads never request it. SQLite decides whether to update statistics. In a four-pair WeChat export comparison on the previous filtered MATCH query, one chunk went from 122.87 to 254.88 ms while a 19-chunk case improved from 426.34 to 98.60 ms. These measurements cover individual query plans. The experiment defaults off. Test on a disposable copy since generated statistics persist.
+### Local vector storage
+
+SQLite holds documents, chunks, links, FTS5, the `vectors` mapping and the IDs with stored embeddings in `vec`. Turso owns the native SQL table `embeddings(id INTEGER PRIMARY KEY, embedding BLOB NOT NULL)` and its B-tree. A file adapter stores Turso’s persistent pages in the outer SQLite table `turso_pages(pos, data)`. A collection can remain empty of Turso pages until the first vector write.
+
+Keen computes embeddings outside the write transaction. It validates and normalizes the configured prefix, then encodes dense `f32` or signed `int8` values. Turso Float8 represents the signed bytes with a bias, preserving existing quantized values during migration. Turso checkpoints its writes inside the outer collection transaction so the vector pages and membership changes commit together. Reads use the same collection snapshot for filters, chunk mappings and vector pages.
 
 ### Exact lookup and lexical recall
-
-For a single `path == 'note.md'` filter with a plain query, `int8[1024]` and the standard 80-candidate window, Keen looks up vector row IDs through the chunk mapping and computes exact cosine distances. The 81st chunk, any tied or undefined distance, query operators, date filters and compound predicates use the original vec0 MATCH path. The graph lookup runs after rerank selection and covers all eligible fused hits if the reranker is skipped or fails.
 
 With mode omitted, pure quoted phrases, error codes like `E0425`, paths like `a/b/c` and rooted routes like `/mcp/keen` qualify for the strict exact shortcut. It skips query embedding, cache, KNN and reranking while preserving the configured background refresh. `--mode hybrid`, `--rerank on` and live smoke queries opt out. `--mode lexical` skips all model calls and rejects `--rerank on`.
 
@@ -225,7 +240,9 @@ If strict matching fails, OR can widen the search. For long unspaced CJK queries
 
 Filters apply to both recall arms. `path`, `title`, `heading`, `text`, `tag`/`tags`, typed frontmatter (`status`, `confidence`, `source_type`, `date`, `updated`, `valid_from`, `valid_until`) and other frontmatter keys are available. `keen_metadata` lists actual keys and values. Use `has:created` for existence and `status == 'stable'` for equality.
 
-The vector arm passes eligible row IDs to `sqlite-vec` through `rowid IN` **before** top-k selection. For predicates using only document fields and no pushed-down exclusions, `docs` drives a lookup of one representative chunk per path. Keen evaluates its metadata JSON once per document and expands matching paths through `idx_chunks_path`. `heading`, `text` or pushed-down exclusions require per-chunk checks. Both paths use the existing schema.
+SQLite determines eligible vector IDs **before** top-k selection. A simple `path == 'note.md'` can use `idx_chunks_path` directly. Document-only predicates can check one representative chunk per path and expand matching paths. `heading`, `text` and pushed-down exclusions require per-chunk checks.
+
+On schema 2, Keen can seek selected IDs or scan the Turso table in key order, scoring only eligible vectors by exact cosine distance and retaining the nearest k. Schema 1 uses `sqlite-vec` MATCH with `rowid IN` for filtered queries. The collection format selects the backend. If query embedding or vector lookup fails, check `notes` for `vector_unavailable`. FTS5 results can still be returned. A profile mismatch skips vector retrieval for the affected collection.
 
 The usual window is 80 per arm per collection. With operators, vector search can fetch up to 400 eligible neighbours for original-field checks before retaining 80. If a full lexical window covers fewer than `min(window, 8)` files, keen retries at eight times the window size, capped at 800, and keeps the wider result only if it covers more files.
 
@@ -287,7 +304,7 @@ After quotas, MMR considers up to `max(limit, 40)` survivors. It reuses passages
 
 ## Design invariants
 
-- **Read-only vault.** Search opens collection indexes read-only. Indexing checks `application_id = 0x4B45454E` before writing. Each database lives under `collections/` in the index directory. Query caching, logs and detached indexing operate outside the source notes.
+- **Read-only vault.** Search opens collection indexes read-only. Keen checks `application_id` and `schema_version` together (`0x4B45454E` for schema 1, `0x4B454532` for schema 2). Each database lives under `collections/` in the index directory. Query caching, logs and detached indexing operate outside the source notes.
 - **Compatible vector spaces.** `profile_hash` binds provider, model, dimensions and quantization. A mismatch refuses indexing and skips that collection’s vector arm during search. Restore the previous settings or build into a fresh `KEEN_INDEX_DIR` and use it for subsequent calls. To switch an offline collection to hybrid, also set `embed = true`.
 - **Content-addressed vectors.** `chunk_id` depends on path, sequence and `text_hash`. Compatible identical text is embedded once and copied to separate vector rows. An edit that only shifts line numbers preserves vectors and avoids rewriting FTS entries. The query-cache key includes the endpoint and effective query instruction. The LRU cache uses `query_cache.db` with a minimum capacity of 16.
 
@@ -303,7 +320,7 @@ The writer shares `doc_hash_of` and a CommonMark pass for headings and links. In
 
 `keen index` compares file size and modification timestamps, then uses content hashes to avoid redundant work. `.gitignore`, `.ignore` and `.keenignore` apply inside the collection root when `respect_ignore` is enabled. `exclude_globs` always apply. A manual full index lists affected Markdown files in `ignored_by_ignore_files`. Background refreshes apply the same rules and log warnings but skip the extra walk to list ignored paths and the unused CLI report. An incomplete directory walk stops the update before unseen files can count as deletions.
 
-Manual batches check all selected names, directories and storage dimensions before starting the first collection. The stored prefix must fit both the known native width and sqlite-vec's limit of 8,192 dimensions. A wider model can still use a supported MRL prefix. While `embed = false`, local copies of moved passages retain the original vector encoding. Background refresh handles each collection independently. Writes are incremental across collections, so a runtime error can leave completed work in place.
+Manual batches check all selected names, directories and storage dimensions before starting the first collection. The stored prefix must fit both the known native width and Keen’s limit of 8,192 dimensions. A wider model can still use a supported MRL prefix. While `embed = false`, local copies of moved passages retain the original vector encoding. Background refresh handles each collection independently. Writes are incremental across collections, so a runtime error can leave completed work in place.
 
 `failed_documents` records unreadable, invalid UTF-8 or oversized files (64 MiB limit) for retry. A partial manual pass reports `ok: false`, `partial: true` and exits nonzero. The previous indexed copy can remain searchable. Neither embedding dispatch nor the send limit includes that failed path until it is successfully refreshed. Repeated `--path` flags require one named collection and follow its scan rules. `--force` clears only the selected files’ chunks, links and vectors before rebuilding them.
 
@@ -363,20 +380,18 @@ Read `found`, `dropped_at`, `stages[].detail` and `notes`. A miss is a successfu
 
 ## Measured numbers
 
-- **v0.6.2 miss trace.** In an uncached two-candidate vector-only test, the reranker returned 0.90 and 0.25. v0.6.1 made three embedding requests and three reranking requests and blamed the ten-result limit, although only one hit survived. v0.6.2 made one request to each model and reported `vector_verification` for the second file. The counts apply to this test.
-- **v0.6.1 document filtering.** On a 157,933-chunk reference collection, one metadata filter selected 9,122 chunks. Four alternating runs of the old and new SQL with the same query vector reduced median filtered KNN time from 1,618 to 201 ms (about 8×). All 80 row IDs and distances matched in order each time. This measures the filtered KNN step only.
-- **[v0.6.1 Linux assets](https://github.com/bsbofmusic/keen/releases/tag/v0.6.1).** Unpacked static binaries measured 17,066,432 bytes (16.28 MiB) on x86-64 and 14,096,856 bytes (13.44 MiB) on ARM64.
-- **[Historical benchmark, 2026-12-02](https://github.com/bsbofmusic/keen/blob/38c266eb6fe9cd334a181ffe12a17361dd4ba9b1/README.md#measured-production-benchmarks).** On a 2-vCPU host with 21,073 documents and 458,872 chunks, a single lexical query took 17 ms. Hybrid search with reranking measured 556 ms median over 16 queries at four-way concurrency. Reported peak RSS was 16.1 MB. These timings depend on the corpus, hardware and provider.
-- **[v0.6.0 Linux assets](https://github.com/bsbofmusic/keen/releases/tag/v0.6.0).** Unpacked static binaries measured 16,951,488 bytes on x86-64 and 14,014,680 bytes on ARM64.
+The [historical benchmark](https://github.com/bsbofmusic/keen/blob/38c266eb6fe9cd334a181ffe12a17361dd4ba9b1/README.md#measured-production-benchmarks) predates Turso support. For a backend comparison, use the same Keen 0.7.0 binary against a legacy collection and a migrated copy. Keep the query vectors, filters and candidate limits fixed. Report local vector lookup and end-to-end search separately.
 
 ## Upstream dependencies
 
-Direct external dependencies from [Cargo.lock](../Cargo.lock) for v0.6.5, including target-specific crates. [Dependabot](../.github/dependabot.yml) checks Cargo and GitHub Actions weekly.
+Direct external dependencies from [Cargo.lock](../Cargo.lock) for v0.7.0, including target-specific crates. [Dependabot](../.github/dependabot.yml) checks Cargo and GitHub Actions weekly.
 
 | Crate | Locked version | Role |
 |---|---|---|
 | `rusqlite` | 0.44.0 | Bundled SQLite, FTS5 and index access |
-| `sqlite-vec` | 0.1.9 (exact pin) | Exact filtered KNN |
+| `turso_core` | 0.8.4 (exact pin) | Embedded SQL vector table, vector encoding and cosine distance |
+| `scoped-tls` | 1.0.1 | Scope page access to the active collection connection |
+| `sqlite-vec` | 0.1.9 (exact pin) | Legacy vector reads and migration |
 | `ureq` | 3.6.0 | Shared synchronous HTTP/TLS client |
 | `serde` | 1.0.230 | Serialization and deserialization |
 | `serde_json` | 1.0.157 | CLI, MCP and provider payloads |
@@ -400,7 +415,7 @@ Direct external dependencies from [Cargo.lock](../Cargo.lock) for v0.6.5, includ
 
 ### Upgrade and retirement criteria
 
-See the [Keen roadmap](../README.md#keen-roadmap), [upstream candidates](../README.md#upstream-candidates) and [local workarounds](../README.md#when-to-remove-local-code) for current decisions. Use v0.6.4 as the baseline for future comparisons. The [bilingual questions](SEMANTIC-CHECK.md) isolate one failure mode. Include ordinary keyword matches and actual end-to-end searches when comparing releases.
+The [bilingual questions](SEMANTIC-CHECK.md) isolate one failure mode. Include ordinary keyword matches and actual end-to-end searches when comparing releases.
 
 | Change under evaluation | Hold constant | Compare before deciding |
 | --- | --- | --- |

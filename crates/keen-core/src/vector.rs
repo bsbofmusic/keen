@@ -1,24 +1,21 @@
-//! Vector storage and KNN over sqlite-vec.
-//!
-//! Measured capabilities of sqlite-vec 0.1.9 that this module depends on:
-//!   * `vec0(embedding int8[N])` and `bit[N]` are supported.
-//!   * the int8 quantizer is `vec_quantize_int8(vec_f32(v), 'unit')`.
-//!     `vec_quantize_i8` does **not** exist.
-//!   * `vec_slice(v, 0, d)` + `vec_normalize(v)` implement MRL truncation.
-//!
-//! Encoding a vector is therefore three SQL calls' worth of semantics expressed
-//! as one INSERT expression, so that storage and query agree byte-for-byte.
+//! The collection snapshot owns membership and filtering. Turso owns the
+//! vector B-tree, the encoded payloads and exact cosine distance.
 
 use crate::filter::CompiledFilter;
-use anyhow::{bail, Result};
+use crate::{schema, turso_codec, turso_store};
+use anyhow::{bail, ensure, Context, Result};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension};
 
-/// Build the SQL expression that turns a `float32` blob into the stored form.
-///
-/// `dims` is the storage dimension. When it is smaller than the model's native
-/// dimension, the vector is sliced (MRL) and re-normalized — normalization is
-/// mandatory after slicing, because truncating a unit vector un-normalizes it.
+pub(crate) fn import_legacy(conn: &Connection, dims: usize, quant: &str, rows: &[(i64, Vec<u8>)]) -> Result<()> {
+    crate::turso_store::write(conn, |db| {
+        crate::turso_store::insert(db, rows.iter().map(|(id, raw)| {
+            Ok((*id, crate::turso_codec::pack(raw, dims, quant)?))
+        }))
+    })
+}
+
+/// Read-only compatibility with a pre-0.7 collection.
 pub fn encode_expr(dims: usize, quant: &str) -> String {
     let sliced = format!("vec_normalize(vec_slice(vec_f32(?{{BLOB}}), 0, {dims}))");
     match quant {
@@ -28,21 +25,7 @@ pub fn encode_expr(dims: usize, quant: &str) -> String {
     }
 }
 
-/// SQL expression that re-materialises a vector that is *already stored* in the
-/// column's own encoding, reading `source` (a blob column or a `?n` placeholder).
-///
-/// sqlite-vec reads a bare blob as float32, so `VALUES(?1, ?2)` fails on an
-/// `int8[N]` column with "expected to be of type int8, but a float32 vector was
-/// provided". Copying a stored vector therefore has to name its type explicitly.
-/// `quant` picks the constructor that matches the column: `int8[N]` or `float[N]`.
-pub fn stored_expr_for(quant: &str, source: &str) -> String {
-    match quant {
-        "f32" => format!("vec_f32({source})"),
-        _ => format!("vec_int8({source})"),
-    }
-}
-
-/// Validate the prefix sqlite-vec will normalize for this collection.
+/// Validate the prefix before MRL normalization for this collection.
 pub(crate) fn validate_embedding_prefix(vector: &[f32], dims: usize) -> Result<()> {
     let Some(prefix) = vector.get(..dims) else {
         bail!("embedding length {} is shorter than storage dimension {dims}", vector.len());
@@ -58,12 +41,7 @@ pub fn put(conn: &Connection, rowid: i64, blob: &[u8], dims: usize, quant: &str)
     if !blob.len().is_multiple_of(size_of::<f32>()) {
         bail!("embedding blob must contain whole f32 values");
     }
-    validate_embedding_prefix(&blob_to_f32(blob), dims)?;
-    let expr = encode_expr(dims, quant);
-    let sql = format!("INSERT OR REPLACE INTO vec(rowid, embedding) VALUES(?1, {expr})");
-    let blob_ph = sql.replace("{BLOB}", "2");
-    conn.execute(&blob_ph, rusqlite::params![rowid, blob])?;
-    Ok(())
+    write_embeddings(conn, dims, quant, &[(rowid, blob_to_f32(blob))]).map(|_| ())
 }
 
 pub(crate) use crate::lexical::{pushdown_bare_exclusions, PushdownExclusions};
@@ -79,9 +57,7 @@ pub fn knn(
     knn_with_filter(conn, query, dims, quant, k, None, None)
 }
 
-/// A `rowid IN` constraint lets sqlite-vec apply the metadata filter and any
-/// provably equivalent bare exclusions before selecting the nearest k vectors.
-/// The filter uses `c` as its chunk alias.
+/// Pin metadata, exclusions, vector pages and the chunk mapping together.
 pub(crate) fn knn_with_filter(
     conn: &Connection,
     query: &[f32],
@@ -92,72 +68,47 @@ pub(crate) fn knn_with_filter(
     exclusions: Option<&PushdownExclusions>,
 ) -> Result<Vec<(i64, f32)>> {
     validate_embedding_prefix(query, dims)?;
-    let mut expr = encode_expr(dims, quant).replace("{BLOB}", "1");
-    let mut blob = f32_blob(query);
-    // Keep the eligibility check, point reads and any MATCH fallback in one
-    // snapshot. A locally opened read-only transaction ends on drop.
-    let _snapshot;
-    if let (1024, "int8", 80, None, Some(path)) =
-        (dims, quant, k, exclusions, filter.and_then(CompiledFilter::exact_path))
-    {
-        _snapshot = conn.is_autocommit().then(|| conn.unchecked_transaction()).transpose()?;
-        let mut stmt = conn.prepare(
-            "SELECT v.rowid FROM chunks c INDEXED BY idx_chunks_path
-             LEFT JOIN vectors v ON v.chunk_id = c.chunk_id
-             WHERE c.path = ?1 AND EXISTS (SELECT 1 FROM docs WHERE path = ?1) LIMIT 81",
-        )?;
-        let ids = stmt.query_map([path], |r| r.get::<_, Option<i64>>(0))?
+    let _snapshot = conn.is_autocommit().then(|| conn.unchecked_transaction()).transpose()?;
+    let legacy = schema::is_legacy(conn)?;
+    let mut args = Vec::new();
+    if legacy {
+        args.extend([Value::Blob(f32_blob(query)), Value::Integer(k.max(1) as i64)]);
+    }
+    let eligible = eligible_sql(&mut args, filter, exclusions);
+    if legacy {
+        let expr = encode_expr(dims, quant).replace("{BLOB}", "1");
+        let mut sql = format!("SELECT rowid,distance FROM vec WHERE embedding MATCH {expr} AND k=?2");
+        if let Some(ids) = eligible { sql.push_str(&format!(" AND rowid IN ({ids})")); }
+        sql.push_str(" ORDER BY distance");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| Ok((r.get(0)?, r.get(1)?)))?;
+        return Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?);
+    }
+    if !conn.query_row("SELECT EXISTS(SELECT 1 FROM vec)", [], |r| r.get::<_,bool>(0))? { return Ok(Vec::new()); }
+    let ids = if let Some(sql) = eligible {
+        let mut stmt = conn.prepare(&sql)?;
+        let mut ids = stmt.query_map(rusqlite::params_from_iter(args), |r| r.get::<_, i64>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        if ids.len() <= k {
-            blob = conn.query_row(&format!("SELECT {expr}"), [&blob], |r| r.get(0))?;
-            expr = stored_expr_for(quant, "?1");
-            if let Some(hits) = point_distances(conn, &ids, &blob)? {
-                return Ok(hits);
-            }
-        }
-    }
-    let (sql, args) = build_knn_sql(blob, &expr, k, filter, exclusions);
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(args.iter()), |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, f32>(1)?))
-    })?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r?);
-    }
-    Ok(out)
+        if ids.is_empty() { return Ok(Vec::new()); }
+        ids.sort_unstable();
+        Some(ids)
+    } else { None };
+    turso_store::nearest(conn, turso_codec::encode(query, dims, quant)?, dims, quant, k.max(1), ids.as_deref())
 }
 
-fn point_distances(conn: &Connection, ids: &[Option<i64>], query: &[u8]) -> Result<Option<Vec<(i64, f32)>>> {
-    let mut stmt = conn.prepare(
-        "SELECT vec_distance_cosine(embedding, vec_int8(?1)) FROM vec WHERE rowid = ?2",
-    )?;
-    let mut hits = Vec::with_capacity(ids.len());
-    for &id in ids.iter().flatten() {
-        match stmt.query_row((query, id), |r| r.get::<_, Option<f32>>(0)).optional()? {
-            None => continue, // mapping exists, embedding is still pending
-            Some(Some(d)) if d.is_finite() => hits.push((id, d)),
-            _ => return Ok(None),
-        }
-    }
-    hits.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
-    // Only MATCH knows vec0's tie order.
-    Ok((!hits.windows(2).any(|w| w[0].1 == w[1].1)).then_some(hits))
-}
-
-fn build_knn_sql(
-    blob: Vec<u8>,
-    expr: &str,
-    k: usize,
+fn eligible_sql(
+    args: &mut Vec<Value>,
     filter: Option<&CompiledFilter>,
     exclusions: Option<&PushdownExclusions>,
-) -> (String, Vec<Value>) {
-    let mut sql = format!("SELECT rowid, distance FROM vec WHERE embedding MATCH {expr} AND k = ?2");
-    let mut args = vec![Value::Blob(blob), Value::Integer(k.max(1) as i64)];
+) -> Option<String> {
     let excl = exclusions.filter(|e| !e.is_empty());
+    if let (Some(path), None) = (filter.and_then(CompiledFilter::exact_path), excl) {
+        args.push(Value::Text(path.to_owned()));
+        let n = args.len();
+        return Some(format!("SELECT v.rowid FROM chunks c INDEXED BY idx_chunks_path
+            JOIN vectors v ON v.chunk_id=c.chunk_id WHERE c.path=?{n}
+            AND EXISTS (SELECT 1 FROM docs WHERE path=?{n})"));
+    }
 
     if filter.is_some() || excl.is_some() {
         let mut clauses: Vec<String> = Vec::new();
@@ -177,15 +128,14 @@ fn build_knn_sql(
             }
         }
         if let Some(excl) = excl {
-            excl.append_sql("c.id", &mut clauses, &mut args);
+            excl.append_sql("c.id", &mut clauses, args);
         }
-        sql.push_str(&format!(
-            " AND rowid IN (SELECT v.rowid FROM chunks c JOIN vectors v ON v.chunk_id = c.chunk_id WHERE {})",
+        return Some(format!(
+            "SELECT v.rowid FROM chunks c JOIN vectors v ON v.chunk_id = c.chunk_id WHERE {}",
             clauses.join(" AND ")
         ));
     }
-    sql.push_str(" ORDER BY distance ASC");
-    (sql, args)
+    None
 }
 
 /// Populate the `vec` table for every chunk that has a computed embedding.
@@ -200,21 +150,43 @@ pub fn write_embeddings(
     if items.is_empty() {
         return Ok(0);
     }
-    let expr = encode_expr(dims, quant);
-    let sql = format!("INSERT OR REPLACE INTO vec(rowid, embedding) VALUES(?1, {expr})");
-    let sql = sql.replace("{BLOB}", "2");
-    let tx = conn.unchecked_transaction()?;
-    let mut n = 0usize;
-    {
-        let mut stmt = tx.prepare(&sql)?;
-        for (rowid, v) in items {
-            validate_embedding_prefix(v, dims)?;
-            stmt.execute(rusqlite::params![rowid, f32_blob(v)])?;
-            n += 1;
-        }
+    persist(conn, dims, quant, items.iter().map(|(id, v)| Ok((*id, turso_codec::encode(v, dims, quant)?))))?;
+    Ok(items.len())
+}
+
+// A caller may already be writing a document. Preserve its other changes if
+// it catches an error, and never let it commit a partially written vector.
+fn atomic(conn: &Connection, change: impl FnOnce() -> Result<()>) -> Result<()> {
+    conn.execute_batch("SAVEPOINT keen_vectors")?;
+    let result = (|| {
+        ensure!(!schema::is_legacy(conn)?, "run keen migrate before writing");
+        change()?;
+        Ok(conn.execute_batch("RELEASE keen_vectors")?)
+    })();
+    if result.is_err() && !conn.is_autocommit() {
+        conn.execute_batch("ROLLBACK TO keen_vectors; RELEASE keen_vectors")?;
     }
-    tx.commit()?;
-    Ok(n)
+    result
+}
+
+fn persist(conn: &Connection, dims: usize, quant: &str, rows: impl Iterator<Item = Result<(i64, Vec<u8>)>>) -> Result<()> {
+    atomic(conn, || {
+        let (width, encoding) = shape(conn)?;
+        ensure!(dims == width && encoding == quant, "vector profile mismatch");
+        turso_store::write(conn, |db| {
+            let mut members = conn.prepare_cached("INSERT OR IGNORE INTO vec(rowid) VALUES(?1)")?;
+            turso_store::insert(db, rows.map(|row| {
+                let (id, bytes) = row?;
+                members.execute([id])?;
+                Ok((id, bytes))
+            }))
+        })
+    })
+}
+
+fn shape(conn: &Connection) -> Result<(usize, String)> {
+    let dims = schema::get_meta(conn, "dims").context("missing vector dimensions")?.parse()?;
+    Ok((dims, schema::get_meta(conn, "quant").context("missing vector quantization")?))
 }
 
 /// Chunks whose vector row is missing, oldest first, with their text.
@@ -223,7 +195,7 @@ pub fn write_embeddings(
 /// page; and a correlated point lookup into `vec` instead of
 /// `NOT IN (SELECT rowid FROM vec)`, which materialised every vector rowid of the
 /// collection on each call.
-pub const MISSING_VECTORS_SQL: &str = "SELECT c.id, c.chunk_id, c.text, COALESCE(v.vhash, c.text_hash), c.path
+pub const MISSING_VECTORS_SQL: &str = "SELECT c.id, c.chunk_id, c.text, COALESCE(v.vhash, c.text_hash), c.path, v.rowid
          FROM chunks c
          LEFT JOIN vectors v ON v.chunk_id = c.chunk_id
          WHERE c.id > ?1
@@ -293,6 +265,21 @@ impl<'a> MissingVectors<'a> {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The page cursor is a chunk id. The embedding destination is the mapped
+    /// vector id. Missing mappings must fail before a billable request.
+    pub(crate) fn for_embedding(&self, conn: &Connection, cursor: &mut i64, limit: usize)
+        -> Result<Vec<(i64, String, String, String)>> {
+        let mut stmt = conn.prepare_cached(&self.sql)?;
+        let mut rows = stmt.query(self.params(*cursor, limit as i64))?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            *cursor = row.get(0)?;
+            let id = row.get::<_, Option<i64>>(5)?.context("missing vector mapping, re-index the affected note")?;
+            out.push((id, row.get(1)?, row.get(2)?, row.get(3)?));
+        }
+        Ok(out)
     }
 }
 
@@ -364,18 +351,6 @@ pub fn count_vectors(conn: &Connection) -> Result<i64> {
     Ok(conn.query_row("SELECT COUNT(*) FROM vec", [], |r| r.get(0))?)
 }
 
-// ---------------------------------------------------------------------------
-// The storage boundary.
-//
-// Everything that touches the `vec` virtual table lives in this module, and the
-// rest of the engine only calls the functions below (plus `put`, `knn`,
-// `write_embeddings`, `chunks_missing_vectors`). Replacing sqlite-vec with
-// another ANN backend (usearch, a future sqlite-vec IVF index) changes this
-// file and the `CREATE VIRTUAL TABLE` line in `schema.rs`, nothing else: the
-// chunk, FTS and `vectors` (rowid <-> chunk_id <-> content hash) tables are
-// ordinary SQLite and stay as they are.
-// ---------------------------------------------------------------------------
-
 /// SQL predicate: a stored vector exists for the row id given by `rowid_expr`
 /// (a correlated point lookup; never write it as `IN (SELECT rowid FROM vec)`,
 /// which materialises the whole table for every row it is evaluated for).
@@ -413,12 +388,19 @@ pub(crate) fn find_reusable(
     Ok(None)
 }
 
-/// The stored (already encoded) bytes of one vector.
+/// Return already quantized bytes, suitable for exact reuse without embedding.
 pub fn read_blob(conn: &Connection, rowid: i64) -> Result<Option<Vec<u8>>> {
-    use rusqlite::OptionalExtension;
-    Ok(conn
-        .query_row("SELECT embedding FROM vec WHERE rowid = ?1", [rowid], |r| r.get(0))
-        .optional()?)
+    let _snapshot = conn.is_autocommit().then(|| conn.unchecked_transaction()).transpose()?;
+    if schema::is_legacy(conn)? {
+        return Ok(conn.query_row("SELECT embedding FROM vec WHERE rowid=?1", [rowid], |r| r.get(0)).optional()?);
+    }
+    if !conn.query_row("SELECT EXISTS(SELECT 1 FROM vec WHERE rowid=?1)", [rowid], |r| r.get::<_, bool>(0))? {
+        return Ok(None);
+    }
+    let blob = turso_store::get(conn, rowid)?.context("missing Turso vector")?;
+    let (dims, quant) = shape(conn)?;
+    if quant == "f32" { return Ok(Some(blob)); }
+    Ok(Some(turso_codec::unpack(&blob, dims, &quant)?))
 }
 
 /// `(vhash, bytes)` of a usable stored vector for one chunk, if any.
@@ -428,16 +410,11 @@ pub(crate) fn stored_for_chunk(
     dims: usize,
     quant: &str,
 ) -> Result<Option<(String, Vec<u8>)>> {
-    use rusqlite::OptionalExtension;
-    let stored: Option<(String, Vec<u8>)> = conn
-        .query_row(
-            "SELECT v.vhash, e.embedding FROM vectors v JOIN vec e ON e.rowid = v.rowid
-              WHERE v.chunk_id = ?1",
-            [chunk_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    Ok(stored.filter(|(_, blob)| reusable_blob(blob, dims, quant)))
+    let stored: Option<(String, i64)> = conn.query_row(
+        "SELECT vhash, rowid FROM vectors WHERE chunk_id=?1", [chunk_id], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).optional()?;
+    let Some((hash, id)) = stored else { return Ok(None) };
+    Ok(read_blob(conn, id)?.filter(|b| reusable_blob(b, dims, quant)).map(|b| (hash, b)))
 }
 
 fn reusable_blob(blob: &[u8], dims: usize, quant: &str) -> bool {
@@ -451,34 +428,26 @@ fn reusable_blob(blob: &[u8], dims: usize, quant: &str) -> bool {
     }
 }
 
-/// Write an already-encoded vector (bytes as read back by [`read_blob`]) into
-/// `rowid`. It has to be re-typed with the column's constructor: a bare blob is
-/// read as float32 and rejected by an `int8[N]` column. Never express this as
-/// `INSERT .. SELECT vec_int8(embedding) FROM vec`: SQLite materialises a SELECT
-/// that reads the table it inserts into, the int8 subtype is lost, and the
-/// insert fails every time.
+/// Reuse original bytes without a second quantization step.
 pub fn store_blob(conn: &Connection, rowid: i64, blob: &[u8], quant: &str) -> Result<()> {
-    let sql = format!("INSERT INTO vec(rowid, embedding) VALUES(?1, {})", stored_expr_for(quant, "?2"));
-    conn.execute(&sql, rusqlite::params![rowid, blob])?;
-    Ok(())
+    let (dims, _) = shape(conn)?;
+    let encoded = turso_codec::pack(blob, dims, quant)?;
+    persist(conn, dims, quant, std::iter::once(Ok((rowid, encoded))))
 }
 
 /// Delete the vector of a chunk (found through the `vectors` map).
 pub fn delete_for_chunk(conn: &Connection, chunk_id: &str) -> Result<()> {
-    conn.execute(
-        "DELETE FROM vec WHERE rowid = (SELECT rowid FROM vectors WHERE chunk_id = ?1)",
-        [chunk_id],
-    )?;
-    Ok(())
+    atomic(conn, || {
+        let id: Option<i64> = conn.query_row(
+            "DELETE FROM vec WHERE rowid=(SELECT rowid FROM vectors WHERE chunk_id=?1) RETURNING rowid",
+            [chunk_id], |r| r.get(0),
+        ).optional()?;
+        if let Some(id) = id { turso_store::delete(conn, id)?; }
+        Ok(())
+    })
 }
 
 /// `1 - cosine_distance`, clamped to `[0, 1]`.
-///
-/// The `vec` table **must** be declared `distance_metric=cosine`. Without it
-/// sqlite-vec defaults to L2, and for int8-quantized vectors L2 distances are in
-/// the tens (two nearby unit vectors at 512 dims measure ~36), so `1 - d`
-/// clamps to zero and the entire vector arm silently contributes nothing.
-/// Measured on the same pair: L2 gave 36.77, cosine gave 0.0427.
 pub fn distance_to_sim(distance: f32) -> f32 {
     (1.0 - distance).clamp(0.0, 1.0)
 }
@@ -565,13 +534,9 @@ mod tests {
         let b = vec![0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         assert_eq!(write_embeddings(&conn, 8, "f32", &[(1, a.clone()), (2, b)]).unwrap(), 2);
         // The reuse path copies a stored vector in its own encoding.
-        let n = conn
-            .execute(
-                &format!("INSERT INTO vec(rowid, embedding) SELECT 3, {} FROM vec WHERE rowid = 1", stored_expr_for("f32", "embedding")),
-                [],
-            )
-            .unwrap();
-        assert_eq!(n, 1);
+        let bytes = read_blob(&conn, 1).unwrap().unwrap();
+        store_blob(&conn, 3, &bytes, "f32").unwrap();
+        assert_eq!(read_blob(&conn, 3).unwrap().unwrap(), bytes);
         let hits = knn(&conn, &a, 8, "f32", 3).unwrap();
         assert_eq!(hits.len(), 3);
         assert!(hits[0].1 < 1e-5 && hits[1].1 < 1e-5, "{hits:?}");
@@ -590,6 +555,12 @@ mod tests {
         let result = write_embeddings(&conn, 4, "f32", &[(1, valid), (2, retained)]);
         assert!(result.is_err(), "invalid prefix was accepted: {result:?}");
         assert_eq!(count_vectors(&conn).unwrap(), 0, "failed batch must leave no vector rows");
+        let tx = conn.unchecked_transaction().unwrap();
+        let batch = [(3, vec![1.; 4]), (4, vec![0.; 4])];
+        assert!(write_embeddings(&tx, 4, "f32", &batch).is_err());
+        tx.commit().unwrap();
+        assert_eq!(count_vectors(&conn).unwrap(), 0);
+        assert_eq!(conn.query_row("SELECT count(*) FROM turso_pages", [], |r| r.get::<_,i64>(0)).unwrap(), 0);
         let _ = std::fs::remove_file(&p);
     }
 
@@ -679,7 +650,7 @@ mod tests {
     }
 
     #[test]
-    fn exact_path_points_match_vec0_and_defer_ambiguous_cases() -> Result<()> {
+    fn exact_path_reads_mapped_ids_and_omits_pending_vectors() -> Result<()> {
         let p = tmpdb("exact-path");
         let conn = open_rw(&p, 1024, "int8")?;
         conn.execute_batch(
@@ -695,10 +666,7 @@ mod tests {
         blob[0] = 100;
         for i in 1..=79 {
             blob[1] = i;
-            conn.execute(
-                "INSERT INTO vec(rowid,embedding) VALUES(?1,vec_int8(?2))",
-                rusqlite::params![500 - i64::from(i), &blob[..]],
-            )?;
+            store_blob(&conn, 500 - i64::from(i), &blob, "int8")?;
         }
         let search = |input: &str, k, excl: Option<&PushdownExclusions>| {
             let f = crate::filter::compile(input, "c")?;
@@ -710,47 +678,35 @@ mod tests {
         };
         let expected = bits(search(exact, 400, None)?);
         assert_eq!(expected.len(), 79); // 80 mappings, one pending
+        let mut cursor = 0;
+        let pending = MissingVectors::excluding("[]").for_embedding(&conn, &mut cursor, 3)?;
+        assert_eq!((pending[0].0,cursor), (420,80));
         assert_eq!(bits(search(exact, 80, None)?), expected);
         assert!(conn.is_autocommit());
         let tx = conn.unchecked_transaction()?;
-        // Hide MATCH-only columns while retaining the actual vec0 point reads.
-        conn.execute_batch("CREATE TEMP VIEW vec AS SELECT rowid, embedding FROM main.vec")?;
         assert_eq!(bits(search(exact, 80, None)?), expected);
         assert!(!conn.is_autocommit());
-        let expect_match = |input, k, excl| {
-            let err = search(input, k, excl).unwrap_err();
-            assert!(err.to_string().contains("no such column: distance"), "{input}: {err:#}");
-        };
-        for input in [
-            "path != 'b'", "path startswith 'a'", "date == 'a'", "tag == 'a'",
-            "path == 'a' && has:tags", "has:path || path == 'a'", "path == 'a' || path == 'b'",
-        ] {
-            expect_match(input, 80, None);
+        for input in ["path != 'b'", "path startswith 'a'", "path == 'a' || path == 'b'"] {
+            assert_eq!(bits(search(input, 80, None)?), expected);
         }
-        expect_match(exact, 400, None);
+        for input in ["date == 'a'", "tag == 'a'", "path == 'a' && has:tags"] {
+            assert!(search(input, 80, None)?.is_empty());
+        }
         let excl = pushdown_bare_exclusions(&["blocked".into()], Default::default());
-        expect_match(exact, 80, Some(&excl));
-        conn.execute("INSERT INTO main.vec(rowid,embedding) VALUES(420,vec_int8(zeroblob(1024)))", [])?;
-        expect_match(exact, 80, None); // undefined cosine
-        conn.execute("DELETE FROM main.vec WHERE rowid=420", [])?;
-        conn.execute("INSERT INTO main.vec(rowid,embedding) VALUES(420,vec_int8(?1))", [&blob[..]])?;
-        expect_match(exact, 80, None); // two identical distances
-        conn.execute("DROP VIEW temp.vec", [])?;
+        assert_eq!(bits(search(exact, 80, Some(&excl))?), expected);
+        assert!(store_blob(&conn, 420, &[0;1024], "int8").is_err());
+        store_blob(&conn, 420, &blob, "int8")?;
         assert_eq!(bits(search(exact, 80, None)?), bits(search(exact, 400, None)?));
-        conn.execute("DELETE FROM main.vec WHERE rowid=420", [])?;
         blob[1] = 80;
-        conn.execute("INSERT INTO main.vec(rowid,embedding) VALUES(420,vec_int8(?1))", [&blob[..]])?;
+        store_blob(&conn, 420, &blob, "int8")?;
         let eighty = bits(search(exact, 400, None)?);
         assert_eq!(eighty.len(), 80);
         assert_eq!(bits(search(exact, 80, None)?), eighty);
-        // An 81st chunk closes the shortcut even before it has a vector mapping.
+        // An 81st chunk has no stored vector, before or after its mapping arrives.
         conn.execute("INSERT INTO chunks(chunk_id,path,seq,line_start,line_end,text,text_hash)
                       VALUES('81','a',81,1,1,'','')", [])?;
-        conn.execute("CREATE TEMP VIEW vec AS SELECT rowid FROM main.vec", [])?;
-        expect_match(exact, 80, None);
+        assert_eq!(bits(search(exact, 80, None)?), eighty);
         conn.execute("INSERT INTO vectors VALUES(419, '81', '')", [])?;
-        expect_match(exact, 80, None);
-        conn.execute("DROP VIEW temp.vec", [])?;
         assert_eq!(bits(search(exact, 80, None)?), eighty);
         conn.execute("DELETE FROM docs", [])?;
         assert!(search(exact, 80, None)?.is_empty());
@@ -775,7 +731,8 @@ mod tests {
             ("has:title && Text between 'a'..'z'", None, false),
         ] {
             let filter = crate::filter::compile(input, "c").unwrap();
-            let (sql, args) = build_knn_sql(vec![1; 8], "vec_int8(?1)", 10, filter.as_ref(), exclusions);
+            let mut args = Vec::new();
+            let sql = eligible_sql(&mut args, filter.as_ref(), exclusions).unwrap();
             let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
             let plan = stmt
                 .query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(3))
@@ -796,7 +753,8 @@ mod tests {
             &["blocked".to_string(), "草稿".to_string()],
             crate::tokenize::TokenizeOptions::default(),
         );
-        let (sql, args) = build_knn_sql(vec![1; 8], "vec_int8(?1)", 10, None, Some(&excl));
+        let mut args = Vec::new();
+        let sql = eligible_sql(&mut args, None, Some(&excl)).unwrap();
         let explain_sql = format!("EXPLAIN QUERY PLAN {sql}");
         let mut stmt = conn.prepare(&explain_sql).unwrap();
         let plan: Vec<String> = stmt

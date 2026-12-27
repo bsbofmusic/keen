@@ -1191,8 +1191,8 @@ fn write_document(
     if !force {
         let mut stmt = conn.prepare(&format!(
             "SELECT c.chunk_id, c.id, c.line_start, c.line_end, c.heading, c.meta_json, {}
-               FROM chunks c WHERE c.path = ?1",
-            crate::vector::has_vector_sql("c.id")
+               FROM chunks c LEFT JOIN vectors v ON v.chunk_id=c.chunk_id WHERE c.path = ?1",
+            crate::vector::has_vector_sql("v.rowid")
         ))?;
         let rows = stmt.query_map([doc.path.as_str()], |r| {
             Ok((
@@ -1333,9 +1333,14 @@ fn write_document(
         let vhash = hash_with_prefix(&format.vector_prefix, &chunk.text_hash);
         let rowid = insert_chunk(&tx, &doc, chunk, &meta_json)?;
         fields.insert(&tx, rowid, &chunk.chunk_id, chunk.heading.as_deref(), &chunk.text)?;
-        tx.execute(
-            "INSERT OR REPLACE INTO vectors(rowid, chunk_id, vhash) VALUES(?1, ?2, ?3)",
+        // Older indexes can map a chunk to a different vector rowid. Never
+        // displace one of those rows when a new chunk gets that numeric id.
+        let rowid = tx.query_row(
+            "INSERT INTO vectors(rowid, chunk_id, vhash)
+             VALUES((SELECT ?1 WHERE NOT EXISTS(SELECT 1 FROM vectors WHERE rowid=?1)), ?2, ?3)
+             RETURNING rowid",
             params![rowid, chunk.chunk_id, vhash],
+            |r| r.get::<_,i64>(0),
         )?;
 
         if let Some((dims, quant)) = format.reuse.as_ref().filter(|_| !force) {
@@ -1452,9 +1457,8 @@ fn embed_missing(
         // writing stay on this thread; only the HTTP calls are concurrent, so
         // there is no database threading to reason about.
         let want = batch * concurrency;
-        let pending = missing.page(conn, after, want)?;
-        let Some(last) = pending.last() else { break };
-        after = last.0;
+        let pending = missing.for_embedding(conn, &mut after, want)?;
+        if pending.is_empty() { break; }
 
         let mut unique: Vec<UniqueItem> = Vec::new();
         let mut round_idx: HashMap<String, usize> = HashMap::new();
@@ -1833,6 +1837,7 @@ pub fn collection_stats(conn: &Connection, name: &str) -> Result<crate::model::C
         docs,
         chunks,
         vectors,
+        vector_backend: if crate::schema::is_legacy(conn)? { "sqlite-vec" } else { "turso" },
         profile_hash: profile,
         profile_mismatch: false,
         failed_documents: load_failed_docs(conn).len(),
@@ -2110,10 +2115,7 @@ mod strategy_and_links_tests {
         let rowid: i64 = conn
             .query_row("SELECT id FROM chunks WHERE chunk_id = ?1", [chunk_id], |r| r.get(0))
             .unwrap();
-        conn.query_row("SELECT embedding FROM vec WHERE rowid = ?1", [rowid], |r| {
-            r.get::<_, Vec<u8>>(0)
-        })
-        .unwrap()
+        crate::vector::read_blob(&conn, rowid).unwrap().unwrap()
     }
 
     #[test]
@@ -2747,11 +2749,12 @@ mod mock_embedding_tests {
         assert_eq!(second.embedded, 0);
         assert!(log.lock().unwrap().is_empty(), "provider saw {:?}", log.lock().unwrap());
         assert_eq!(count(&db, "SELECT COUNT(*) FROM vec"), 2);
-        let same: i64 = count(
-            &db,
-            "SELECT COUNT(DISTINCT embedding) FROM vec",
-        );
-        assert_eq!(same, 1, "both rows hold the same vector bytes");
+        let conn = crate::schema::open_ro(&db).unwrap();
+        let ids = conn.prepare("SELECT rowid FROM vec").unwrap()
+            .query_map([], |r| r.get::<_,i64>(0)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        let bytes = |id| crate::vector::read_blob(&conn, id).unwrap().unwrap();
+        assert_eq!(bytes(ids[0]), bytes(ids[1]), "both rows hold the same vector bytes");
+        drop(conn);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -3203,7 +3206,6 @@ mod mock_embedding_tests {
             let b_id: i64 = conn
                 .query_row("SELECT id FROM chunks WHERE path = 'b.md'", [], |r| r.get(0))
                 .unwrap();
-            conn.execute("DELETE FROM vec WHERE rowid = ?1", [b_id]).unwrap();
             crate::vector::put(&conn, b_id, &crate::vector::f32_blob(&sentinel), 8, "int8").unwrap();
             crate::vector::read_blob(&conn, b_id).unwrap().unwrap()
         };
@@ -3870,11 +3872,9 @@ mod background_refresh_tests {
         let embedder = mock_embedder(&url);
         let plan = legacy_blob_plan(&vault, &db, &embedder);
         let stored = |path: &str| -> Vec<u8> {
-            open_ro(&db).unwrap().query_row(
-                "SELECT v.embedding FROM chunks c JOIN vec v ON v.rowid = c.id WHERE c.path = ?1",
-                [path],
-                |r| r.get(0),
-            ).unwrap()
+            let conn = open_ro(&db).unwrap();
+            let id = conn.query_row("SELECT id FROM chunks WHERE path=?1", [path], |r| r.get(0)).unwrap();
+            crate::vector::read_blob(&conn, id).unwrap().unwrap()
         };
         let old = vault.join("a.md");
         fs::write(&old, "The original note is longer than the redirect left behind.").unwrap();
@@ -4336,9 +4336,11 @@ mod background_refresh_tests {
             .query_row("SELECT id FROM chunks WHERE path = ?1 AND seq = ?2", params![path, seq], |r| r.get(0))
             .unwrap();
         let blob = crate::vector::f32_blob(&[f32::NAN; 4]);
-        conn.execute("DELETE FROM vec WHERE rowid = ?1", [rowid]).unwrap();
-        conn.execute("INSERT INTO vec(rowid, embedding) VALUES(?1, vec_f32(?2))", params![rowid, &blob])
-            .unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        crate::turso_store::write(&tx, |db| {
+            crate::turso_store::insert(db, [Ok((rowid, blob.clone()))])
+        }).unwrap();
+        tx.commit().unwrap();
         blob
     }
 
@@ -4376,12 +4378,8 @@ mod background_refresh_tests {
         assert_eq!(log.lock().unwrap().len(), 1);
         let conn = open_ro(&db).unwrap();
         let stored = |path: &str| -> Vec<u8> {
-            conn.query_row(
-                "SELECT v.embedding FROM chunks c JOIN vec v ON v.rowid = c.id WHERE c.path = ?1",
-                [path],
-                |r| r.get(0),
-            )
-            .unwrap()
+            let id = conn.query_row("SELECT id FROM chunks WHERE path=?1", [path], |r| r.get(0)).unwrap();
+            crate::vector::read_blob(&conn, id).unwrap().unwrap()
         };
         assert_eq!(stored("a.md"), bad_blob);
         assert!(crate::provider::valid_embedding(&crate::vector::blob_to_f32(&stored("b.md"))));

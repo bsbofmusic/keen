@@ -16,11 +16,29 @@ your config and indexes incrementally. Offline initialization sets `embed = fals
 To switch to hybrid, configure an embedding provider, set `embed = true` and
 build into a fresh `KEEN_INDEX_DIR` with `keen index --collection <name>`.
 Keep using that directory for search. It applies to all collections.
-Upgrading from v0.6.2–v0.6.4 to v0.6.5 preserves the index and vectors under either
-`window` or `markdown` chunking. Keep the same profile and strategy. Check
-`keen_doctor` for a degraded collection if keywords still work but semantic
-matches disappear. `profile_mismatch` means the configured embedding profile
-differs from the stored one. Restore it or build in a separate index directory.
+
+### Upgrading to Keen 0.7.0
+
+Keep the model settings and chunking strategy. Restart long-running MCP
+processes. Check `keen_status` or `keen status` for each collection’s
+`vector_backend`. A `mixed` summary means both formats are present.
+
+- `turso` uses embedded Turso Core 0.8.4. Keen writes vectors to a native
+  Turso SQL table whose pages live inside the local SQLite collection.
+  SQLite FTS5 still handles keywords. Storage requires no cloud service.
+- `sqlite-vec` collections remain searchable, including alongside `turso`
+  collections. Migrate before indexing or refreshing, even for keyword-only
+  collections. Neither search nor background refresh performs the upgrade.
+
+For an authorized upgrade, stop older writers and keep a consistent backup
+outside the index directory. Run `keen migrate --collection notes` in the CLI
+for one existing collection or `keen migrate --collection all` for all built
+configured collections. Each commits separately. The command preserves the
+profile, chunks, FTS and pending embeddings without reading notes or calling
+models. `converted` counts vectors and can be zero for a keyword-only or
+already migrated index. Confirm `turso` in `keen status`, then run `keen doctor`.
+Index source changes separately. To use an older binary again, restore the
+backup or rebuild in a separate directory with that binary.
 
 ## When to use
 
@@ -56,8 +74,8 @@ Start with `keen_search` (MCP) or `keen search --query …` (CLI).
   contribute extra keyword matches at reduced weight.
 - Use `keen_metadata` to find keys for `filter`. Try `path startswith 'concepts/'`,
   `status == 'stable'`, `type == 'concept'`, `started_at startswith '2026-11'`,
-  `tag == 'rust'` or `has:created`. Filters apply to both searches before vector
-  top-k selection.
+  `tag == 'rust'` or `has:created`. Filters apply to both searches. Both vector
+  backends restrict eligible IDs before selecting the nearest k by cosine distance.
 - `view: "files"` (`--files`) returns one hit per collection and path without
   snippets or neighbors. In the default passage view, only hits that pass
   filtering can block copies or adjacent chunks or use a file’s quota.
@@ -237,7 +255,7 @@ check exits 1. Read `notes[]` before trusting a thin or empty search result.
 | `vector_only_rerank_verified` | the reranker verified a pool of up to 16 vector-only hits | check the source for translations and paraphrases |
 | `suppressed:low_confidence_vector_only` | low cosine or, with default grounding, no successful verification | inspect `notes` and `keen miss` before retrying |
 | `lexical_or_fallback:<coll>` | AND found no rows, so OR was used | check the broader matches |
-| `vector_unavailable[:<coll>]` | the key, provider, query embedding or collection vector lookup failed | check the key and endpoint. Keyword results may still be useful. |
+| `vector_unavailable[:<coll>]` | query embedding or collection vector lookup failed. FTS5 hits may still be available. | Read the error detail and check `keen_doctor`. Use `mode: "lexical"` for an offline retry. |
 | `profile_mismatch:<coll>` | index was built with another provider/model/dims/quant and that collection's vector arm was skipped | restore the prior profile or build a separate index |
 | `collection_not_built:<coll>` | no SQLite file yet | `keen index --collection <coll>` |
 | `collection_not_embedded:<coll>` | built, but `embed = true` and no vector is stored | re-index with a provider, or accept BM25 |

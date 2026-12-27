@@ -54,7 +54,10 @@ printf '%s\n' \
   '利润与经营现金流需要一起核对。' \
   > "$notes_dir/经营 现金流.md"
 "$keen" --version | jq -e --arg version "$version" '.name == "keen" and .version == $version'
-"$keen" init --path "$notes_dir" "${args[@]}" | jq -e '.ok and .mode == "offline"'
+"$keen" init --path "$notes_dir" --name smoke "${args[@]}" | jq -e '.ok and .mode == "offline"'
+# A fresh offline index should already be current and remain searchable.
+"$keen" migrate --collection smoke "${args[@]}"
+"$keen" status "${args[@]}" | jq -e '.ok and .vector_backend == "turso"'
 "$keen" search --query cashflow "${args[@]}" | jq -e '.ok and any(.hits[]; .path == "cashflow.md")'
 "$keen" search --query '现金流' "${args[@]}" | jq -e '
   .ok and any(.hits[];
