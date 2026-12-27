@@ -103,10 +103,10 @@ pub(crate) fn knn_with_filter(
         _snapshot = conn.is_autocommit().then(|| conn.unchecked_transaction()).transpose()?;
         let mut stmt = conn.prepare(
             "SELECT v.rowid FROM chunks c INDEXED BY idx_chunks_path
-             JOIN vectors v ON v.chunk_id = c.chunk_id
+             LEFT JOIN vectors v ON v.chunk_id = c.chunk_id
              WHERE c.path = ?1 AND EXISTS (SELECT 1 FROM docs WHERE path = ?1) LIMIT 81",
         )?;
-        let ids = stmt.query_map([path], |r| r.get::<_, i64>(0))?
+        let ids = stmt.query_map([path], |r| r.get::<_, Option<i64>>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         if ids.is_empty() {
             return Ok(Vec::new());
@@ -131,12 +131,12 @@ pub(crate) fn knn_with_filter(
     Ok(out)
 }
 
-fn point_distances(conn: &Connection, ids: &[i64], query: &[u8]) -> Result<Option<Vec<(i64, f32)>>> {
+fn point_distances(conn: &Connection, ids: &[Option<i64>], query: &[u8]) -> Result<Option<Vec<(i64, f32)>>> {
     let mut stmt = conn.prepare(
         "SELECT vec_distance_cosine(embedding, vec_int8(?1)) FROM vec WHERE rowid = ?2",
     )?;
     let mut hits = Vec::with_capacity(ids.len());
-    for &id in ids {
+    for &id in ids.iter().flatten() {
         match stmt.query_row((query, id), |r| r.get::<_, Option<f32>>(0)).optional()? {
             None => continue, // mapping exists, embedding is still pending
             Some(Some(d)) if d.is_finite() => hits.push((id, d)),
@@ -684,7 +684,7 @@ mod tests {
         let conn = open_rw(&p, 1024, "int8")?;
         conn.execute_batch(
             "INSERT INTO docs(path, doc_hash, mtime, size, indexed_at) VALUES('a', 'h', 0, 0, 'now');
-             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<81)
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<80)
              INSERT INTO chunks(chunk_id,path,seq,line_start,line_end,text,text_hash)
              SELECT i, 'a', i, 1, 1, '', '' FROM n;
              INSERT INTO vectors(rowid,chunk_id,vhash) SELECT 500-id,chunk_id,'' FROM chunks WHERE id<=80;",
@@ -709,7 +709,7 @@ mod tests {
             v.into_iter().map(|(id, d)| (id, d.to_bits())).collect::<Vec<_>>()
         };
         let expected = bits(search(exact, 400, None)?);
-        assert_eq!(expected.len(), 79); // 80 mappings, one pending, one unmapped chunk
+        assert_eq!(expected.len(), 79); // 80 mappings, one pending
         assert_eq!(bits(search(exact, 80, None)?), expected);
         assert!(conn.is_autocommit());
         let tx = conn.unchecked_transaction()?;
@@ -737,10 +737,21 @@ mod tests {
         expect_match(exact, 80, None); // two identical distances
         conn.execute("DROP VIEW temp.vec", [])?;
         assert_eq!(bits(search(exact, 80, None)?), bits(search(exact, 400, None)?));
-        // With 81 mappings even preparing a point read would fail on `embedding`.
-        conn.execute("INSERT INTO vectors VALUES(419, '81', '')", [])?;
+        conn.execute("DELETE FROM main.vec WHERE rowid=420", [])?;
+        blob[1] = 80;
+        conn.execute("INSERT INTO main.vec(rowid,embedding) VALUES(420,vec_int8(?1))", [&blob[..]])?;
+        let eighty = bits(search(exact, 400, None)?);
+        assert_eq!(eighty.len(), 80);
+        assert_eq!(bits(search(exact, 80, None)?), eighty);
+        // An 81st chunk closes the shortcut even before it has a vector mapping.
+        conn.execute("INSERT INTO chunks(chunk_id,path,seq,line_start,line_end,text,text_hash)
+                      VALUES('81','a',81,1,1,'','')", [])?;
         conn.execute("CREATE TEMP VIEW vec AS SELECT rowid FROM main.vec", [])?;
         expect_match(exact, 80, None);
+        conn.execute("INSERT INTO vectors VALUES(419, '81', '')", [])?;
+        expect_match(exact, 80, None);
+        conn.execute("DROP VIEW temp.vec", [])?;
+        assert_eq!(bits(search(exact, 80, None)?), eighty);
         conn.execute("DELETE FROM docs", [])?;
         assert!(search(exact, 80, None)?.is_empty());
         tx.commit()?;
