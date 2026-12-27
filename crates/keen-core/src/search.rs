@@ -34,6 +34,34 @@ use std::time::{Duration, Instant};
 
 static ACTIVE_SEARCH_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
+// The worker budget below only limits helpers. Each CLI or MCP caller can
+// still scan every collection on its own thread. Hold one of four slots
+// across the search, sharing the empty lock files with other processes.
+// A read-only installation still has the in-process limit.
+fn search_slot(dir: &std::path::Path) -> (Option<std::fs::File>, std::sync::MutexGuard<'static, ()>) {
+    static SLOTS: [Mutex<()>; 4] = [const { Mutex::new(()) }; 4];
+    loop {
+        for (i, slot) in SLOTS.iter().enumerate() {
+            let guard = match slot.try_lock() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => continue,
+            };
+            let path = dir.join(format!(".search-{i}.lock"));
+            if let Ok(file) = crate::autosync::open_lock_file(&path, true) {
+                match crate::autosync::try_lock(&file) {
+                    Ok(()) => return (Some(file), guard),
+                    Err(std::fs::TryLockError::WouldBlock) => continue,
+                    Err(std::fs::TryLockError::Error(_)) => {}
+                }
+            }
+            return (None, guard);
+        }
+        // No single slot is the head of the queue. Retry after *any* frees up.
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn available_cpus() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get())
@@ -341,10 +369,14 @@ impl<'a> Engine<'a> {
             PrepareOutcome::Empty(resp) => return Ok(resp),
         };
 
+        let queued_at = Instant::now();
+        let slot = (prep.names.len() > 1).then(|| search_slot(&self.index_dir));
+        trace.queue_wait = queued_at.elapsed();
         let mut recalled = self.recall_candidates(&prep, req.explain, &mut trace)?;
         let Some(mut scored) = self.fuse_and_score(&recalled, &prep, &mut trace)
         else {
             drop(recalled.open_conns);
+            drop(slot);
             return Ok(self.finalize_response(req, prep, Vec::new(), trace, allow_auto_sync));
         };
 
@@ -414,6 +446,7 @@ impl<'a> Engine<'a> {
         // keeping readers alive across that hand-off can only make its
         // checkpoint wait on us.
         drop(recalled.open_conns);
+        drop(slot);
 
         Ok(self.finalize_response(req, prep, hits, trace, allow_auto_sync))
     }
@@ -1116,7 +1149,9 @@ impl<'a> Engine<'a> {
             return Ok(None);
         };
         let cap = client.timeout().min(Duration::from_secs(self.cfg.provider.query_timeout_secs.max(1)));
-        let Some(timeout) = rerank_timeout_budget(trace.started.elapsed(), SOFT_RERANK_WALL, cap, optional) else {
+        // Wall time still includes admission. Only the active work spends the soft budget.
+        let active = trace.started.elapsed().saturating_sub(trace.queue_wait);
+        let Some(timeout) = rerank_timeout_budget(active, SOFT_RERANK_WALL, cap, optional) else {
             return skip("soft_budget_exhausted".into());
         };
 
@@ -1883,6 +1918,7 @@ fn should_log_slow_search(allow_auto_sync: bool, took_ms: u128) -> bool {
 /// the pipeline stages of [`Engine::search_inner`].
 struct SearchTrace<'a> {
     started: Instant,
+    queue_wait: Duration,
     routing: Routing,
     notes: Vec<String>,
     hydrate_elapsed: Duration,
@@ -1893,6 +1929,7 @@ impl<'a> SearchTrace<'a> {
     fn new(miss: Option<&'a mut crate::miss::Trace>) -> Self {
         Self {
             started: Instant::now(),
+            queue_wait: Duration::ZERO,
             routing: Routing::default(),
             notes: Vec::new(),
             hydrate_elapsed: Duration::ZERO,
@@ -2266,6 +2303,37 @@ mod tests {
     use crate::scan::ScanOptions;
     use crate::writer::{index_collection, IndexMode, IndexPlan};
     use std::fs;
+
+    #[test]
+    fn four_busy_search_slots_queue_only_multi_collection_queries() {
+        let (idx, mut cfg) = setup("search-slots");
+        let mut other = cfg.collections[0].clone();
+        other.name = "other".into();
+        cfg.collections.push(other);
+        let engine = Engine::new(&cfg, idx.clone());
+        let mut held: Vec<_> = (0..4).map(|i| {
+            let file = crate::autosync::open_lock_file(&idx.join(format!(".search-{i}.lock")), true).unwrap();
+            crate::autosync::try_lock(&file).unwrap();
+            file
+        }).collect();
+        std::thread::scope(|s| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let engine = &engine;
+            s.spawn(move || {
+                let mut multi = req("现金流", 2);
+                multi.collections.clear();
+                tx.send(engine.search(&multi)).unwrap();
+            });
+            assert!(!engine.search(&req("现金流", 2)).unwrap().hits.is_empty());
+            let waiting = rx.recv_timeout(Duration::from_millis(100));
+            drop(held.remove(2));
+            assert!(matches!(waiting, Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+            let answer = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            assert!(!answer.hits.is_empty());
+            let slot = crate::autosync::open_lock_file(&idx.join(".search-2.lock"), false).unwrap();
+            crate::autosync::try_lock(&slot).unwrap();
+        });
+    }
 
     fn setup(name: &str) -> (std::path::PathBuf, Config) {
         let root = std::env::temp_dir().join(format!("keen-search-{}-{}", name, std::process::id()));
