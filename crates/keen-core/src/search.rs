@@ -34,10 +34,59 @@ use std::time::{Duration, Instant};
 
 static ACTIVE_SEARCH_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
+// The worker budget below only limits helpers. Each CLI or MCP caller can
+// still scan every collection on its own thread. Hold one of four slots
+// across the search, sharing the empty lock files with other processes.
+// A read-only installation still has the in-process limit.
+fn search_slot(dir: &std::path::Path) -> (Option<std::fs::File>, std::sync::MutexGuard<'static, ()>) {
+    static SLOTS: [Mutex<()>; 4] = [const { Mutex::new(()) }; 4];
+    loop {
+        let mut fallback = None;
+        let mut busy = false;
+        for (i, slot) in SLOTS.iter().enumerate() {
+            let path = dir.join(format!(".search-{i}.lock"));
+            let file = crate::autosync::open_lock_file(&path, true);
+            let guard = match slot.try_lock() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => { busy |= file.is_ok(); continue; }
+            };
+            if let Ok(file) = file {
+                match crate::autosync::try_lock(&file) {
+                    Ok(()) => return (Some(file), guard),
+                    Err(std::fs::TryLockError::WouldBlock) => { busy = true; continue; }
+                    Err(std::fs::TryLockError::Error(_)) => {}
+                }
+            }
+            fallback = Some(guard);
+        }
+        if !busy {
+            if let Some(guard) = fallback { return (None, guard); }
+        }
+        drop(fallback);
+        // Blocking on a particular file could leave the other three slots idle.
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn available_cpus() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
+}
+
+// A snapshot belongs to one collection connection. End it while waiting on
+// HTTP so a writer can reclaim its WAL. Compare data_version only on that
+// same handle, inside the old and new snapshots, never across connections.
+fn pause_read(conn: &rusqlite::Connection) -> rusqlite::Result<i64> {
+    let version = conn.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+    conn.execute_batch("COMMIT")?;
+    Ok(version)
+}
+
+fn resume_read(conn: &rusqlite::Connection, version: i64) -> rusqlite::Result<bool> {
+    conn.execute_batch("BEGIN DEFERRED")?;
+    conn.query_row("PRAGMA data_version", [], |r| Ok(r.get::<_, i64>(0)? == version))
 }
 
 struct WorkerBudgetGuard<'a> {
@@ -341,19 +390,40 @@ impl<'a> Engine<'a> {
             PrepareOutcome::Empty(resp) => return Ok(resp),
         };
 
-        let mut recalled = self.recall_candidates(&prep, req.explain, &mut trace)?;
-        let Some(mut scored) = self.fuse_and_score(&recalled, &prep, &mut trace)
-        else {
-            drop(recalled.open_conns);
-            return Ok(self.finalize_response(req, prep, Vec::new(), trace, allow_auto_sync));
-        };
-
-        if let Some(m) = trace.diagnostic() { m.fused(&scored); }
-        let best = self.maybe_rerank(req, &prep, &mut recalled, &mut scored, live_probe, &mut trace)
-            .unwrap_or_else(|err| {
+        let queued_at = Instant::now();
+        let slot = (prep.names.len() > 1).then(|| search_slot(&self.index_dir));
+        trace.queue_wait = queued_at.elapsed();
+        if matches!(slot, Some((None, _))) { trace.notes.push("search_limit:process_only".into()); }
+        let initial = (trace.notes.len(), trace.routing.clone(), trace.miss.as_deref().cloned());
+        let (mut recalled, mut scored, best) = loop {
+            let mut recalled = self.recall_candidates(&prep, req.explain, &mut trace)?;
+            let Some(mut scored) = self.fuse_and_score(&recalled, &prep, &mut trace) else {
+                drop(recalled.open_conns);
+                drop(slot);
+                return Ok(self.finalize_response(req, prep, Vec::new(), trace, allow_auto_sync));
+            };
+            if let Some(m) = trace.diagnostic() { m.fused(&scored); }
+            let result = self.maybe_rerank(req, &prep, &mut recalled, &mut scored, live_probe, &mut trace);
+            if !recalled.resume_after_rerank() {
+                // Recompute local candidates once. Do not bill another HTTP
+                // request or apply scores to a different list of passages.
+                trace.replaying = true;
+                let prior = trace.notes.split_off(initial.0);
+                trace.notes.extend(prior.into_iter().filter(|n| n.starts_with("vector_unavailable:")));
+                trace.notes.push("index_changed:retry".into());
+                if let Err(err) = result { trace.notes.push(format!("rerank_unavailable: {err:#}")); }
+                let routing = &trace.routing;
+                trace.routing = Routing { embed_ms: routing.embed_ms, rerank_ms: routing.rerank_ms,
+                    cache_hit: routing.cache_hit, ..initial.1.clone() };
+                if let (Some(m), Some(old)) = (trace.miss.as_deref_mut(), &initial.2) { m.clone_from(old); }
+                continue;
+            }
+            let best = result.unwrap_or_else(|err| {
                 trace.notes.push(format!("rerank_unavailable: {err:#}"));
                 None
             });
+            break (recalled, scored, best);
+        };
         const VECTOR_BATCH_FLOOR: f32 = 0.55;
         const VECTOR_HIT_FLOOR: f32 = 0.35;
         if recalled.verify_vector_only {
@@ -387,19 +457,35 @@ impl<'a> Engine<'a> {
         let judged = trace.diagnostic().and_then(|m| m.best_rerank(&scored));
         // A successful rerank pool covers the request. Never let its unjudged
         // tail back in through the score floor, quotas, MMR or AutoCut.
-        scored.retain_mut(|h| {
-            let bd = h.score_breakdown.as_mut().unwrap();
-            if (recalled.verify_vector_only && bd.rerank < VECTOR_HIT_FLOOR)
-                || (best.is_some() && !bd.rerank_applied) {
-                return false;
+        scored.retain(|h| {
+            let bd = h.score_breakdown.as_ref().unwrap();
+            (!recalled.verify_vector_only || bd.rerank >= VECTOR_HIT_FLOOR)
+                && (best.is_none() || bd.rerank_applied)
+        });
+        // Graph bonuses never select the rerank pool. On bypass or failure
+        // the entire fused list remains eligible, just as before.
+        if prep.sw.backlink_boost && !recalled.verify_vector_only {
+            for (name, conn) in prep.names.iter().zip(&recalled.open_conns) {
+                let Some(conn) = conn else { continue };
+                let paths = scored.iter().filter(|h| h.collection == *name).map(|h| h.path.as_str());
+                let mut paths = paths.peekable();
+                if paths.peek().is_none() { continue; }
+                let degrees = crate::backlink::indegrees_for(conn, paths);
+                for h in scored.iter_mut().filter(|h| h.collection == *name) {
+                    if let Some(&degree) = degrees.get(&h.path) {
+                        h.score_breakdown.as_mut().unwrap().backlink_boost = crate::backlink::boost(degree);
+                    }
+                }
             }
+        }
+        for h in &mut scored {
+            let bd = h.score_breakdown.as_mut().unwrap();
             if !bd.rerank_applied || bd.rerank >= 0.20 {
                 let bonus = fuse::clamp_bonus(bd.recency_boost + bd.proximity_boost + bd.backlink_boost);
                 h.score = (h.score + bonus).clamp(0.0, 1.0);
             }
             bd.final_score = h.score;
-            true
-        });
+        }
         scored.sort_by(|a, b| b.score_breakdown.as_ref().unwrap().rerank_applied
             .cmp(&a.score_breakdown.as_ref().unwrap().rerank_applied)
             .then_with(|| b.score.total_cmp(&a.score)));
@@ -414,6 +500,7 @@ impl<'a> Engine<'a> {
         // keeping readers alive across that hand-off can only make its
         // checkpoint wait on us.
         drop(recalled.open_conns);
+        drop(slot);
 
         Ok(self.finalize_response(req, prep, hits, trace, allow_auto_sync))
     }
@@ -635,7 +722,7 @@ impl<'a> Engine<'a> {
 
         // The cache is optional: a cache that cannot be opened costs one provider
         // round trip per query, and is named instead of silently ignored.
-        let cache = if prep.sw.query_cache && any_selected_embed {
+        let cache = if !trace.replaying && prep.sw.query_cache && any_selected_embed {
             match crate::qcache::QueryCache::open(
                 &self.index_dir.join("query_cache.db"),
                 self.cfg.search.query_cache_max_entries,
@@ -661,7 +748,11 @@ impl<'a> Engine<'a> {
             );
             (cache, key, e.native_dims())
         });
-        let cached = cache_entry.as_ref().and_then(|(c, key, dims)| c.get(key, *dims));
+        let cached = if trace.replaying {
+            trace.query_vec.take()
+        } else {
+            cache_entry.as_ref().and_then(|(c, key, dims)| c.get(key, *dims))
+        };
 
         let tok_opts = crate::tokenize::TokenizeOptions {
             identifier_split: prep.sw.identifier_split,
@@ -700,11 +791,24 @@ impl<'a> Engine<'a> {
         // the slot's read-only probe so even a cold miss opens each DB once.
         // Only a participating collection can invalidate a cached prefix.
         let needs_query = |dims| cached.as_ref().is_none_or(|v| vector::validate_embedding_prefix(v, dims).is_err());
-        let fetch = embedder.as_ref().map(|e| move || {
+        let fetch = embedder.as_ref().filter(|_| !trace.replaying).map(|e| move || {
             let start = Instant::now();
             let result = e.embed_query(&prep.clean_query);
             (Some(result), start.elapsed())
         });
+        let pause_lexical = || {
+            for (name, slot) in prep.names.iter().zip(&slots) {
+                let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(conn) = slot.conn.as_ref() else { continue };
+                match pause_read(conn) {
+                    Ok(version) => slot.paused = Some(version),
+                    Err(err) => *slot = CollectionSlot {
+                        notes: vec![format!("collection_unavailable:{name}: {err:#}")],
+                        ..CollectionSlot::default()
+                    },
+                }
+            }
+        };
         let (embed_result, embed_elapsed, bm25_elapsed) =
             if parallel && (fetch.is_some() || granted_helpers > 0) {
                 std::thread::scope(|sc| {
@@ -718,6 +822,7 @@ impl<'a> Engine<'a> {
                         });
                     });
                     let bm25_elapsed = t_lex.elapsed();
+                    if worker.get().is_some() { pause_lexical(); }
                     let (embed_result, embed_elapsed) = match worker.into_inner() {
                         Some(h) => h.join().unwrap_or_else(|_| (
                             Some(Err(anyhow::anyhow!("embedding worker panicked"))), Duration::ZERO,
@@ -733,13 +838,14 @@ impl<'a> Engine<'a> {
                     self.run_phase1_slot(idx, &phase_ctx, &slots, |dims| need_embed |= needs_query(dims));
                 }
                 let bm25_elapsed = t_lex.elapsed();
+                if need_embed && fetch.is_some() { pause_lexical(); }
                 let (embed_result, embed_elapsed) = fetch.filter(|_| need_embed).map(|f| f()).unwrap_or_default();
                 (embed_result, embed_elapsed, bm25_elapsed)
             };
 
         let mut embed_err_note: Option<String> = None;
         let mut query_vec = cached.filter(|_| embed_result.is_none());
-        let cache_hit = query_vec.is_some();
+        let cache_hit = if trace.replaying { trace.routing.cache_hit } else { query_vec.is_some() };
         if let Some(res) = embed_result {
             match res {
                 Ok(v) => {
@@ -759,11 +865,18 @@ impl<'a> Engine<'a> {
             }
         }
 
-        // Phase 2: vector KNN + backlink lookups (reusing the open Connection
-        // inside each slot). When `embedder.is_none()`, backlinks already ran
-        // at the end of Phase 1.
+        // Phase 2 reuses the same read handles for KNN and row resolution.
         let vec_elapsed = if embedder.is_some() {
             let t_v = Instant::now();
+            for (idx, slot) in slots.iter().enumerate() {
+                let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+                if let (Some(version), Some(conn)) = (slot.paused.take(), &slot.conn) {
+                    if !matches!(resume_read(conn, version), Ok(true)) {
+                        drop(slot);
+                        self.run_phase1_slot(idx, &phase_ctx, &slots, |_| {});
+                    }
+                }
+            }
             if parallel {
                 run_work_stealing(&work_order, granted_helpers, |idx| {
                     self.run_phase2_slot(idx, &phase_ctx, query_vec.as_deref(), &slots);
@@ -858,13 +971,10 @@ impl<'a> Engine<'a> {
                     .entry(key)
                     .or_insert(collection.recency_half_life_days);
             }
-            for (p, b) in slot.backlinks {
-                cands.chunk_backlink.insert((name.clone(), p), b);
-            }
             open_conns.push(slot.conn);
         }
         trace.routing.bm25_ms = bm25_elapsed.as_millis();
-        trace.routing.embed_ms = embed_elapsed.as_millis();
+        trace.routing.embed_ms += embed_elapsed.as_millis();
         trace.routing.vector_ms = if query_vec.is_some() { vec_elapsed.as_millis() } else { 0 };
         trace.routing.cache_hit = cache_hit;
 
@@ -921,7 +1031,8 @@ impl<'a> Engine<'a> {
                     !cands.combined.vector.is_empty(), prep.sw.vectors);
             }
         }
-        Ok(RecalledCandidates { cands, open_conns, alpha, verify_vector_only, passages: HashMap::new() })
+        trace.query_vec = query_vec;
+        Ok(RecalledCandidates { cands, open_conns, alpha, verify_vector_only, passages: HashMap::new(), paused: Vec::new() })
     }
 
     /// Prove that a matching chunk would have reached either arm without the
@@ -1030,11 +1141,6 @@ impl<'a> Engine<'a> {
                 now_secs,
                 *cands.chunk_half_life.get(&cand.key).unwrap_or(&None),
             );
-            let backlink = cands
-                .chunk_backlink
-                .get(&id.key)
-                .copied()
-                .unwrap_or(0.0);
             let cand_alpha =
                 if recalled.verify_vector_only {
                     1.0
@@ -1045,7 +1151,6 @@ impl<'a> Engine<'a> {
                 };
             let (score, mut bd) = fuse::finalize(cand_alpha, raw, bm, vs, 0.0, cand.rrf);
             if !recalled.verify_vector_only {
-                bd.backlink_boost = backlink;
                 bd.recency_boost = recency;
                 bd.proximity_boost = prox;
             }
@@ -1112,12 +1217,19 @@ impl<'a> Engine<'a> {
                 return skip(reason);
             }
         }
-        let Some(client) = crate::provider::RerankerClient::from_config_forced(self.cfg, true)? else {
-            return Ok(None);
-        };
-        let cap = client.timeout().min(Duration::from_secs(self.cfg.provider.query_timeout_secs.max(1)));
-        let Some(timeout) = rerank_timeout_budget(trace.started.elapsed(), SOFT_RERANK_WALL, cap, optional) else {
-            return skip("soft_budget_exhausted".into());
+        let request = if trace.replaying {
+            None
+        } else {
+            let Some(client) = crate::provider::RerankerClient::from_config_forced(self.cfg, true)? else {
+                return Ok(None);
+            };
+            let cap = client.timeout().min(Duration::from_secs(self.cfg.provider.query_timeout_secs.max(1)));
+            // Admission counts toward wall time but not the optional HTTP budget.
+            let active = trace.started.elapsed().saturating_sub(trace.queue_wait);
+            let Some(timeout) = rerank_timeout_budget(active, SOFT_RERANK_WALL, cap, optional) else {
+                return skip("soft_budget_exhausted".into());
+            };
+            Some((client, timeout))
         };
 
         let capacity = if gate {
@@ -1145,10 +1257,22 @@ impl<'a> Engine<'a> {
             Ok(p.rerank_text())
         }).collect::<Result<Vec<_>>>()?;
         let (docs, index_map) = dedup_rerank_docs(docs);
-        let t = Instant::now();
-        let result = client.rerank_bounded(&prep.clean_query, &docs, timeout);
-        trace.routing.rerank_ms = t.elapsed().as_millis();
-        let scores = result?;
+        let scores = if let Some((client, timeout)) = request {
+            for conn in recalled.open_conns.iter().flatten() {
+                recalled.paused.push(pause_read(conn)?);
+            }
+            let t = Instant::now();
+            let result = client.rerank_bounded(&prep.clean_query, &docs, timeout);
+            trace.routing.rerank_ms = t.elapsed().as_millis();
+            let scores = result?;
+            trace.reranked = Some((docs, scores.clone()));
+            scores
+        } else {
+            let Some((_, scores)) = trace.reranked.take().filter(|(old, _)| *old == docs) else {
+                return skip("index_changed".into());
+            };
+            scores
+        };
         for (i, uidx) in pool.into_iter().zip(index_map) {
             let h = &mut scored[i];
             let rs = scores[uidx];
@@ -1557,7 +1681,12 @@ impl<'a> Engine<'a> {
             *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = slot;
             return;
         }
-        let conn = match schema::open_ro(&db) {
+        let conn = match schema::open_ro(&db).and_then(|conn| {
+            // The connection belongs to this search. Dropping it rolls back
+            // the read transaction on every normal, empty and error exit.
+            conn.execute_batch("BEGIN DEFERRED")?;
+            Ok(conn)
+        }) {
             Ok(c) => c,
             Err(err) => {
                 slot.notes.push(format!("collection_unavailable:{name}: {err:#}"));
@@ -1567,6 +1696,9 @@ impl<'a> Engine<'a> {
         };
         let dims = self.cfg.dims_for(collection);
 
+        if schema::is_legacy(&conn).unwrap_or(false) {
+            slot.notes.push(format!("legacy_index:{name}:run keen migrate --collection {name}"));
+        }
         // Cheap existence probe, not a count: these tables hold hundreds of
         // thousands of rows and the answer is only "any at all".
         let stored_vectors = collection.embed && vector::any_stored(&conn);
@@ -1665,9 +1797,6 @@ impl<'a> Engine<'a> {
             }
         }
 
-        if ctx.embedder.is_none() && ctx.sw.backlink_boost {
-            populate_slot_backlinks(&conn, &mut slot);
-        }
         slot.conn = Some(conn);
         *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = slot;
     }
@@ -1701,9 +1830,15 @@ impl<'a> Engine<'a> {
                     ctx.filter_sql,
                     (!pushdown.is_empty()).then_some(&pushdown),
                 )
-                .and_then(|raw_rows| {
-                    let raw_count = raw_rows.len();
-                    resolve_vector_rows(&conn, raw_rows, ctx.ops, ctx.tok_opts, ARM_K)
+                .and_then(|neighbors| {
+                    if let Some(id) = neighbors.first_invalid {
+                        slot.notes.push(format!(
+                            "vector_skipped:{name}:invalid {}; use keen index --path with --force to repair the note",
+                            vector::location(&conn, id)
+                        ));
+                    }
+                    let raw_count = neighbors.rows.len();
+                    resolve_vector_rows(&conn, neighbors.rows, ctx.ops, ctx.tok_opts, ARM_K)
                         .map(|rows| (raw_count, rows))
                 });
                 match vec_result {
@@ -1728,9 +1863,6 @@ impl<'a> Engine<'a> {
                     }
                     Err(err) => slot.notes.push(format!("vector_unavailable:{name}: {err:#}")),
                 }
-            }
-            if ctx.sw.backlink_boost {
-                populate_slot_backlinks(&conn, &mut slot);
             }
             slot.conn = Some(conn);
         }
@@ -1783,10 +1915,7 @@ impl<'a> Engine<'a> {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
         ).ok()?;
         let (kind, name, suffixes): (_, _, &[&str]) = if let Some(name) = collection {
-            let app: i64 = conn.query_row("PRAGMA application_id", [], |r| r.get(0)).ok()?;
-            if app != schema::APPLICATION_ID {
-                return None;
-            }
+            schema::is_legacy(&conn).ok()?;
             conn.prepare("SELECT docs.path, chunks.chunk_id FROM docs JOIN chunks USING(path)").ok()?;
             ("collection", name, &["-wal", "-shm", ".sync"])
         } else {
@@ -1883,6 +2012,10 @@ fn should_log_slow_search(allow_auto_sync: bool, took_ms: u128) -> bool {
 /// the pipeline stages of [`Engine::search_inner`].
 struct SearchTrace<'a> {
     started: Instant,
+    queue_wait: Duration,
+    replaying: bool,
+    query_vec: Option<Vec<f32>>,
+    reranked: Option<(Vec<String>, Vec<f32>)>,
     routing: Routing,
     notes: Vec<String>,
     hydrate_elapsed: Duration,
@@ -1893,6 +2026,10 @@ impl<'a> SearchTrace<'a> {
     fn new(miss: Option<&'a mut crate::miss::Trace>) -> Self {
         Self {
             started: Instant::now(),
+            queue_wait: Duration::ZERO,
+            replaying: false,
+            query_vec: None,
+            reranked: None,
             routing: Routing::default(),
             notes: Vec::new(),
             hydrate_elapsed: Duration::ZERO,
@@ -1937,6 +2074,16 @@ struct RecalledCandidates {
     alpha: f32,
     verify_vector_only: bool,
     passages: HashMap<ChunkKey, Passage>,
+    paused: Vec<i64>,
+}
+
+impl RecalledCandidates {
+    fn resume_after_rerank(&mut self) -> bool {
+        // A failed version check invalidates the old results too. Fresh
+        // recall isolates an unavailable collection from the healthy ones.
+        self.open_conns.iter().flatten().zip(self.paused.drain(..))
+            .all(|(conn, version)| matches!(resume_read(conn, version), Ok(true)))
+    }
 }
 
 /// Shared read-only inputs for Phase 1 & Phase 2 collection tasks.
@@ -1956,6 +2103,7 @@ struct PhaseCtx<'a> {
 #[derive(Default)]
 struct CollectionSlot {
     conn: Option<rusqlite::Connection>,
+    paused: Option<i64>,
     dims: usize,
     has_vectors: bool,
     vectorless: bool,
@@ -1970,37 +2118,6 @@ struct CollectionSlot {
     /// as `shared.md` exists in many vaults, so this map is never merged by
     /// path alone — the merge keys it by `(collection, path)`.
     dates: HashMap<String, crate::dates::BusinessDate>,
-    backlinks: Vec<(String, f32)>,
-}
-
-fn populate_slot_backlinks(conn: &rusqlite::Connection, slot: &mut CollectionSlot) {
-    let mut seen = std::collections::HashSet::new();
-    let mut paths: Vec<&str> = Vec::new();
-    if let Some(hits) = &slot.lex_hits {
-        for h in hits {
-            if seen.insert(h.path.as_str()) {
-                paths.push(h.path.as_str());
-            }
-        }
-    }
-    for hits in &slot.hint_hits {
-        for h in hits {
-            if seen.insert(h.path.as_str()) {
-                paths.push(h.path.as_str());
-            }
-        }
-    }
-    for row in &slot.vec_rows {
-        let p = row.path.as_str();
-        if !p.is_empty() && seen.insert(p) {
-            paths.push(p);
-        }
-    }
-    if !paths.is_empty() {
-        for (p, d) in crate::backlink::indegrees_for(conn, paths) {
-            slot.backlinks.push((p, crate::backlink::boost(d)));
-        }
-    }
 }
 
 /// Where one candidate chunk really lives: the (collection, path) that owns it
@@ -2060,7 +2177,7 @@ struct CandidatePool {
     // with a fresh mtime, so using mtime directly would make a 2022 chat
     // and a 2026 chat tie on recency.
     //
-    // Keyed like `chunk_backlink`: by `(collection, path)`, never by chunk id
+    // Keyed by `(collection, path)`, never by chunk id
     // and never by path alone. Chunk ids are content-derived, so an identical
     // file yields the same id in two collections, and the same relative path
     // exists in two vaults; either key would let one collection's date leak
@@ -2069,9 +2186,6 @@ struct CandidatePool {
     doc_date: HashMap<(String, String), crate::dates::BusinessDate>,
     proximity: HashMap<ChunkKey, f32>,
     chunk_half_life: HashMap<ChunkKey, Option<f32>>,
-    // Bounded graph bonus per (collection, path). Keyed by path because the
-    // graph is per-file, and reported per hit through `backlink_boost`.
-    chunk_backlink: HashMap<(String, String), f32>,
     chunk_identity: HashMap<ChunkKey, ChunkIdentity>,
     // Whether the candidate's own collection can answer from a vector arm.
     //
@@ -2173,8 +2287,7 @@ fn apply_autocut(hits: &mut Vec<Hit>, opts: &crate::autocut::AutoCutOptions) -> 
     before - hits.len()
 }
 
-/// One resolved vector-arm row: chunk identity plus the raw KNN distance from
-/// sqlite-vec. The collection is filled by the caller that owns the slot.
+/// Chunk identity and raw cosine distance. The caller owns the collection slot.
 struct VectorRow {
     text_hash: String,
     chunk_id: String,
@@ -2266,6 +2379,81 @@ mod tests {
     use crate::scan::ScanOptions;
     use crate::writer::{index_collection, IndexMode, IndexPlan};
     use std::fs;
+
+    #[test]
+    fn recall_and_hydration_share_the_same_wal_snapshot() -> Result<()> {
+        let (idx, cfg) = setup("consistent-read");
+        let engine = Engine::new(&cfg, idx);
+        let request = req("现金流", 2);
+        let mut trace = SearchTrace::new(None);
+        let PrepareOutcome::Ready(prep) = engine.prepare_search(&request, None, false, &mut trace)?
+        else { panic!() };
+        let recalled = engine.recall_candidates(&prep, false, &mut trace)?;
+        let scored = engine.fuse_and_score(&recalled, &prep, &mut trace).unwrap();
+        let writer = rusqlite::Connection::open(engine.db_path("wiki"))?;
+        writer.execute("UPDATE chunks SET text='replacement'", [])?;
+        let text = Engine::hydrate_text(&prep.names, &recalled.open_conns, &scored);
+        assert!(!text.is_empty() && text.values().all(|p| p.text.contains("现金流")));
+        drop(recalled);
+        let busy: i32 = writer.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        assert_eq!(busy, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_snapshot_resume_invalidates_only_local_results() -> Result<()> {
+        let (idx, cfg) = setup("resume-error");
+        let engine = Engine::new(&cfg, idx);
+        let mut trace = SearchTrace::new(None);
+        let PrepareOutcome::Ready(prep) = engine.prepare_search(&req("现金流", 2), None, false, &mut trace)?
+        else { panic!() };
+        let mut recalled = engine.recall_candidates(&prep, false, &mut trace)?;
+        let conn = recalled.open_conns[0].as_ref().unwrap();
+        recalled.paused.push(pause_read(conn)?);
+        // Force BEGIN to fail. Local replay must still be possible.
+        conn.execute_batch("BEGIN DEFERRED")?;
+        assert!(!recalled.resume_after_rerank());
+        Ok(())
+    }
+
+    #[test]
+    fn unusable_search_slot_does_not_bypass_the_others() {
+        let (idx, _) = setup("bad-search-slot");
+        fs::create_dir(idx.join(".search-0.lock")).unwrap();
+        let (permit, _guard) = search_slot(&idx);
+        assert!(permit.is_some());
+    }
+
+    #[test]
+    fn four_busy_search_slots_queue_only_multi_collection_queries() {
+        let (idx, mut cfg) = setup("search-slots");
+        let mut other = cfg.collections[0].clone();
+        other.name = "other".into();
+        cfg.collections.push(other);
+        let engine = Engine::new(&cfg, idx.clone());
+        let mut held: Vec<_> = (0..4).map(|i| {
+            let file = crate::autosync::open_lock_file(&idx.join(format!(".search-{i}.lock")), true).unwrap();
+            crate::autosync::try_lock(&file).unwrap();
+            file
+        }).collect();
+        std::thread::scope(|s| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let engine = &engine;
+            s.spawn(move || {
+                let mut multi = req("现金流", 2);
+                multi.collections.clear();
+                tx.send(engine.search(&multi)).unwrap();
+            });
+            assert!(!engine.search(&req("现金流", 2)).unwrap().hits.is_empty());
+            let waiting = rx.recv_timeout(Duration::from_millis(100));
+            drop(held.remove(2));
+            assert!(matches!(waiting, Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+            let answer = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            assert!(!answer.hits.is_empty());
+            let slot = crate::autosync::open_lock_file(&idx.join(".search-2.lock"), false).unwrap();
+            crate::autosync::try_lock(&slot).unwrap();
+        });
+    }
 
     fn setup(name: &str) -> (std::path::PathBuf, Config) {
         let root = std::env::temp_dir().join(format!("keen-search-{}-{}", name, std::process::id()));
@@ -3723,6 +3911,15 @@ groups = [["K8s", "Kubernetes"]]"#,
     fn a_linked_note_outranks_an_unlinked_note_it_would_tie_with() {
         let (idx, cfg) = build("boost", "full_blood = false\nautocut_enabled = false\n");
         let e = Engine::new(&cfg, idx);
+        let req = ask("资金流", 10);
+        let mut trace = super::SearchTrace::new(None);
+        let super::PrepareOutcome::Ready(prep) = e.prepare_search(&req, None, false, &mut trace).unwrap()
+        else { panic!() };
+        let recalled = e.recall_candidates(&prep, true, &mut trace).unwrap();
+        let before = e.fuse_and_score(&recalled, &prep, &mut trace).unwrap();
+        assert!(before.iter().any(|h| h.path == "concepts/hub.md"));
+        assert!(before.iter().all(|h| h.score_breakdown.as_ref().unwrap().backlink_boost == 0.0));
+        drop(recalled);
         let r = e.search(&ask("资金流", 10)).unwrap();
         let hub = r
             .hits
@@ -5881,6 +6078,54 @@ path = {}
     }
 
     #[test]
+    fn rerank_wait_releases_wal_and_discards_obsolete_candidates() {
+        let (root, mut cfg, calls) = verification_fixture("snapshot-rerank");
+        cfg.search.query_cache_enabled = false;
+        let db = root.join("state/collections/wiki.sqlite");
+        let writes = calls.clone();
+        cfg.reranker.base_url = crate::testutil::start_stub_response(move |req| {
+            if writes[1].fetch_add(1, Ordering::SeqCst) == 0 {
+                let writer = rusqlite::Connection::open(&db).unwrap();
+                writer.busy_timeout(Duration::ZERO).unwrap();
+                writer.execute("UPDATE chunks SET line_start = line_start + 100, line_end = line_end + 100", []).unwrap();
+                let busy: i32 = writer.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0)).unwrap();
+                assert_eq!(busy, 0);
+            }
+            let results: Vec<_> = (0..req["documents"].as_array().unwrap().len())
+                .map(|i| serde_json::json!({"index":i,"relevance_score":0.88})).collect();
+            serde_json::json!({"results":results}).to_string()
+        });
+        let engine = Engine::new(&cfg, root.join("state"));
+        let mut req = request("evidence", &["wiki"], 3);
+        req.rerank = Some(true);
+        let answer = engine.search(&req).unwrap();
+        assert!(!answer.hits.is_empty() && answer.hits.iter().all(|h| h.line_start > 100));
+        assert_eq!(calls.each_ref().map(|c| c.load(Ordering::SeqCst)), [1, 1]);
+        assert!(answer.hits.iter().all(|h| h.score_breakdown.as_ref().unwrap().rerank_applied));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn embedding_wait_allows_checkpoint_and_refreshes_lexical_rows() {
+        let (root, mut cfg, _) = verification_fixture("snapshot-embed");
+        let db = root.join("state/collections/wiki.sqlite");
+        cfg.search.parallel = false;
+        cfg.provider.base_url = crate::testutil::start_stub_response(move |_| {
+            let writer = rusqlite::Connection::open(&db).unwrap();
+            writer.busy_timeout(Duration::ZERO).unwrap();
+            writer.execute("UPDATE chunks SET line_start=101, line_end=102", []).unwrap();
+            let busy: i32 = writer.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0)).unwrap();
+            assert_eq!(busy, 0);
+            r#"{"data":[{"index":0,"embedding":[1,0,0,0,0,0,0,0]}]}"#.into()
+        });
+        let engine = Engine::new(&cfg, root.join("state"));
+        let answer = engine.search(&request("evidence", &["wiki"], 5)).unwrap();
+        assert!(!answer.hits.is_empty() && answer.hits.iter().all(|h| h.line_start == 101));
+        assert!(answer.hits.iter().any(|h| h.score_breakdown.as_ref().unwrap().keyword_rank.is_some()));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn no_default_collections_still_validates_and_explains_without_model_calls() {
         let (root, cfg, calls) = verification_fixture("no-defaults");
         let engine = Engine::new(&cfg, root.join("state"));
@@ -5941,6 +6186,18 @@ path = {}
         assert_eq!(calls[1].load(Ordering::SeqCst), 0);
         assert_eq!(trace.routing.rerank_skip_reason.as_deref(), Some("soft_budget_exhausted"));
         assert!(trace.notes.iter().any(|n| n == "rerank_skipped:soft_budget_exhausted"), "{:?}", trace.notes);
+        // The same wall-clock delay spent waiting for a slot leaves the budget intact.
+        trace.queue_wait = SOFT_RERANK_WALL;
+        engine.maybe_rerank(&req, &prep, &mut recalled, &mut hits, false, &mut trace).unwrap();
+        assert_eq!(calls[1].load(Ordering::SeqCst), 1);
+        // Reusing completed scores cannot consume another provider timeout.
+        assert!(recalled.resume_after_rerank());
+        trace.queue_wait = Duration::ZERO;
+        trace.replaying = true;
+        let mut fresh = engine.fuse_and_score(&recalled, &prep, &mut trace).unwrap();
+        let best = engine.maybe_rerank(&req, &prep, &mut recalled, &mut fresh, false, &mut trace).unwrap();
+        assert_eq!(best, Some(0.71));
+        assert_eq!(calls[1].load(Ordering::SeqCst), 1);
         drop(recalled);
         let _ = fs::remove_dir_all(root);
     }

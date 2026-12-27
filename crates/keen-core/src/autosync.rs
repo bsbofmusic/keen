@@ -422,6 +422,11 @@ fn decide(
                     skipped(name, "backoff")
                 }
                 _ => {
+                    // A read-only legacy collection can be searched straight away,
+                    // but only an explicit migration may change its storage.
+                    if crate::schema::open_ro(&db).and_then(|c| crate::schema::is_legacy(&c)).unwrap_or(false) {
+                        return skipped(name, "migration_required");
+                    }
                     // Clear any stale `running:` stamp before the child can
                     // observe it. Keep the lock until its pid is published.
                     if write_stamp(&mut file, &stamp_spawning(now_ms, std::process::id())).is_err() {

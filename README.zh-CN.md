@@ -23,31 +23,18 @@
 
 只要是存放 `.md` 文件的目录就能搜，比如 Obsidian 笔记库、项目文档或导出的聊天记录。**默认离线**，不用密钥就能搜关键词、短语和 YAML 属性。按意思搜需要接入兼容 OpenAI 的嵌入服务，还可以选配兼容 Cohere 的重排服务。
 
-**从 v0.6.2 或 v0.6.3 升级到 v0.6.4**，保留原来的嵌入配置和分块方式即可继续搜索，无需重算向量。重启常驻的 `keen mcp` 进程以加载新版。如果旧索引曾把带逗号的来源路径拆开，可[单独更新写有 `sources` 的笔记](docs/ARCHITECTURE.md#repair-a-missing-backlink)。[更新日志](CHANGELOG.md#v064-2026-12-24)
+## 升级到 Keen 0.7.0
 
-如果 Linux 文件名里有字面反斜杠 `\`，升级后请对受影响的集合跑一次 `keen index --collection <集合名>`。这会扫描整个集合并增量更新，清掉误记为 `/` 的旧记录。只用 `--path` 定向更新会留下这些记录。
+新索引用内嵌的 [Turso 0.8.4](https://github.com/tursodatabase/turso/releases/tag/v0.8.4) 存向量。旧的 [sqlite-vec](https://github.com/asg017/sqlite-vec/releases/tag/v0.1.9) 索引还能搜，但只能读。**要更新旧索引，先手动迁移**，纯关键词集合也一样。用 `keen doctor` 可以查出哪些集合需要迁移。
 
-### 这次审计发现了什么
+1. 停掉常驻的旧版 `keen mcp`，等索引任务结束。**把整个索引目录另存一份**，保留旧版程序，并为新向量页和事务日志留出磁盘空间。
+2. 用 Keen 0.7.0 运行 `keen migrate --collection notes` 迁移单个集合。要迁移配置中所有已建索引的集合，运行 `keen migrate --collection all`。
+3. 用 `keen status` 核对结果，再用新版程序重启 `keen mcp`。
 
-v0.6.2 的 758 项仓库测试全部通过。我们又在 Linux 上试了 216 种开关组合、251 次 MCP 工具调用，并用 10 个合成集合里的 155 篇笔记核对了 142 项检索结果。下面是影响数据、费用和结果判断的 8 个场景。
-
-| 你可能遇到的情况 | v0.6.4 的处理 |
-| :--- | :--- |
-| 普通 SQLite 备份混在索引目录里 | `keen prune` 只列出能确认归属的孤儿索引和停用的查询缓存。无法确认的文件留在原处。 |
-| 笔记有待补向量，下一次刷新又读不出来 | 仍能搜到上次成功读取的内容。旧正文不送去嵌入，也不占本轮发送限额。设置 `latest_release_only = true` 后，如果新版文件读取失败，已索引且仍在磁盘上的旧版文件仍可搜，直到新版文件修好或移除。 |
-| 换模型后关键词还能搜，语义检索已经失效 | `doctor` 和 `keen_doctor` 报告降级。没有可用向量的集合时，搜索省去查询嵌入。 |
-| 原生 8 维却要求截到 16 维 | 建库和付费前，检查选定的存储维度是否超过已知原生维度或 8,192 维的存储上限。 |
-| 临时换分块方式，只更新一篇，或在整库更新途中退出 | 下一次完整索引会重新核对分块，避免把未完成的切换当成已完成。 |
-| 一次更新多个集合，最后一个名称写错或目录不存在 | 前台先核对所有选中的集合，再开始写入。后台仍可独立刷新正常的集合。 |
-| 同一个配置有混合库和纯关键词库 | 单独更新 `embed = false` 的集合无需嵌入密钥，待补向量为零。 |
-| `sources.path` 或 `sources.resource` 指向 `a,b.md` | 只连向这一个文件。旧式 `sources` 字符串仍可用逗号分隔多项。 |
+迁移会**原地更新索引**，逐个集合提交。Keen 复制并核对已有的 `int8` 或 `f32` 向量，不读笔记，也不用重新嵌入。后面的集合迁移失败，前面已提交的集合仍是新格式。要回滚，停掉 Keen，恢复迁移前备份的索引目录，再换回旧版程序。
 
 <details>
-<summary>检索实测、7 项已知边界和上游分工</summary>
-
-**首条相关，原文也可能回答不了问题。** 在 v0.6.2 上，用 8 篇笔记做离线测试，12 道有答案题的首条都正确，4 道无答案题却有 3 道返回了笔记。给这 3 道题的查询词加上双引号，误报就消失了。
-
-我们又用原有[双语题集](docs/SEMANTIC-CHECK.md)在 v0.6.2 上做了一轮对照。128 道题分别搭配两种嵌入模型（多语种 E5 small 和 BGE small zh v1.5）、两种存储（int8 和 f32）和三种策略（默认复核、放开复核、BGE reranker base 重排），共 1,536 次查询。用 int8 和重排时，两种嵌入模型各有 20/32 道首条正确，96 道无答案题各误报 7 道。问背包尺寸时，限重七公斤的笔记得了 0.9907 分。涉及数字、单位或条件时请回读原文。这些小样本无法推算个人资料库的准确率。
+<summary>检索和索引常见问题</summary>
 
 | 使用边界 | 实用做法 |
 | :--- | :--- |
@@ -59,7 +46,7 @@ v0.6.2 的 758 项仓库测试全部通过。我们又在 Linux 上试了 216 �
 | 普通 `releases/` 子目录被筛掉，或等长改写保留了原时间戳 | 前者可关闭 `latest_release_only`，后者可对已知路径用 `--force`，可能重新嵌入。 |
 | 首次 `init` 被强制中止，无法确认残留库归属 | 核对旧文件后换集合名或索引目录重新初始化。 |
 
-**上游复查。** 单篇更新已改用 [`ignore` 的增量匹配](https://docs.rs/ignore/0.4.35/ignore/struct.WalkBuilder.html#method.build_matchers)，SQLite 扩展注册和列检查交给 `rusqlite`。另有两处重叠需要[先对照旧索引](#哪些本地代码可以退役)。SQLite 本身会拆开 `_` 和 `-`，直接删掉重复词项可能改变全文排序。向量写入时少做一次归一化，也可能改变舍入边界上的量化结果。这版保留了原来的索引行为。
+如果 `sources` 里的链接没生效，可以[单独更新写有链接的笔记](docs/ARCHITECTURE.md#repair-a-missing-backlink)。
 
 </details>
 
@@ -71,13 +58,15 @@ v0.6.2 的 758 项仓库测试全部通过。我们又在 Linux 上试了 216 �
 | 第一轮漏掉的答案，重排能找回来吗？ | 不能。先用关键词找原话，用向量找近义表达。只搜指定范围时，先过滤，再选最相关的段落。 |
 | 前十条都在重复同一段话怎么办？ | 去掉重复段落，让不同内容排上来。命令行和 MCP 先返回片段，需要时再按行号和字节上限读原文。 |
 | 笔记没变，为什么要再付一次嵌入费？ | 嵌入配置兼容、正文相同时复用向量。由你决定何时换模型或分块方式。 |
-| 搜一个文件夹，需要维护多少东西？ | 一个可执行文件就够。存储、解析、向量运算和协议交给公版库。上游补齐能力，就删掉对应的本地补丁。 |
+| 搜一个文件夹要装什么？ | 一个 Rust 可执行文件就够了，无需 Docker、数据库服务或守护进程。 |
 
-Linux、macOS、Windows 都无需 Docker 或常驻服务。[v0.6.1 的 Linux x86-64 静态程序](https://github.com/bsbofmusic/keen/releases/tag/v0.6.1)解压后为 16.28 MiB。[查看耗时和内存实测](docs/ARCHITECTURE.md#measured-numbers)
+Turso 自己管理 `embeddings` 表和 B 树。Keen 实现了本地页存储，把 Turso 数据页、FTS5 全文索引和 ID 映射放在同一集合的 SQLite 事务里，一起提交或回滚。数据不会上传到 Turso 云。原先配置的外部嵌入和重排服务仍会照常收到输入。
 
 ## 快速上手（3 步跑通）
 
 ### 1. 安装
+
+可用平台、安装脚本和 SHA-256 校验文件以[最新发布页](https://github.com/bsbofmusic/keen/releases/latest)为准。
 
 **macOS / Linux**
 
@@ -91,7 +80,7 @@ curl --proto '=https' --tlsv1.2 -fsSL https://github.com/bsbofmusic/keen/release
 irm https://github.com/bsbofmusic/keen/releases/latest/download/keen-cli-installer.ps1 | iex
 ```
 
-Linux（`x86_64` / `aarch64` 静态 musl）、macOS（Intel / Apple Silicon）与 Windows（`x86_64`）的安装包及 SHA-256 校验文件均在[最新发布页](https://github.com/bsbofmusic/keen/releases/latest)。从源码安装可运行 `cargo install --locked --path crates/keen-cli`（需 Rust 1.90+ 与 C 工具链）。
+从源码安装需准备 Rust 和 C 工具链，在仓库根目录运行 `cargo install --locked --path crates/keen-cli`。
 
 ### 2. 建索引并开搜
 
@@ -137,11 +126,13 @@ keen search --query "现金流" --limit 3
 
 *（若 MCP 宿主未继承终端 `PATH`，将 `command` 写成 `keen` 的绝对路径。）*
 
-**DeepSeek Harness（DSH）：**直接安装零运行时 MCP 桥接插件 [`dsh-keen`](https://github.com/bsbofmusic/dsh-keen)：
+**DeepSeek Harness（DSH）** 用户可以安装 [dsh-keen](https://github.com/bsbofmusic/dsh-keen)。使用带 MCP 管理器和热重载的 DSH Web 或 Desktop（0.3.0-rc.5 起）。在「插件 → 实验性插件」启用「自定义插件索引」，到「发现」添加 [Keen 市场索引](https://raw.githubusercontent.com/bsbofmusic/dsh-keen/main/index.json)，安装并启用插件。
 
-```bash
-dsh plugin --profile web add github:bsbofmusic/dsh-keen#main
-```
+也可以用 `dsh plugin --profile web add github:bsbofmusic/dsh-keen#main` 从 GitHub 安装插件。
+
+在聊天框输入 `/keen local` 复用默认配置和索引，或输入 `/keen /home/me/notes` 给 DSH 所在机器上的目录建离线关键词索引。插件只负责接入，DSH 通过 MCP 直连 Keen。建索引、检索和刷新都由 Keen 处理。
+
+如果索引是 DSH 给你单独建的，先备份该索引目录，再按连接器里的配置路径和索引路径执行 `keen migrate --collection all --config PATH --index-dir DIR`。迁完重新连接。已有的 Keen 仍由原来的包管理器升级。
 
 | MCP 工具 | 用途 |
 | :--- | :--- |
@@ -227,6 +218,7 @@ dir_descriptions = { policy = "当前有效决策" }  # 可选：按目录一句
 | `keen search --query <词>` | 检索集合（`--mode`、`--filter`、`--lex`、`--collections`、`--context-chunks`、`--explain`、`--files`）。 |
 | `keen get` | 按 ID/路径取切片或按行直读原文（`--from-line`、`--max-lines`、`--max-bytes`）。 |
 | `keen index` | 建立或刷新索引（`--collection all`，单文件重建用 `--collection notes --path <文件> --force`）。 |
+| `keen migrate --collection notes` | 原地迁移旧索引。用 `--collection all` 迁移配置中所有已建索引的集合。 |
 | `keen miss` | 按当前配置搜一次，跟踪某篇笔记。沿用原查询的 `--query`、`--collection` 和 `--filter`，加上预期命中的 `--path`。 |
 | `keen status` | 查看各集合文档数、切片数、向量数与配置指纹。 |
 | `keen doctor` | 检查配置、凭证、索引和日志。加 `--smoke-query <词>` 实测查询。 |
@@ -234,7 +226,7 @@ dir_descriptions = { policy = "当前有效决策" }  # 可选：按目录一句
 | `keen mcp` | 启动纯只读 `stdio` MCP 服务。 |
 
 ```bash
-# YAML 文件头过滤（直接下推至 sqlite-vec KNN 原生前筛）
+# 先按 YAML 文件头筛选，再选最近的向量
 keen search --query "架构" --filter "status == 'stable' && has:tags"
 
 # 轻量按文件视图（每文件只返一条，跳过片段与邻接块）
@@ -267,7 +259,7 @@ keen doctor --smoke-query "现金流"
 | 搜 `C++` 时保留加号 | 搜 `"C++"`，关键词和语义结果都要带上加号。引号内的短语不区分大小写，连续空白按一个空格处理，中日韩文字之间的空白可省略。省略模式时，`E0425`、`/mcp/keen` 和引号短语可以跳过模型调用，`--mode hybrid` 会关闭这条捷径。 |
 | 排除某个词 | `-path` 会检查路径、标题、章节、正文和标签。系统自己加的 `path` 字样不算。`-status`、`-source` 同理。 |
 | 中英文连着搜 | `Keen语义搜索` 没找到时，会拆成 `Keen 语义搜索` 再试。中日韩长句会从两头取最多 32 组不同的相邻字，先试少见的组合。 |
-| 只搜符合条件的笔记 | 按文档属性筛选时，每篇只查一次。按章节、正文筛选或提前排除词语时，仍逐段查。[v0.6.1 的一次实测](docs/ARCHITECTURE.md#measured-numbers)中，带过滤的向量检索耗时中位数从 1,618 ms 降到 201 ms，前 80 条的顺序和距离都没变。 |
+| 只搜符合条件的笔记 | 先过滤，再按余弦距离选出最近的 K 个向量。新索引里，距离相同的向量按 ID 从小到大排列。迁移后，距离和排名可能变化。 |
 | 换个说法搜 | 搜“回不来的钱”，也可能找到“沉没成本”。默认情况下，关键词没命中且语义足够接近时，keen 可以多调用一次已配置的重排模型，复核最多 16 条。没通过的结果不会显示。 |
 | 同时搜几个库 | 名额够时，每个库的第一名都能参加重排。模型一起看标题、章节和正文，相同输入只打一次分。重排成功后只返回打过分的结果。 |
 | 指定重排 | 只有第一名直接命中关键词，`margin_bypass` 才能因分差大而跳过重排。加 `--rerank on`，分差再大也会请求重排。 |
@@ -292,18 +284,18 @@ keen 借鉴 [QMD](https://github.com/tobi/qmd) 的做法，按初始名次和关
 
 ## 现用组件与未来路线
 
-v0.6.4 用到的主要组件见下表。Dependabot 每周检查 Cargo 依赖和 GitHub Actions。[直接依赖版本表](docs/ARCHITECTURE.md#upstream-dependencies)
+[直接依赖版本表](docs/ARCHITECTURE.md#upstream-dependencies) · [耗时和内存实测](docs/ARCHITECTURE.md#measured-numbers)
 
 | 底层模块 | 公版 Crate | 职责 |
 | :--- | :--- | :--- |
-| 命令行与扫盘 | `clap` · `ignore` | 参数校验与兼容 `.gitignore` 的并发扫盘 |
+| 命令行与扫盘 | `clap` · [`ignore`](https://docs.rs/ignore/0.4.35/ignore/struct.WalkBuilder.html#method.build_matchers) | 参数校验与兼容 `.gitignore` 的并发扫盘 |
 | YAML 与 Markdown | `serde-saphyr 3.1` · `pulldown-cmark` · `text-splitter` | 文件头解析、识别代码围栏、可选结构分块 |
-| 存储、全文与向量 | `rusqlite 0.44` · SQLite FTS5 · `sqlite-vec 0.1.9` | 每个集合一份索引、加权 BM25 与 KNN 前筛 |
+| 存储、全文与向量 | `rusqlite` · SQLite FTS5 · `turso_core 0.8.4` | 每个集合一份索引，支持加权 BM25 和精确余弦检索。`sqlite-vec 0.1.9` 只用于读取和迁移旧库。 |
 | MCP 与网络 | `rmcp 3.17` · `tokio 1.55` · `ureq` | 官方 MCP `stdio` 服务与同步 HTTP，`ureq` 通过 `rustls` 提供 TLS。 |
 
 ### 自研路线
 
-**找到原文之前，你得翻几条结果？** 如果原来排第八的正确答案现在排第一，这次改动就省了七次查看。库里没有答案时，还要看会不会把无关笔记推上来。下面是候选方案，已上线的功能见[更新日志](CHANGELOG.md#v064-2026-12-24)。
+下表列的是候选方案，已上线的功能见[更新日志](CHANGELOG.md)。
 
 | 想改什么 | 现在怎么选 | 为什么 |
 | :--- | :--- | :--- |
@@ -312,23 +304,26 @@ v0.6.4 用到的主要组件见下表。Dependabot 每周检查 Cargo 依赖和 
 | 自动补同义词 | 先用 `--lex` 和同义词组 | 搜俗称可能漏掉正式名称。等这类漏检多了，再测自动补词能找回多少笔记、带来多少无关结果。 |
 | 把几篇笔记放在一起重排 | 等接口稳定，按需开启 | 有些问题得合看两篇才有答案。先测能否找齐证据，再算多花的时间和模型调用费。 |
 | 把路径和标题写进向量 | 等下次主动换模型 | 只看“适用范围”很难知道它讲的是哪份合同。加标题可能有用，但得重算向量，等本来就要重算时再试。 |
-| 用 [NumKong（原 SimSIMD）](https://github.com/ashvardanian/NumKong) 自建扫描器 | 暂缓 | 算距离可能更快，但读数据、做过滤、选前 K 名都要自己维护。先看公版能快多少。 |
+| [NumKong](https://github.com/ashvardanian/NumKong) | 暂缓 | 先分开测量读取、过滤和计算距离各花多少时间。 |
 | 用二进制向量粗筛 | 暂缓 | 1,024 维按每维 1 位只占 128 字节，但第一轮漏掉的答案，精排也找不回来。还得多维护一份索引。 |
 
 ### 公版路线
 
-**算得更快，得先保证找对范围。** 假设只搜已发布的笔记，全库前十恰好都是草稿。先取十条再删草稿，结果就是空的。先排除草稿，原来排第十一的正式稿就能排第一。这也是 `keen` 目前保留 [sqlite-vec 0.1.9](https://github.com/asg017/sqlite-vec/releases/tag/v0.1.9) 精确检索的原因。
+评估其他方案时，先看能否在选前 K 名之前过滤。比如距离最近的十篇都是草稿，只搜已发布的笔记时，仍应找到排在第十一的正式稿。
 
 | 公版方案 | 现在怎么选 | 能省什么，还差什么 |
 | :--- | :--- | :--- |
-| `sqlite-vec` 新版 | 继续用 `0.1.9` | `0.1.10-alpha.4` 的源码包缺文件 [#387](https://github.com/asg017/sqlite-vec/issues/387)。等稳定版能在五个平台构建、搜旧库再升。 |
-| int8 并行计算 | 跟踪 AVX2 [#379](https://github.com/asg017/sqlite-vec/pull/379) 和 NEON [#377](https://github.com/asg017/sqlite-vec/pull/377) | 让 x86 和 ARM 一次算多维距离。还要能识别旧 CPU，自动换回通用算法 [#307](https://github.com/asg017/sqlite-vec/pull/307)。 |
-| 跳过整块无关数据 | 跟踪 [#330](https://github.com/asg017/sqlite-vec/pull/330) | 一整块数据都不符合条件，就连这块的向量也不用读。只搜一小部分笔记时最值得测。 |
-| 更快选出前 K 名 | 跟踪 [#378](https://github.com/asg017/sqlite-vec/pull/378) | 用堆保留目前最好的 K 条，省去反复扫描。分数相同时要保持原来的顺序。 |
-| 提高 float32 计算精度 | 跟踪 [#376](https://github.com/asg017/sqlite-vec/pull/376) | 用 f64 累加，减少数值极大或极小时算错距离、排错顺序的风险。 |
-| DiskANN [#348](https://github.com/asg017/sqlite-vec/pull/348) 和 IVF [#350](https://github.com/asg017/sqlite-vec/pull/350) | 等过滤修好 | 大库可以少扫很多向量，但部分版本会忽略 `rowid IN`。等行过滤和距离限制 [#308](https://github.com/asg017/sqlite-vec/issues/308)、[#316](https://github.com/asg017/sqlite-vec/pull/316) 都修好，再测快多少、漏多少。 |
-| [sqlite-vector](https://github.com/sqliteai/sqlite-vector/tree/1.2.0) | 备选，尚未接入 | 它能把向量存得更小，但读写方式和 `vec0` 不同。先拿旧库副本试迁移，再比速度和漏检率。 |
+| [sqlite-vector](https://github.com/sqliteai/sqlite-vector/tree/1.2.0) | 尚未接入 | 可用索引副本比较过滤效果和漏检率。 |
 | [Lindera 词典分词](https://github.com/lindera/lindera-sqlite) | 继续逐字检索 | 分词可能改善中日韩复合词检索，但要额外下载词典、重建全文索引。先用短词、专名和混写查询比较准确率。 |
+
+<details>
+<summary>旧版 sqlite-vec 索引的上游资料</summary>
+
+- [打包](https://github.com/asg017/sqlite-vec/issues/387)、[AVX2](https://github.com/asg017/sqlite-vec/pull/379)、[NEON](https://github.com/asg017/sqlite-vec/pull/377)、[CPU 检测](https://github.com/asg017/sqlite-vec/pull/307)
+- [整块过滤](https://github.com/asg017/sqlite-vec/pull/330)、[前 K 名](https://github.com/asg017/sqlite-vec/pull/378)、[距离精度](https://github.com/asg017/sqlite-vec/pull/376)
+- [DiskANN](https://github.com/asg017/sqlite-vec/pull/348)、[IVF](https://github.com/asg017/sqlite-vec/pull/350)、[行过滤](https://github.com/asg017/sqlite-vec/issues/308)、[距离限制](https://github.com/asg017/sqlite-vec/pull/316)
+
+</details>
 
 ### 哪些本地代码可以退役
 
@@ -336,7 +331,7 @@ v0.6.4 用到的主要组件见下表。Dependabot 每周检查 Cargo 依赖和 
 | :--- | :--- | :--- |
 | `scripts/musl-compat.h` 和强制引入参数 | sqlite-vec [#314](https://github.com/asg017/sqlite-vec/issues/314) | 去掉补丁后，Linux x86-64 和 ARM64 的 musl 静态包都能编译、运行。 |
 | 结构分块前折叠内联图片的代码 | [text-splitter #1434](https://github.com/benbrandt/text-splitter/issues/1434) | 上游能跳过 `data:image`，原文行号、分块边界和 `text_hash` 都不变。默认 `window` 仍保留这项处理。 |
-| 指定 `actions/checkout` 版本的配置 | [cargo-dist #2508](https://github.com/axodotdev/cargo-dist/pull/2508) 已合并 | 项目用的生成器默认输出 v7，五端打包和安装都跑通。 |
+| 指定 `actions/checkout` 版本的配置 | [cargo-dist #2508](https://github.com/axodotdev/cargo-dist/pull/2508) 已合并 | 项目用的生成器默认输出 v7，发布目标的打包和安装都跑通。 |
 | 截断日志用的 `diaglog::floor_char_slice` | Rust 1.91 的 [`str::floor_char_boundary`](https://doc.rust-lang.org/std/primitive.str.html#method.floor_char_boundary) | 最低 Rust 版本升到 1.91，按字节截断时中文和表情仍然完整。 |
 
 [怎样比较新旧方案的准确率、耗时和索引成本](docs/ARCHITECTURE.md#upgrade-and-retirement-criteria)

@@ -4,7 +4,7 @@
 
 # keen
 
-**Read-only Rust search for Markdown vaults: BM25, vectors, and reranking for you and your AI agents.**
+**Search Markdown with BM25, vectors and reranking. Get the exact lines back in your terminal or AI agent.**
 
 [![Release](https://img.shields.io/github/v/release/bsbofmusic/keen?style=flat-square&color=ea580c)](https://github.com/bsbofmusic/keen/releases/latest)
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg?style=flat-square)](LICENSE)
@@ -15,8 +15,6 @@
 
 </div>
 
-`keen` turns a folder of Markdown files into fast, read-only memory you and your AI agents can actually recall. It runs locally in Rust with SQLite FTS5 (BM25), optional vector search, and reranking, keeping your notes plain text and under your control.
-
 **How many notes do you have to open to find the few lines you need?**
 
 Say you remember “money I can’t get back” but your note says “sunk costs”. A keyword search might miss it. Searching by meaning alone might turn up a pile of overdue invoices.
@@ -25,31 +23,18 @@ Say you remember “money I can’t get back” but your note says “sunk costs
 
 Point `keen` at a folder of `.md` files such as Obsidian notes, project docs or exported chats. **Keyword, phrase and YAML metadata searches work offline** without an API key. To search by meaning, connect an OpenAI-compatible embedding service. You can also add a Cohere-compatible reranker.
 
-**Upgrading from v0.6.2 or v0.6.3 to v0.6.4?** Keep the same embedding profile and chunking strategy to reuse the index and its vectors immediately. Restart long-running `keen mcp` processes. If an older index split a source path at a comma, [refresh just the note declaring the link](docs/ARCHITECTURE.md#repair-a-missing-backlink). [Release notes](CHANGELOG.md#v064-2026-12-24)
+## Upgrading to Keen 0.7.0
 
-If Linux filenames contain a literal `\`, run `keen index --collection <name>` once after upgrading. This incremental scan covers the whole collection and removes stale `/` entries that `--path` alone leaves behind.
+New indexes use embedded [Turso 0.8.4](https://github.com/tursodatabase/turso/releases/tag/v0.8.4) for vectors. Existing [sqlite-vec](https://github.com/asg017/sqlite-vec/releases/tag/v0.1.9) indexes remain searchable in read-only mode. **Migrate before refreshing them**, even for keyword-only collections. `keen doctor` identifies legacy indexes.
 
-### What the audit found
+1. Stop old `keen mcp` processes and let indexing finish. **Back up the entire index directory separately** and keep the old executable. Allow extra disk space for the new vector pages and transaction log.
+2. With Keen 0.7.0, run `keen migrate --collection notes` for one collection or `keen migrate --collection all` for all configured collections with existing indexes.
+3. Check `keen status` and restart `keen mcp` with the new executable.
 
-All 758 repository tests passed on v0.6.2. On Linux we also tried 216 switch combinations, made 251 MCP tool calls and checked 142 retrieval assertions across 10 synthetic collections with 155 notes. The eight fixes below cover data loss, unintended costs and misleading results.
-
-| Situation | What v0.6.4 does |
-| :--- | :--- |
-| An unrelated SQLite backup sits beside the indexes | `keen prune` lists only recognizable orphan indexes and disabled query caches. Unidentified files stay in place. |
-| A note awaiting embedding becomes unreadable | The last readable copy stays searchable. Its old text is excluded from embedding and the send limit until a successful retry. With `latest_release_only = true`, indexed older files still on disk stay searchable until unreadable files in the newest release are fixed or removed. |
-| Keywords still work after a model change breaks semantic search | `doctor` and `keen_doctor` report degraded recall. Search skips query embedding when no selected collection has usable vectors. |
-| A collection requests 16 dimensions from an 8-dimensional model | Keen checks the selected width against the known native width and the 8,192-dimension storage limit before creating the index or paying for a request. |
-| You change chunking for one file or interrupt a collection-wide switch | The next full pass checks chunking again so a partial conversion cannot masquerade as a complete one. |
-| The last collection in a batch has a typo or a missing directory | Manual indexing checks all selected names and roots before writing. Background refresh can still update healthy collections independently. |
-| A keyword-only collection shares a config with hybrid collections | Indexing an `embed = false` collection alone needs no embedding credentials and reports zero pending vectors. |
-| `sources.path` or `sources.resource` names `a,b.md` | The link resolves to one filename. Plain `sources` strings still support comma-separated entries. |
+Migration runs **in place**, one transaction per collection. It copies and verifies existing `int8` or `f32` vectors without reading notes or calling an embedding model. If a later collection fails, earlier commits stand. To roll back, stop Keen, restore the pre-migration backup and switch back to the old executable.
 
 <details>
-<summary>Retrieval results, seven remaining limits and upstream work</summary>
-
-**Check the passage before relying on a high score.** In an eight-note offline test on v0.6.2, the right note ranked first for all 12 answerable questions. Three of four unanswerable questions still returned notes. Quoting those three queries cleared all three false positives.
-
-We reused the [bilingual questions](docs/SEMANTIC-CHECK.md) in a separate v0.6.2 run. Each of the 128 questions ran with two embedding models (multilingual E5 small and BGE small zh v1.5), two storage types (int8 and f32) and three policies (default verification, verification off, or BGE reranker base). Across these 1,536 searches, the int8 runs with the reranker put the right note first on 20/32 answerable queries for each model. Both returned a passage on 7/96 unanswerable ones. A seven-kilogram weight limit scored 0.9907 for a question about bag dimensions. Verify numbers, units and conditions in the source. These small fixtures cannot predict accuracy on your notes.
+<summary>Search and indexing tips</summary>
 
 | Remaining limit | Practical workaround |
 | :--- | :--- |
@@ -61,7 +46,7 @@ We reused the [bilingual questions](docs/SEMANTIC-CHECK.md) in a separate v0.6.2
 | The scanner can skip ordinary `releases/` subdirectories or equal-size edits preserving the exact timestamp | Disable `latest_release_only` for ordinary folders. Use `--force` on known edits, allowing for re-embedding costs. |
 | A killed first `init` can leave an index of uncertain ownership | Inspect the files and retry with a different collection name or index directory. |
 
-**Upstream review.** Single-file updates use the [incremental matcher in `ignore`](https://docs.rs/ignore/0.4.35/ignore/struct.WalkBuilder.html#method.build_matchers). `rusqlite` handles extension registration and schema column checks. Two overlaps still affect compatibility. SQLite already splits `_` and `-`, so removing repeated terms can change existing FTS rankings. Removing the extra normalization before sqlite-vec quantization can change stored bytes near a rounding boundary. Both require [comparison on existing indexes](#when-to-remove-local-code) before changing the defaults.
+For a missing `sources` link, [refresh the note that declares it](docs/ARCHITECTURE.md#repair-a-missing-backlink).
 
 </details>
 
@@ -73,13 +58,15 @@ We reused the [bilingual questions](docs/SEMANTIC-CHECK.md) in a separate v0.6.2
 | What if the first pass misses the answer? | A reranker can only score what it sees. Combine exact words with semantic matches and apply filters before picking the nearest passages. |
 | What if the top ten results repeat one paragraph? | Downrank copies. The CLI and MCP return snippets first. Fetch the lines you need within a byte budget. |
 | Why pay to embed the same text twice? | Reuse vectors when the text and embedding profile match. You choose when to change models or chunking strategies. |
-| What does it take to search a folder? | One executable. Upstream libraries handle storage, parsing, vector math and protocols. Remove local workarounds when upstream support arrives. |
+| What do I need to run? | One Rust executable. No Docker, database server or background daemon required. |
 
-Linux, macOS and Windows need no Docker or daemon. The [v0.6.1 Linux x86-64 binary](https://github.com/bsbofmusic/keen/releases/tag/v0.6.1) measured 16.28 MiB unpacked. [Latency and memory measurements](docs/ARCHITECTURE.md#measured-numbers)
+Turso manages its own `embeddings` table and B-tree. Keen’s local storage layer writes Turso pages in the same SQLite transaction as the collection’s FTS5 keyword index and ID mappings. They commit or roll back together. Nothing goes to Turso Cloud. Any external embedding and reranking services you configured still receive their usual inputs.
 
 ## Quick Start (3 Steps)
 
 ### 1. Install
+
+Check the [latest release](https://github.com/bsbofmusic/keen/releases/latest) for available platforms, installers and SHA-256 checksums.
 
 **macOS / Linux**
 
@@ -93,7 +80,7 @@ curl --proto '=https' --tlsv1.2 -fsSL https://github.com/bsbofmusic/keen/release
 irm https://github.com/bsbofmusic/keen/releases/latest/download/keen-cli-installer.ps1 | iex
 ```
 
-Prebuilt binaries with SHA-256 checksums for Linux (`x86_64` / `aarch64` static musl), macOS (`x86_64` / Apple Silicon), and Windows (`x86_64`) are on the [latest release page](https://github.com/bsbofmusic/keen/releases/latest). Build from source with `cargo install --locked --path crates/keen-cli` (Rust 1.90+ and a C toolchain).
+To build from source, run `cargo install --locked --path crates/keen-cli` with Rust and a C toolchain.
 
 ### 2. Index and search a folder
 
@@ -139,11 +126,13 @@ Add `keen mcp` to a `stdio` MCP host such as Cursor or Codex.
 
 *(Pass the absolute path to `keen` if your MCP host does not inherit your shell `PATH`.)*
 
-**DeepSeek Harness (DSH):** install the zero-runtime [`dsh-keen`](https://github.com/bsbofmusic/dsh-keen) MCP bridge directly:
+**DeepSeek Harness (DSH)** users can install [dsh-keen](https://github.com/bsbofmusic/dsh-keen) in Web or Desktop (DSH 0.3.0-rc.5 or later with MCP manager and hot reload). Enable **Custom plugin indexes** under **Plugins → Experimental plugins**, add the [Keen index](https://raw.githubusercontent.com/bsbofmusic/dsh-keen/main/index.json) in **Discover**, then install and enable the plugin.
 
-```bash
-dsh plugin --profile web add github:bsbofmusic/dsh-keen#main
-```
+You can also install the plugin from GitHub with `dsh plugin --profile web add github:bsbofmusic/dsh-keen#main`.
+
+In chat, use `/keen local` to reuse Keen’s defaults or `/keen /home/me/notes` to index a folder on the DSH host offline. The plugin handles setup only. DSH connects directly to Keen over MCP. Keen handles indexing, search and refreshes.
+
+If DSH created a private index, use its own configuration and index directory when you upgrade. Back up that directory, then run `keen migrate --collection all --config PATH --index-dir DIR` with the paths from your Keen connection. Reconnect after upgrading. A healthy existing engine stays under its original package manager.
 
 | MCP Tool | Role |
 | :--- | :--- |
@@ -229,6 +218,7 @@ Exit codes are `0` for success, `1` for runtime errors and `2` for argument pars
 | `keen search --query <text>` | Search collections (`--mode`, `--filter`, `--lex`, `--collections`, `--context-chunks`, `--explain`, `--files`). |
 | `keen get` | Read chunks by ID/path or disk line ranges (`--from-line`, `--max-lines`, `--max-bytes`). |
 | `keen index` | Build or refresh indexes (`--collection all`, or `--collection notes --path <file> --force` to rebuild one file). |
+| `keen migrate --collection notes` | Convert a legacy index in place. Use `--collection all` for all existing configured indexes. |
 | `keen miss` | Trace a note through one search with your configured defaults. Pass the same `--query`, `--collection` and `--filter` plus the expected `--path`. |
 | `keen status` | Per-collection document, chunk, vector counts, and profile hash. |
 | `keen doctor` | Check config, credentials, indexes and logs. Add `--smoke-query <text>` for a live test. |
@@ -236,7 +226,7 @@ Exit codes are `0` for success, `1` for runtime errors and `2` for argument pars
 | `keen mcp` | Start the read-only `stdio` MCP server. |
 
 ```bash
-# YAML frontmatter filter (pushed directly into sqlite-vec KNN)
+# Filter by YAML frontmatter before selecting the nearest vectors
 keen search --query "architecture" --filter "status == 'stable' && has:tags"
 
 # Lightweight per-file view (one entry per file, skips snippets and neighbors)
@@ -269,7 +259,7 @@ Run `keen status` to inspect the **34 mechanisms and 18 switches**.
 | Keep the `++` in `C++` | Quote `"C++"` to require the symbols in both keyword and semantic matches. Quoted phrases ignore case and collapse whitespace. Spaces between CJK characters are optional. With no explicit mode, `E0425`, `/mcp/keen` and quoted phrases can skip model calls. `--mode hybrid` disables this shortcut. |
 | Exclude a word | `-path` checks the path, title, heading, body and tags. A `path` label added by keen does not count. The same applies to `-status` and `-source`. |
 | Mix scripts without spaces | If `Keen语义搜索` misses, keen retries as `Keen 语义搜索`. For long CJK queries it samples up to 32 distinct character pairs from both ends and tries rare pairs first. |
-| Search only matching notes | Document filters run once per note. Heading, body and pushed-down exclusion filters still run per passage. In a [v0.6.1 benchmark](docs/ARCHITECTURE.md#measured-numbers), median filtered vector search time fell from 1,618 to 201 ms. The top 80 IDs, order and distances matched. |
+| Search only matching notes | Keen applies filters before selecting the top k vectors by cosine distance. In Turso indexes, equal distances sort by ascending vector ID. Distances and rankings can change after migration. |
 | Use different words | “Irrecoverable expenditures” can find a note about “sunk costs”. By default, when keywords miss but vectors are close enough, keen can make one extra call to the configured reranker to check up to 16 hits. Unverified hits stay hidden. |
 | Search several collections | Each collection’s top hit gets a rerank slot as space allows. The model sees the title, section and passage together. Identical inputs share a score. After a successful rerank, only scored hits can appear. |
 | Request reranking | `margin_bypass` can skip reranking on a wide lead only if the leader matches the query terms directly. With `--rerank on`, even a wide lead triggers a rerank request. |
@@ -292,53 +282,20 @@ Run `keen search --query "cashflow" --explain`. Check `routing.switches` for thi
 
 </details>
 
-## Benchmark: Lexical vs. Hybrid (v0.6.4)
-
-A small read-only evaluation (`N = 10`: 9 answerable queries + 1 out-of-vocabulary distractor) on `keen v0.6.4` compared local-only BM25F/FTS5 (`--mode lexical`) against full default hybrid search (`--mode hybrid`, using Alibaba Bailian embedding + rerank). Tests ran against ~28k chunks across ~1,100 Markdown notes (~24.8k chunks in notes and ~3.2k in a curated wiki, excluding draft and chat collections). All 20 searches returned zero errors and no `degraded` flag (0.05% of the notes collection had pending vectors at the time of the run).
-
-| Metric | Lexical (`--mode lexical`) | Hybrid (`--mode hybrid`) | Notes |
-| :--- | ---: | ---: | :--- |
-| Hit@1 (9 answerable) | 44.4% (4/9) | **100.0% (9/9)** | +55.6 pp |
-| Hit@3 / Hit@5 | 66.7% (6/9) | **100.0% (9/9)** | +33.3 pp |
-| MRR@5 | 0.556 | **1.000** | +0.444 |
-| OOV distractor (S05) | 5 false positives | **0 false positives** | Hybrid abstains cleanly |
-| Latency (avg / median) | **56.7 / 38.0 ms** | 1,469.6 / 1,516.2 ms | Lexical is 25.9× faster avg |
-| Latency (min – max) | 13.7 – 148.2 ms | 948.9 – 1,707.9 ms | End-to-end CLI wall-clock |
-
-<details>
-<summary>Per-scenario breakdown (10 community RAG/memory archetypes)</summary>
-
-| ID | Archetype | Lexical | Hybrid | Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| S01 | Exact ID lookup | #1 (0.943) | #1 (0.939) | Tie — lexical 64× faster |
-| S02 | Paraphrase / semantic gap | #2 (0.522) | #1 (0.900) | Hybrid wins (rank + margin) |
-| S03 | Cross-lingual EN↔ZH | Miss | #1 (0.874) | Hybrid wins (lexical miss) |
-| S04 | Abbreviation / alias | #1 (1.000) | #1 (0.765) | Tie — lexical 69× faster |
-| S05 | OOV distractor / abstention | 5 false positives | 0 hits | Hybrid wins (clean reject) |
-| S06 | Multi-hop synthesis | Miss | #1 + #2 (0.866) | Hybrid wins (both targets top-2) |
-| S07 | Temporal / recent change | #2 (0.534) | #1 (0.902) | Hybrid wins (promotes target) |
-| S08 | Conceptual / pain-point | Miss | #1 (0.895) | Hybrid wins (lexical miss) |
-| S09 | Procedural runbook | #1 (0.534) | #1 (0.889) | Tie — lexical 31× faster |
-| S10 | Entity + status filter | #1 (0.509) | #1 (0.808) | Tie — lexical 51× faster |
-
-</details>
-
-**Takeaway and caveat.** Use `--mode lexical` when you already know an exact ID, flag, or technical alias—it ties at `#1` in tens of milliseconds with zero API cost. Use `--mode hybrid` by default for cross-lingual, paraphrased, multi-note, or conceptual queries, and whenever avoiding false positives on unanswerable lookups matters. Because `N = 10` is a small private-vault sample, treat these numbers as directional evidence rather than a general accuracy benchmark.
-
 ## Current components and roadmap
 
-**Upstream components in v0.6.4.** Dependabot checks Cargo dependencies and GitHub Actions weekly. See the [dependency table](docs/ARCHITECTURE.md#upstream-dependencies) for exact versions of direct dependencies.
+[Direct dependencies](docs/ARCHITECTURE.md#upstream-dependencies) · [Measurements](docs/ARCHITECTURE.md#measured-numbers)
 
 | Layer | Public Crate | Role |
 | :--- | :--- | :--- |
-| CLI & walk | `clap` · `ignore` | Argument validation and `.gitignore`-aware parallel scan |
+| CLI & walk | `clap` · [`ignore`](https://docs.rs/ignore/0.4.35/ignore/struct.WalkBuilder.html#method.build_matchers) | Argument validation and parallel scans that respect `.gitignore` |
 | YAML & Markdown | `serde-saphyr 3.1` · `pulldown-cmark` · `text-splitter` | Frontmatter, fence-aware headings, optional structural chunking |
-| Storage, FTS & vectors | `rusqlite 0.44` · SQLite FTS5 · `sqlite-vec 0.1.9` | One index per collection, weighted BM25 and pre-filtered KNN |
+| Storage, FTS & vectors | `rusqlite` · SQLite FTS5 · `turso_core 0.8.4` | One index per collection, weighted BM25 and exact cosine search. `sqlite-vec 0.1.9` handles legacy reads and migration only. |
 | MCP & HTTP | `rmcp 3.17` · `tokio 1.55` · `ureq` | Official MCP `stdio` server and synchronous HTTP. `ureq` uses `rustls` for TLS. |
 
 ### Keen roadmap
 
-**Count how many results you have to read to reach the source.** Moving the right note from eighth to first saves seven checks. For a question the vault cannot answer, count the irrelevant hits instead. The tables below cover proposals. See the [changelog](CHANGELOG.md#v064-2026-12-24) for shipped features.
+These are proposals. See the [changelog](CHANGELOG.md) for shipped features.
 
 | Idea | Decision | Why |
 | :--- | :--- | :--- |
@@ -347,23 +304,26 @@ A small read-only evaluation (`N = 10`: 9 answerable queries + 1 out-of-vocabula
 | Suggest synonyms automatically | Keep `--lex` and synonym groups | A nickname can miss a formal term. If this happens often, check how many useful and unrelated notes automatic suggestions add. |
 | Rerank several notes together | Wait for stable APIs, keep it optional | Some answers need evidence from two notes. Check whether the model finds both and how much time and money the extra calls cost. |
 | Include paths and titles in embeddings | Wait for a planned model change | A passage labelled “Scope” gives few clues about which contract it covers. Adding a title requires new vectors. Test it when re-embedding is already planned. |
-| Build a scanner with [NumKong (formerly SimSIMD)](https://github.com/ashvardanian/NumKong) | Defer | Faster distance math would leave keen to handle reads, filters and top-k selection. Measure upstream gains first. |
+| [NumKong](https://github.com/ashvardanian/NumKong) | Defer | Measure the cost of distance calculations separately from reading and filtering vectors. |
 | Prefilter with binary vectors | Defer | A 1,024-dimensional code takes 128 bytes at 1 bit per dimension. Rescoring cannot recover hits discarded in the first pass. A second index also needs updates. |
 
 ### Upstream candidates
 
-**Check what gets searched before comparing speed.** Suppose you want published notes and the ten closest matches are drafts. Taking the top ten and then removing drafts leaves nothing. Filter first and the published note in eleventh place comes first. That’s one reason keen keeps exact search with [sqlite-vec 0.1.9](https://github.com/asg017/sqlite-vec/releases/tag/v0.1.9).
+Any replacement must filter before choosing the nearest vectors. If the ten closest notes are drafts, a search for published notes should still find the eleventh.
 
 | Option | Decision | Benefit and trade-off |
 | :--- | :--- | :--- |
-| Newer `sqlite-vec` | Keep `0.1.9` | The `0.1.10-alpha.4` source archive lacks required files [#387](https://github.com/asg017/sqlite-vec/issues/387). Wait for a stable release that builds on all five targets and searches existing indexes. |
-| int8 SIMD | Track AVX2 [#379](https://github.com/asg017/sqlite-vec/pull/379) and NEON [#377](https://github.com/asg017/sqlite-vec/pull/377) | Process several dimensions at once on x86 and ARM. Detect older CPUs and fall back to portable code [#307](https://github.com/asg017/sqlite-vec/pull/307). |
-| Skip entire blocks | Track [#330](https://github.com/asg017/sqlite-vec/pull/330) | Skip reading a block of vectors if no rows match the filter. Test searches limited to a small subset of notes first. |
-| Faster top-k selection | Track [#378](https://github.com/asg017/sqlite-vec/pull/378) | A heap keeps the best K results so far, saving repeated scans. Ties should keep their original order. |
-| More accurate float32 distances | Track [#376](https://github.com/asg017/sqlite-vec/pull/376) | Accumulating in f64 can prevent extreme values from distorting distances and rankings. |
-| DiskANN [#348](https://github.com/asg017/sqlite-vec/pull/348) and IVF [#350](https://github.com/asg017/sqlite-vec/pull/350) | Wait for filter fixes | Large collections could scan fewer vectors, but affected builds ignore `rowid IN`. Verify row filters and distance limits [#308](https://github.com/asg017/sqlite-vec/issues/308) and [#316](https://github.com/asg017/sqlite-vec/pull/316) before comparing speed and missed results. |
-| [sqlite-vector](https://github.com/sqliteai/sqlite-vector/tree/1.2.0) | Candidate only, no integration yet | It can store smaller vectors but uses a different interface from `vec0`. Test migration on a copy, then compare speed and missed hits. |
+| [sqlite-vector](https://github.com/sqliteai/sqlite-vector/tree/1.2.0) | Not integrated | Compare filtering and recall on a copy of the index. |
 | [Lindera dictionary tokenizer](https://github.com/lindera/lindera-sqlite) | Keep character tokens | Dictionaries may improve CJK compound searches but add download size and require a full-text index rebuild. Test short queries, names and mixed scripts first. |
+
+<details>
+<summary>Upstream references for legacy sqlite-vec indexes</summary>
+
+- [Packaging](https://github.com/asg017/sqlite-vec/issues/387), [AVX2](https://github.com/asg017/sqlite-vec/pull/379), [NEON](https://github.com/asg017/sqlite-vec/pull/377), [CPU detection](https://github.com/asg017/sqlite-vec/pull/307)
+- [Block filtering](https://github.com/asg017/sqlite-vec/pull/330), [top-k](https://github.com/asg017/sqlite-vec/pull/378), [distance precision](https://github.com/asg017/sqlite-vec/pull/376)
+- [DiskANN](https://github.com/asg017/sqlite-vec/pull/348), [IVF](https://github.com/asg017/sqlite-vec/pull/350), [row filters](https://github.com/asg017/sqlite-vec/issues/308), [distance limits](https://github.com/asg017/sqlite-vec/pull/316)
+
+</details>
 
 ### When to remove local code
 
@@ -371,7 +331,7 @@ A small read-only evaluation (`N = 10`: 9 answerable queries + 1 out-of-vocabula
 | :--- | :--- | :--- |
 | `scripts/musl-compat.h` and the forced include | sqlite-vec [#314](https://github.com/asg017/sqlite-vec/issues/314) | Both Linux x86-64 and ARM64 musl binaries build statically and run without the patch. |
 | Inline image folding before structural splitting | [text-splitter #1434](https://github.com/benbrandt/text-splitter/issues/1434) | Upstream skips `data:image` without changing line numbers, chunk boundaries or `text_hash`. Keep folding for the default `window` strategy. |
-| `actions/checkout` version override | [cargo-dist #2508](https://github.com/axodotdev/cargo-dist/pull/2508) has merged | The selected generator emits v7 by default and all five targets pass packaging and installation checks. |
+| `actions/checkout` version override | [cargo-dist #2508](https://github.com/axodotdev/cargo-dist/pull/2508) has merged | The selected generator emits v7 by default and release targets pass packaging and installation checks. |
 | `diaglog::floor_char_slice` for log truncation | Rust 1.91’s [`str::floor_char_boundary`](https://doc.rust-lang.org/std/primitive.str.html#method.floor_char_boundary) | The minimum Rust version reaches 1.91 and byte limits still leave Chinese characters and emoji intact. |
 
 [How to compare accuracy, latency and indexing costs](docs/ARCHITECTURE.md#upgrade-and-retirement-criteria)

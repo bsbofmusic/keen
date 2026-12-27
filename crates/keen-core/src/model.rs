@@ -165,6 +165,7 @@ pub struct CollectionStats {
     pub docs: i64,
     pub chunks: i64,
     pub vectors: i64,
+    pub vector_backend: &'static str,
     pub profile_hash: String,
     pub profile_mismatch: bool,
     pub failed_documents: usize,

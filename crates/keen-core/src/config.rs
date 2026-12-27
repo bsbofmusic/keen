@@ -842,7 +842,7 @@ impl Config {
             );
         }
         if dims > crate::schema::MAX_STORAGE_DIMS {
-            anyhow::bail!("collection `{}`: storage width {dims} exceeds sqlite-vec's limit of {}. Set a supported mrl_dimensions prefix", c.name, crate::schema::MAX_STORAGE_DIMS);
+            anyhow::bail!("collection `{}`: storage width {dims} exceeds Keen's limit of {}. Set a supported mrl_dimensions prefix", c.name, crate::schema::MAX_STORAGE_DIMS);
         }
         Ok(())
     }

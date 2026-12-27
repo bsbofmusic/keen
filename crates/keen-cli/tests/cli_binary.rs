@@ -438,6 +438,34 @@ fn an_unreadable_config_is_exit_1() {
 // ---------------------------------------------------- index, search, get, doctor
 
 #[test]
+fn sqlite_optimize_requires_an_opted_in_successful_manual_batch() {
+    let sb = Sandbox::offline("optimize", &notes());
+    let has_stats = || {
+        let db = rusqlite::Connection::open(sb.index_dir.join("collections/wiki.sqlite")).unwrap();
+        db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='sqlite_stat1')", [],
+            |r| r.get::<_, bool>(0)).unwrap()
+    };
+    let run = |args: &[&str], enabled: &str| {
+        sb.verb_env("index", args, &[("KEEN_OPTIMIZE", enabled)]).assert_code(0);
+    };
+    run(&[], "0");
+    assert!(!has_stats());
+    run(&[], "1"); // idle
+    std::fs::write(sb.root.join("vault/new.md"), "one").unwrap();
+    run(&[], "1");
+    assert!(!has_stats());
+    let targeted = ["--collection", "wiki", "--path", "x.md", "--path", "y.md"];
+    for (i, args) in [targeted.as_slice(), &["--background"], &[]].iter().enumerate() {
+        for path in ["x.md", "y.md"] {
+            std::fs::write(sb.root.join("vault").join(path), "change".repeat(i + 1)).unwrap();
+        }
+        run(args, "1");
+        assert_eq!(has_stats(), i == 2, "{args:?}");
+    }
+    sb.verb("search", &["--query", "zymurgy"]).assert_code(0);
+}
+
+#[test]
 fn index_then_search_finds_the_note() {
     // The CI smoke test, in miniature.
     let sb = Sandbox::offline("smoke", &notes());
@@ -700,6 +728,20 @@ fn search_strict_exact_fast_path_skips_dead_provider_while_explicit_hybrid_tries
         hnotes.iter().any(|n| n.starts_with("vector_unavailable")),
         "an explicit hybrid request must try (and report) the dead provider: {hnotes:?}"
     );
+}
+
+#[test]
+fn large_get_matches_the_original_pretty_and_compact_json_bytes() {
+    let text = (0..500).map(|n| format!("{n} \"{}\"\n", "内容".repeat(100))).collect::<String>();
+    let sb = Sandbox::offline("large-json", &[("large.md", &text)]);
+    sb.index(&[]);
+    let result = sb.verb("get", &["--path", "large.md"]);
+    let v = result.assert_code(0).json();
+    assert!(v["chunks"].as_array().unwrap().len() >= 128);
+    assert_eq!(result.stdout, format!("{v:#}\n"));
+    let compact = format!("{v}\n");
+    let capped = sb.verb("get", &["--path", "large.md", "--max-bytes", &compact.len().to_string()]);
+    assert_eq!(capped.assert_code(0).stdout, compact);
 }
 
 #[test]
@@ -1026,8 +1068,13 @@ fn index_with_a_failing_document_is_not_reported_as_success() {
     // the pass records it in `failed_documents` without aborting the others.
     std::fs::write(sb.root.join("vault/broken.md"), [0xffu8, 0xfe, 0x00, 0x01]).unwrap();
 
-    let out = sb.verb("index", &[]);
+    let out = sb.verb_env("index", &[], &[("KEEN_OPTIMIZE", "1")]);
     out.assert_code(1);
+    let db = rusqlite::Connection::open(sb.index_dir.join("collections/wiki.sqlite")).unwrap();
+    let stats: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='sqlite_stat1')",
+        [], |r| r.get(0)).unwrap();
+    assert!(!stats, "a partial batch must not update planner statistics");
+    drop(db);
     let report = out.json();
     assert_eq!(report["ok"], false, "{report}");
     assert_eq!(report["partial"], true, "{report}");
@@ -1618,6 +1665,25 @@ fn prune_lists_and_removes_orphans_only() {
 
 /// `status` reports every optional capability, so "switched off" is distinct
 /// from "broken".
+#[test]
+fn migration_is_explicit_and_idempotent_without_embedding() {
+    let stub = Stub::start();
+    let sb = stub_sandbox("migrate", &stub);
+    sb.verb("migrate", &[]).assert_code(2);
+    sb.verb("migrate", &["--collection", "wiki"]).assert_code(1);
+    assert!(!sb.index_dir.join("collections/wiki.sqlite").exists());
+    sb.index(&["--no-embed"]);
+    sb.verb("migrate", &["--collection", "all,typo"]).assert_code(1);
+    for selection in ["wiki", "all"] {
+        let report = sb.verb("migrate", &["--collection", selection]).assert_code(0).json();
+        assert_eq!(report["vector_backend"], "turso");
+        assert_eq!(report["collections"][0]["converted"], 0);
+    }
+    let status = sb.verb("status", &[]).assert_code(0).json();
+    assert_eq!(status["collections"][0]["vector_backend"], "turso");
+    assert_eq!(stub.embedded(), 0);
+}
+
 #[test]
 fn status_reports_capabilities() {
     let s = Sandbox::offline("caps", &notes());

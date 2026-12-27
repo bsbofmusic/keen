@@ -37,6 +37,15 @@ pub struct CompiledFilter {
 }
 
 impl CompiledFilter {
+    /// Match the entire canonical predicate. Even argument-free conditions
+    /// like `has:tags` change the emitted SQL when joined with a path.
+    pub(crate) fn exact_path(&self) -> Option<&str> {
+        match (self.sql.as_str(), self.args.as_slice()) {
+            ("c.path = ?1", [Value::Text(path)]) => Some(path),
+            _ => None,
+        }
+    }
+
     /// Whether every chunk of a document has the same filter result.
     pub fn is_doc_level(&self) -> bool {
         self.doc_level

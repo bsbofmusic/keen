@@ -180,6 +180,7 @@ pub(crate) struct ScannedMeta {
     pub abs: PathBuf,
     pub rel: String,
     pub size: i64,
+    existing: bool,
 }
 
 pub(crate) struct Prescan {
@@ -524,7 +525,24 @@ pub fn index_paths(
     let mut failed_set = load_failed_docs(&conn);
     let mut unchecked = Vec::new();
 
-    for (rel, abs) in &targets {
+    // Copy moved vectors before a redirect at the old path removes them.
+    // Keep caller order within each group and for forced rebuilds.
+    let mut ordered = Vec::with_capacity(targets.len());
+    {
+        let mut stmt = conn.prepare(
+            "SELECT doc_hash, mtime, size, mtime_subsec_ns FROM docs WHERE path = ?1 AND active = 1",
+        )?;
+        for (rel, abs) in targets {
+            let known: Option<(String, FileStamp)> = stmt.query_row([rel.as_str()], |r| {
+                Ok((r.get(0)?, FileStamp { mtime: r.get(1)?, size: r.get(2)?, subsec_ns: r.get(3)? }))
+            }).optional()?;
+            ordered.push((rel, abs, known));
+        }
+    }
+    if !force && format.reuse.is_some() {
+        ordered.sort_by_key(|(_, _, known)| known.is_some());
+    }
+    for (rel, abs, known) in &ordered {
         report.scanned += 1;
 
         let meta = match std::fs::metadata(abs) {
@@ -540,17 +558,10 @@ pub fn index_paths(
         };
         let stamp = FileStamp::from_metadata(&meta);
 
-        let known: Option<(String, FileStamp)> = conn
-            .query_row(
-                "SELECT doc_hash, mtime, size, mtime_subsec_ns FROM docs WHERE path = ?1 AND active = 1",
-                [rel.as_str()],
-                |r| Ok((r.get(0)?, FileStamp { mtime: r.get(1)?, size: r.get(2)?, subsec_ns: r.get(3)? })),
-            )
-            .optional()?;
         let must_retry = failed_set.contains(rel);
 
         if !force && !must_retry {
-            if let Some((_, known_stamp)) = &known {
+            if let Some((_, known_stamp)) = known {
                 if stamp.matches(*known_stamp) && !format.changed {
                     if plan.embed.is_some() {
                         unchecked.push(rel);
@@ -573,7 +584,7 @@ pub fn index_paths(
         };
         let doc_hash = doc_hash_of(&raw);
 
-        if let Some((hash, _)) = &known {
+        if let Some((hash, _)) = known {
             if !force && *hash == doc_hash && !format.changed && !must_retry {
                 if let Err(e) = conn.execute(
                     UPDATE_STAMP_SQL,
@@ -744,6 +755,13 @@ fn index_collection_locked(
             let text = match backoff_reason(plan, report) {
                 Some(reason) => stamp_backoff(now_millis(), reason),
                 None => {
+                    // Statistics can also make selective vector plans slower.
+                    // Opt in per manual batch, after all document commits.
+                    if mode == IndexMode::Manual && report.indexed + report.updated >= 2
+                        && std::env::var_os("KEEN_OPTIMIZE").as_deref() == Some(std::ffi::OsStr::new("1"))
+                    {
+                        let _ = conn.execute_batch("PRAGMA optimize");
+                    }
                     upsert_meta(conn, SYNC_LAST_SECS_META, &started.elapsed().as_secs().to_string())?;
                     stamp_clean(now_millis())
                 }
@@ -841,7 +859,7 @@ fn run_full_index(plan: &IndexPlan<'_>, mode: IndexMode) -> Result<(IndexReport,
         let stamp = FileStamp::from_metadata(&meta);
         let must_retry = remaining_retry.contains(&f.rel);
         let known_stat = known.get(&f.rel).map(|(_, known_stamp)| *known_stamp);
-        let scanned = ScannedMeta { abs: f.abs, rel: f.rel, size: stamp.size };
+        let scanned = ScannedMeta { abs: f.abs, rel: f.rel, size: stamp.size, existing: known_stat.is_some() };
         match known_stat {
             // Same bytes and same stamp: nothing to read. A changed mtime with
             // an unchanged size is the mtime-storm case, verified after the
@@ -858,7 +876,9 @@ fn run_full_index(plan: &IndexPlan<'_>, mode: IndexMode) -> Result<(IndexReport,
             _ => priority_docs.push(scanned),
         }
     }
-    priority_docs.sort_by(|a, b| a.size.cmp(&b.size).then_with(|| a.rel.cmp(&b.rel)));
+    // A short redirect must not discard the source vector before its new path can copy it.
+    let key = |f: &ScannedMeta| (format.reuse.is_some() && f.existing, f.size);
+    priority_docs.sort_by(|a, b| key(a).cmp(&key(b)).then_with(|| a.rel.cmp(&b.rel)));
 
     let mut vanished: Vec<String> = known
         .keys()
@@ -1171,8 +1191,8 @@ fn write_document(
     if !force {
         let mut stmt = conn.prepare(&format!(
             "SELECT c.chunk_id, c.id, c.line_start, c.line_end, c.heading, c.meta_json, {}
-               FROM chunks c WHERE c.path = ?1",
-            crate::vector::has_vector_sql("c.id")
+               FROM chunks c LEFT JOIN vectors v ON v.chunk_id=c.chunk_id WHERE c.path = ?1",
+            crate::vector::has_vector_sql("v.rowid")
         ))?;
         let rows = stmt.query_map([doc.path.as_str()], |r| {
             Ok((
@@ -1313,9 +1333,14 @@ fn write_document(
         let vhash = hash_with_prefix(&format.vector_prefix, &chunk.text_hash);
         let rowid = insert_chunk(&tx, &doc, chunk, &meta_json)?;
         fields.insert(&tx, rowid, &chunk.chunk_id, chunk.heading.as_deref(), &chunk.text)?;
-        tx.execute(
-            "INSERT OR REPLACE INTO vectors(rowid, chunk_id, vhash) VALUES(?1, ?2, ?3)",
+        // Older indexes can map a chunk to a different vector rowid. Never
+        // displace one of those rows when a new chunk gets that numeric id.
+        let rowid = tx.query_row(
+            "INSERT INTO vectors(rowid, chunk_id, vhash)
+             VALUES((SELECT ?1 WHERE NOT EXISTS(SELECT 1 FROM vectors WHERE rowid=?1)), ?2, ?3)
+             RETURNING rowid",
             params![rowid, chunk.chunk_id, vhash],
+            |r| r.get::<_,i64>(0),
         )?;
 
         if let Some((dims, quant)) = format.reuse.as_ref().filter(|_| !force) {
@@ -1432,9 +1457,8 @@ fn embed_missing(
         // writing stay on this thread; only the HTTP calls are concurrent, so
         // there is no database threading to reason about.
         let want = batch * concurrency;
-        let pending = missing.page(conn, after, want)?;
-        let Some(last) = pending.last() else { break };
-        after = last.0;
+        let pending = missing.for_embedding(conn, &mut after, want)?;
+        if pending.is_empty() { break; }
 
         let mut unique: Vec<UniqueItem> = Vec::new();
         let mut round_idx: HashMap<String, usize> = HashMap::new();
@@ -1508,14 +1532,17 @@ fn embed_missing(
 
         let mut tripped = false;
         for (group, result) in groups.iter().zip(results) {
-            // Treat a bad retained prefix as a provider batch failure so the
-            // affected chunks stay pending and paid sibling batches still write.
+            // Encode before writing. A valid prefix can still quantize to
+            // zero. Only that batch stays pending, even after the breaker trips.
             let result = result.and_then(|vectors| {
-                for (index, vector) in vectors.iter().enumerate() {
-                    crate::vector::validate_embedding_prefix(vector, dims)
-                        .with_context(|| format!("document embedding at index {index}"))?;
-                }
-                Ok(vectors)
+                vectors.into_iter().enumerate().map(|(index, mut v)| {
+                    // Preserve the document-side normalization of the legacy
+                    // writer, including its rounding at int8 bin boundaries.
+                    v.truncate(dims);
+                    crate::vector::normalize(&mut v);
+                    crate::turso_codec::encode(&v, dims, quant)
+                        .with_context(|| format!("document embedding at index {index}"))
+                }).collect::<Result<Vec<_>>>()
             });
             match result {
                 Ok(vectors) => {
@@ -1523,33 +1550,21 @@ fn embed_missing(
                     // workers in this round, even if another worker tripped the
                     // breaker.
                     consecutive_failures = 0;
-                    let mut items: Vec<(i64, Vec<f32>)> = Vec::new();
-                    let mut extra_copies = 0usize;
-                    for (item, mut v) in group.iter().zip(vectors) {
-                        if dims < v.len() {
-                            v = crate::vector::truncate_normalized(&v, dims);
-                        } else {
-                            crate::vector::normalize(&mut v);
-                        }
-                        for (i, &rowid) in item.rowids.iter().enumerate() {
-                            items.push((rowid, v.clone()));
-                            if i > 0 {
-                                extra_copies += 1;
-                            }
-                        }
-                    }
                     if !stats_cleared {
                         clear_cached_stats(conn)?;
                         stats_cleared = true;
                     }
-                    let written = crate::vector::write_embeddings(conn, dims, quant, &items)?;
+                    let rows = group.iter().zip(vectors).flat_map(|(item, bytes)| {
+                        item.rowids.iter().map(move |&id| Ok((id, bytes.clone())))
+                    });
+                    crate::vector::persist(conn, dims, quant, rows)?;
                     for item in *group {
                         if let Some(&first_rowid) = item.rowids.first() {
                             seen_vhashes.insert(item.vhash.clone(), Some(first_rowid));
+                            report.chunks_reused += item.rowids.len() - 1;
                         }
                     }
-                    total += written.saturating_sub(extra_copies);
-                    report.chunks_reused += extra_copies;
+                    total += group.len();
                 }
                 Err(err) => {
                     if tripped {
@@ -1813,6 +1828,7 @@ pub fn collection_stats(conn: &Connection, name: &str) -> Result<crate::model::C
         docs,
         chunks,
         vectors,
+        vector_backend: if crate::schema::is_legacy(conn)? { "sqlite-vec" } else { "turso" },
         profile_hash: profile,
         profile_mismatch: false,
         failed_documents: load_failed_docs(conn).len(),
@@ -2090,10 +2106,7 @@ mod strategy_and_links_tests {
         let rowid: i64 = conn
             .query_row("SELECT id FROM chunks WHERE chunk_id = ?1", [chunk_id], |r| r.get(0))
             .unwrap();
-        conn.query_row("SELECT embedding FROM vec WHERE rowid = ?1", [rowid], |r| {
-            r.get::<_, Vec<u8>>(0)
-        })
-        .unwrap()
+        crate::vector::read_blob(&conn, rowid).unwrap().unwrap()
     }
 
     #[test]
@@ -2727,11 +2740,12 @@ mod mock_embedding_tests {
         assert_eq!(second.embedded, 0);
         assert!(log.lock().unwrap().is_empty(), "provider saw {:?}", log.lock().unwrap());
         assert_eq!(count(&db, "SELECT COUNT(*) FROM vec"), 2);
-        let same: i64 = count(
-            &db,
-            "SELECT COUNT(DISTINCT embedding) FROM vec",
-        );
-        assert_eq!(same, 1, "both rows hold the same vector bytes");
+        let conn = crate::schema::open_ro(&db).unwrap();
+        let ids = conn.prepare("SELECT rowid FROM vec").unwrap()
+            .query_map([], |r| r.get::<_,i64>(0)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        let bytes = |id| crate::vector::read_blob(&conn, id).unwrap().unwrap();
+        assert_eq!(bytes(ids[0]), bytes(ids[1]), "both rows hold the same vector bytes");
+        drop(conn);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -3183,7 +3197,6 @@ mod mock_embedding_tests {
             let b_id: i64 = conn
                 .query_row("SELECT id FROM chunks WHERE path = 'b.md'", [], |r| r.get(0))
                 .unwrap();
-            conn.execute("DELETE FROM vec WHERE rowid = ?1", [b_id]).unwrap();
             crate::vector::put(&conn, b_id, &crate::vector::f32_blob(&sentinel), 8, "int8").unwrap();
             crate::vector::read_blob(&conn, b_id).unwrap().unwrap()
         };
@@ -3767,10 +3780,19 @@ mod background_refresh_tests {
 
     #[test]
     fn indexing_rejects_degenerate_mrl_prefix_and_retries_pending_chunk() {
+        exercise_failed_embedding_batch(4, "f32");
+    }
+
+    #[test]
+    fn all_zero_quantization_keeps_successful_sibling_batches() {
+        exercise_failed_embedding_batch(8192, "int8");
+    }
+
+    fn exercise_failed_embedding_batch(dims: usize, quant: &str) {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
 
-        let root = std::env::temp_dir().join(format!("keen-w-zero-prefix-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("keen-w-zero-prefix-{dims}-{}", std::process::id()));
         let vault = root.join("vault");
         fs::create_dir_all(&vault).unwrap();
         fs::write(vault.join("a.md"), "# A\n\nbad prefix witness\n").unwrap();
@@ -3779,23 +3801,25 @@ mod background_refresh_tests {
 
         let fail = Arc::new(AtomicBool::new(true));
         let bad_prefix = fail.clone();
+        let native = dims.max(8);
         let url = crate::testutil::start_stub_response(move |req| {
             let text = req["input"][0].as_str().unwrap();
-            let vector = if text.contains("bad prefix witness") && bad_prefix.load(Ordering::Relaxed) {
-                [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]
+            let mut vector = vec![0.0f32; native];
+            if text.contains("bad prefix witness") && bad_prefix.load(Ordering::Relaxed) {
+                if dims < native { vector[dims] = 1.; } else { vector.fill(1.); }
             } else {
-                [1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]
-            };
+                vector[0] = 1.;
+            }
             serde_json::json!({"data": [{"index": 0, "embedding": vector}]}).to_string()
         });
         let cfg: crate::config::Config = toml::from_str(&format!(
-            "[provider]\nkind = 'openai-compatible'\nbase_url = '{url}'\nmodel = 'mock-embed'\nnative_dims = 8\nbatch_size = 1\n"
+            "[provider]\nkind = 'openai-compatible'\nbase_url = '{url}'\nmodel = 'mock-embed'\nnative_dims = {native}\nbatch_size = 1\n"
         ))
         .unwrap();
         let embedder = crate::provider::Embedder::from_config(&cfg).unwrap().unwrap();
         let plan = IndexPlan {
-            dims: 4,
-            quant: "f32",
+            dims,
+            quant,
             provider_id: embedder.provider_id(),
             model_id: embedder.model_id(),
             embed: Some(EmbedPass {
@@ -3839,6 +3863,53 @@ mod background_refresh_tests {
             "[provider]\nkind = 'openai-compatible'\nbase_url = '{url}'\nmodel = 'mock-embed'\nnative_dims = 8\nbatch_size = 1\n"
         )).unwrap();
         Embedder::from_config(&cfg).unwrap().unwrap()
+    }
+
+    fn check_move_before_redirect(mode: Option<IndexMode>) {
+        let root = std::env::temp_dir().join(format!("keen-w-move-{mode:?}-{}", std::process::id()));
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        let db = root.join("c.sqlite");
+        let (url, log) = start_stub();
+        let embedder = mock_embedder(&url);
+        let plan = legacy_blob_plan(&vault, &db, &embedder);
+        let stored = |path: &str| -> Vec<u8> {
+            let conn = open_ro(&db).unwrap();
+            let id = conn.query_row("SELECT id FROM chunks WHERE path=?1", [path], |r| r.get(0)).unwrap();
+            crate::vector::read_blob(&conn, id).unwrap().unwrap()
+        };
+        let old = vault.join("a.md");
+        fs::write(&old, "The original note is longer than the redirect left behind.").unwrap();
+        assert_eq!(index_collection(&plan, IndexMode::Manual).unwrap().embedded, 1);
+        let original = stored("a.md");
+        log.lock().unwrap().clear();
+
+        fs::rename(&old, vault.join("z.md")).unwrap();
+        let redirect = "Moved to [[z]]";
+        fs::write(&old, redirect).unwrap();
+        let r = match mode {
+            Some(mode) => index_collection(&plan, mode),
+            None => index_paths(&plan, &["a.md".into(), "z.md".into()], false),
+        }.unwrap();
+        assert_eq!(*log.lock().unwrap(), [redirect], "{r:?}");
+        assert_eq!((r.indexed, r.updated, r.chunks_reused, r.embedded, r.pending_chunks, r.errors), (1, 1, 1, 1, 0, 0));
+        assert_eq!(stored("z.md"), original);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn move_before_redirect_full() {
+        check_move_before_redirect(Some(IndexMode::Manual));
+    }
+
+    #[test]
+    fn move_before_redirect_background() {
+        check_move_before_redirect(Some(IndexMode::Background));
+    }
+
+    #[test]
+    fn move_before_redirect_targeted() {
+        check_move_before_redirect(None);
     }
 
     fn failed_backlog(mode: Option<IndexMode>, limit: usize) {
@@ -4011,7 +4082,7 @@ mod background_refresh_tests {
         plan.scan.latest_release_only = true;
         plan.embed = pass;
         fs::remove_file(vault.join("gone.md")).unwrap();
-        fs::set_permissions(vault.join(new), fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(vault.join(new), fs::Permissions::from_mode(0o000)).unwrap();
         if File::open(vault.join(new)).is_err() { // Root can bypass permission bits.
             let r = index_collection(&plan, IndexMode::Manual).unwrap();
             assert_eq!((r.errors, r.removed, r.embedded, r.pending_chunks), (1, 1, 0, 0), "{r:?}");
@@ -4095,7 +4166,7 @@ mod background_refresh_tests {
         fs::write(vault.join("ok.md"), "healthy text").unwrap();
         assert_eq!(index_collection(&plan, IndexMode::Manual).unwrap().pending_chunks, 2);
         let perms = fs::metadata(&bad).unwrap().permissions();
-        fs::set_permissions(&bad, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(&bad, fs::Permissions::from_mode(0o000)).unwrap();
         if File::open(&bad).is_ok() { // Root can bypass permission bits.
             fs::remove_dir_all(root).unwrap();
             return;
@@ -4116,7 +4187,7 @@ mod background_refresh_tests {
         assert!(load_failed_docs(&open_ro(&db).unwrap()).is_empty());
 
         // Once embedded, an unchanged note needs no file open on idle refreshes.
-        fs::set_permissions(&bad, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(&bad, fs::Permissions::from_mode(0o000)).unwrap();
         let idle = index_collection(&plan, IndexMode::Background).unwrap();
         assert_eq!((idle.errors, idle.unchanged, idle.embedded), (0, 2, 0));
         fs::remove_dir_all(root).unwrap();
@@ -4267,9 +4338,11 @@ mod background_refresh_tests {
             .query_row("SELECT id FROM chunks WHERE path = ?1 AND seq = ?2", params![path, seq], |r| r.get(0))
             .unwrap();
         let blob = crate::vector::f32_blob(&[f32::NAN; 4]);
-        conn.execute("DELETE FROM vec WHERE rowid = ?1", [rowid]).unwrap();
-        conn.execute("INSERT INTO vec(rowid, embedding) VALUES(?1, vec_f32(?2))", params![rowid, &blob])
-            .unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        crate::turso_store::write(&tx, |db| {
+            crate::turso_store::insert(db, [Ok((rowid, blob.clone()))])
+        }).unwrap();
+        tx.commit().unwrap();
         blob
     }
 
@@ -4294,6 +4367,11 @@ mod background_refresh_tests {
         assert_eq!(index_collection(&plan, IndexMode::Manual).unwrap().embedded, 2);
         let conn = open_rw(&db, 4, "f32").unwrap();
         let bad_blob = seed_legacy_blob(&conn, "a.md", 0);
+        let neighbors = crate::vector::knn_with_filter(&conn, &[1.; 4], 4, "f32", 10, None, None).unwrap();
+        let bad_id = neighbors.first_invalid.expect("damaged vector should be reported");
+        assert!(crate::vector::location(&conn, bad_id).contains("a.md"));
+        assert_eq!(neighbors.rows.len(), 1, "healthy row must remain searchable");
+        assert_ne!(neighbors.rows[0].0, bad_id);
         drop(conn);
 
         fs::write(vault.join("b.md"), poisoned).unwrap();
@@ -4307,12 +4385,8 @@ mod background_refresh_tests {
         assert_eq!(log.lock().unwrap().len(), 1);
         let conn = open_ro(&db).unwrap();
         let stored = |path: &str| -> Vec<u8> {
-            conn.query_row(
-                "SELECT v.embedding FROM chunks c JOIN vec v ON v.rowid = c.id WHERE c.path = ?1",
-                [path],
-                |r| r.get(0),
-            )
-            .unwrap()
+            let id = conn.query_row("SELECT id FROM chunks WHERE path=?1", [path], |r| r.get(0)).unwrap();
+            crate::vector::read_blob(&conn, id).unwrap().unwrap()
         };
         assert_eq!(stored("a.md"), bad_blob);
         assert!(crate::provider::valid_embedding(&crate::vector::blob_to_f32(&stored("b.md"))));

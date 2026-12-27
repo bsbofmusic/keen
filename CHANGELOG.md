@@ -4,6 +4,25 @@ All notable changes to `keen` are documented here, ordered from newest to oldest
 
 Future work · [Keen roadmap](README.md#keen-roadmap) · [Upstream candidates](README.md#upstream-candidates) · [Code we can retire](README.md#when-to-remove-local-code)
 
+## [v0.7.0](https://github.com/bsbofmusic/keen/releases/tag/v0.7.0) (2026-12-28)
+
+**Before indexing with 0.7.0**, stop older writers and MCP processes, then keep a consistent copy of the index directory. Run `keen migrate --collection all` and check `keen status`. Legacy indexes stay searchable until you migrate them, including in mixed collections. To downgrade, restore the previous index and executable together.
+
+- New collections store vectors in an embedded [Turso 0.8.4](https://github.com/tursodatabase/turso/releases/tag/v0.8.4) database. Keen commits its pages together with the collection’s FTS5 index and chunk IDs. No additional server or cloud account is required.
+- `keen migrate --collection notes` converts one collection locally. It checks each vector against its original bytes before committing. Existing int8 and f32 payloads, pending chunks, notes and query caches need no model requests during conversion. Each collection has a separate transaction.
+- Search filters eligible IDs before exact cosine ranking. Ties use ascending vector IDs. Floating-point rounding and ties can affect order. The legacy reader stays available for v0.6 indexes.
+- `keen status` and `keen_status` report the vector backend for each collection. The [DSH setup guide](https://github.com/bsbofmusic/dsh-keen#readme) covers folder, configuration and gateway connections.
+
+## [v0.6.5](https://github.com/bsbofmusic/keen/releases/tag/v0.6.5) (2026-12-27)
+
+**Upgrading from v0.6.4.** Reuse your existing index and vectors with the same profile and chunking settings. Restart long-running `keen mcp` processes to load the new executable. No new dependencies or index migration are required.
+
+- Multi-collection searches share four slots per writable index directory. Queue time no longer reduces the optional rerank budget. Single-collection searches bypass the queue.
+- Exact path filters on up to 80 chunks can use direct int8 vector reads. Ties and complex filters keep the original nearest-neighbor search.
+- Search and `get` keep related reads consistent during concurrent writes. Budgeted reads stop fetching bodies once the page is full. Backlink queries run after rerank selection.
+- A move and a redirect in the same refresh can reuse the original vector. SQLite statistics maintenance remains [opt-in](https://github.com/bsbofmusic/keen/blob/v0.6.5/docs/ARCHITECTURE.md#retrieval-pipeline).
+- Release checks verify five platform packages, including Apple Silicon, and both installers before publication.
+
 ## [v0.6.4](https://github.com/bsbofmusic/keen/releases/tag/v0.6.4) (2026-12-24)
 
 **Upgrading from v0.6.2 or v0.6.3.** Keep the same embedding profile and chunking strategy to reuse existing indexes and vectors. This release supersedes v0.6.3.
