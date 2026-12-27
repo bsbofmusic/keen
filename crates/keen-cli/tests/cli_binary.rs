@@ -731,6 +731,20 @@ fn search_strict_exact_fast_path_skips_dead_provider_while_explicit_hybrid_tries
 }
 
 #[test]
+fn large_get_matches_the_original_pretty_and_compact_json_bytes() {
+    let text = (0..500).map(|n| format!("{n} \"{}\"\n", "内容".repeat(100))).collect::<String>();
+    let sb = Sandbox::offline("large-json", &[("large.md", &text)]);
+    sb.index(&[]);
+    let result = sb.verb("get", &["--path", "large.md"]);
+    let v = result.assert_code(0).json();
+    assert!(v["chunks"].as_array().unwrap().len() >= 128);
+    assert_eq!(result.stdout, format!("{v:#}\n"));
+    let compact = format!("{v}\n");
+    let capped = sb.verb("get", &["--path", "large.md", "--max-bytes", &compact.len().to_string()]);
+    assert_eq!(capped.assert_code(0).stdout, compact);
+}
+
+#[test]
 fn get_max_bytes_caps_utf8_json_and_resumes_cleanly() {
     // Two notes of multi-chunk Chinese prose. A CJK character is three UTF-8
     // bytes, so a byte cap is exercised the way a real caller sees it.

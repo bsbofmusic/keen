@@ -804,6 +804,12 @@ fn cmd_get(args: GetArgs) -> Result<()> {
     let v = request.fetch(&cfg, &index_dir, &requested_collections(args.collections)?)?;
     if args.max_bytes.is_some() {
         print_json_capped(&v);
+    } else if v["chunks"].as_array().is_some_and(|items| items.len() >= 128) {
+        use std::io::{BufWriter, Write};
+        let mut out = BufWriter::new(std::io::stdout().lock());
+        serde_json::to_writer_pretty(&mut out, &v)?;
+        writeln!(out)?;
+        out.flush()?;
     } else {
         print_json(&v);
     }
