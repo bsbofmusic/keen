@@ -404,7 +404,7 @@ impl<'a> Engine<'a> {
             };
             if let Some(m) = trace.diagnostic() { m.fused(&scored); }
             let result = self.maybe_rerank(req, &prep, &mut recalled, &mut scored, live_probe, &mut trace);
-            if !recalled.resume_after_rerank()? {
+            if !recalled.resume_after_rerank() {
                 // Recompute local candidates once. Do not bill another HTTP
                 // request or apply scores to a different list of passages.
                 trace.replaying = true;
@@ -796,12 +796,18 @@ impl<'a> Engine<'a> {
             let result = e.embed_query(&prep.clean_query);
             (Some(result), start.elapsed())
         });
-        let pause_lexical = || -> Result<()> {
-            for slot in &slots {
+        let pause_lexical = || {
+            for (name, slot) in prep.names.iter().zip(&slots) {
                 let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-                slot.paused = slot.conn.as_ref().map(pause_read).transpose()?;
+                let Some(conn) = slot.conn.as_ref() else { continue };
+                match pause_read(conn) {
+                    Ok(version) => slot.paused = Some(version),
+                    Err(err) => *slot = CollectionSlot {
+                        notes: vec![format!("collection_unavailable:{name}: {err:#}")],
+                        ..CollectionSlot::default()
+                    },
+                }
             }
-            Ok(())
         };
         let (embed_result, embed_elapsed, bm25_elapsed) =
             if parallel && (fetch.is_some() || granted_helpers > 0) {
@@ -816,15 +822,15 @@ impl<'a> Engine<'a> {
                         });
                     });
                     let bm25_elapsed = t_lex.elapsed();
-                    if worker.get().is_some() { pause_lexical()?; }
+                    if worker.get().is_some() { pause_lexical(); }
                     let (embed_result, embed_elapsed) = match worker.into_inner() {
                         Some(h) => h.join().unwrap_or_else(|_| (
                             Some(Err(anyhow::anyhow!("embedding worker panicked"))), Duration::ZERO,
                         )),
                         None => (None, Duration::ZERO),
                     };
-                    Ok::<_, anyhow::Error>((embed_result, embed_elapsed, bm25_elapsed))
-                })?
+                    (embed_result, embed_elapsed, bm25_elapsed)
+                })
             } else {
                 let mut need_embed = false;
                 let t_lex = Instant::now();
@@ -832,7 +838,7 @@ impl<'a> Engine<'a> {
                     self.run_phase1_slot(idx, &phase_ctx, &slots, |dims| need_embed |= needs_query(dims));
                 }
                 let bm25_elapsed = t_lex.elapsed();
-                if need_embed && fetch.is_some() { pause_lexical()?; }
+                if need_embed && fetch.is_some() { pause_lexical(); }
                 let (embed_result, embed_elapsed) = fetch.filter(|_| need_embed).map(|f| f()).unwrap_or_default();
                 (embed_result, embed_elapsed, bm25_elapsed)
             };
@@ -865,7 +871,7 @@ impl<'a> Engine<'a> {
             for (idx, slot) in slots.iter().enumerate() {
                 let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
                 if let (Some(version), Some(conn)) = (slot.paused.take(), &slot.conn) {
-                    if !resume_read(conn, version)? {
+                    if !matches!(resume_read(conn, version), Ok(true)) {
                         drop(slot);
                         self.run_phase1_slot(idx, &phase_ctx, &slots, |_| {});
                     }
@@ -1211,14 +1217,19 @@ impl<'a> Engine<'a> {
                 return skip(reason);
             }
         }
-        let Some(client) = crate::provider::RerankerClient::from_config_forced(self.cfg, true)? else {
-            return Ok(None);
-        };
-        let cap = client.timeout().min(Duration::from_secs(self.cfg.provider.query_timeout_secs.max(1)));
-        // Wall time still includes admission. Only the active work spends the soft budget.
-        let active = trace.started.elapsed().saturating_sub(trace.queue_wait);
-        let Some(timeout) = rerank_timeout_budget(active, SOFT_RERANK_WALL, cap, optional) else {
-            return skip("soft_budget_exhausted".into());
+        let request = if trace.replaying {
+            None
+        } else {
+            let Some(client) = crate::provider::RerankerClient::from_config_forced(self.cfg, true)? else {
+                return Ok(None);
+            };
+            let cap = client.timeout().min(Duration::from_secs(self.cfg.provider.query_timeout_secs.max(1)));
+            // Admission counts toward wall time but not the optional HTTP budget.
+            let active = trace.started.elapsed().saturating_sub(trace.queue_wait);
+            let Some(timeout) = rerank_timeout_budget(active, SOFT_RERANK_WALL, cap, optional) else {
+                return skip("soft_budget_exhausted".into());
+            };
+            Some((client, timeout))
         };
 
         let capacity = if gate {
@@ -1246,12 +1257,7 @@ impl<'a> Engine<'a> {
             Ok(p.rerank_text())
         }).collect::<Result<Vec<_>>>()?;
         let (docs, index_map) = dedup_rerank_docs(docs);
-        let scores = if trace.replaying {
-            let Some((_, scores)) = trace.reranked.take().filter(|(old, _)| *old == docs) else {
-                return skip("index_changed".into());
-            };
-            scores
-        } else {
+        let scores = if let Some((client, timeout)) = request {
             for conn in recalled.open_conns.iter().flatten() {
                 recalled.paused.push(pause_read(conn)?);
             }
@@ -1260,6 +1266,11 @@ impl<'a> Engine<'a> {
             trace.routing.rerank_ms = t.elapsed().as_millis();
             let scores = result?;
             trace.reranked = Some((docs, scores.clone()));
+            scores
+        } else {
+            let Some((_, scores)) = trace.reranked.take().filter(|(old, _)| *old == docs) else {
+                return skip("index_changed".into());
+            };
             scores
         };
         for (i, uidx) in pool.into_iter().zip(index_map) {
@@ -2061,11 +2072,11 @@ struct RecalledCandidates {
 }
 
 impl RecalledCandidates {
-    fn resume_after_rerank(&mut self) -> Result<bool> {
-        for (conn, version) in self.open_conns.iter().flatten().zip(self.paused.drain(..)) {
-            if !resume_read(conn, version)? { return Ok(false); }
-        }
-        Ok(true)
+    fn resume_after_rerank(&mut self) -> bool {
+        // A failed version check invalidates the old results too. Fresh
+        // recall isolates an unavailable collection from the healthy ones.
+        self.open_conns.iter().flatten().zip(self.paused.drain(..))
+            .all(|(conn, version)| matches!(resume_read(conn, version), Ok(true)))
     }
 }
 
@@ -2381,6 +2392,22 @@ mod tests {
         drop(recalled);
         let busy: i32 = writer.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
         assert_eq!(busy, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_snapshot_resume_invalidates_only_local_results() -> Result<()> {
+        let (idx, cfg) = setup("resume-error");
+        let engine = Engine::new(&cfg, idx);
+        let mut trace = SearchTrace::new(None);
+        let PrepareOutcome::Ready(prep) = engine.prepare_search(&req("现金流", 2), None, false, &mut trace)?
+        else { panic!() };
+        let mut recalled = engine.recall_candidates(&prep, false, &mut trace)?;
+        let conn = recalled.open_conns[0].as_ref().unwrap();
+        recalled.paused.push(pause_read(conn)?);
+        // Force BEGIN to fail. Local replay must still be possible.
+        conn.execute_batch("BEGIN DEFERRED")?;
+        assert!(!recalled.resume_after_rerank());
         Ok(())
     }
 
@@ -6157,6 +6184,14 @@ path = {}
         // The same wall-clock delay spent waiting for a slot leaves the budget intact.
         trace.queue_wait = SOFT_RERANK_WALL;
         engine.maybe_rerank(&req, &prep, &mut recalled, &mut hits, false, &mut trace).unwrap();
+        assert_eq!(calls[1].load(Ordering::SeqCst), 1);
+        // Reusing completed scores cannot consume another provider timeout.
+        assert!(recalled.resume_after_rerank());
+        trace.queue_wait = Duration::ZERO;
+        trace.replaying = true;
+        let mut fresh = engine.fuse_and_score(&recalled, &prep, &mut trace).unwrap();
+        let best = engine.maybe_rerank(&req, &prep, &mut recalled, &mut fresh, false, &mut trace).unwrap();
+        assert_eq!(best, Some(0.71));
         assert_eq!(calls[1].load(Ordering::SeqCst), 1);
         drop(recalled);
         let _ = fs::remove_dir_all(root);

@@ -1068,8 +1068,13 @@ fn index_with_a_failing_document_is_not_reported_as_success() {
     // the pass records it in `failed_documents` without aborting the others.
     std::fs::write(sb.root.join("vault/broken.md"), [0xffu8, 0xfe, 0x00, 0x01]).unwrap();
 
-    let out = sb.verb("index", &[]);
+    let out = sb.verb_env("index", &[], &[("KEEN_OPTIMIZE", "1")]);
     out.assert_code(1);
+    let db = rusqlite::Connection::open(sb.index_dir.join("collections/wiki.sqlite")).unwrap();
+    let stats: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='sqlite_stat1')",
+        [], |r| r.get(0)).unwrap();
+    assert!(!stats, "a partial batch must not update planner statistics");
+    drop(db);
     let report = out.json();
     assert_eq!(report["ok"], false, "{report}");
     assert_eq!(report["partial"], true, "{report}");
