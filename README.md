@@ -139,6 +139,12 @@ Add `keen mcp` to a `stdio` MCP host such as Cursor or Codex.
 
 *(Pass the absolute path to `keen` if your MCP host does not inherit your shell `PATH`.)*
 
+**DeepSeek Harness (DSH):** install the zero-runtime [`dsh-keen`](https://github.com/bsbofmusic/dsh-keen) MCP bridge directly:
+
+```bash
+dsh plugin --profile web add github:bsbofmusic/dsh-keen#main
+```
+
 | MCP Tool | Role |
 | :--- | :--- |
 | `keen_search` | Search across collections with snippets, paths and line ranges. A detached refresh may start once the answer is ready. Pass `view="files"` for one result per file. |

@@ -137,6 +137,12 @@ keen search --query "现金流" --limit 3
 
 *（若 MCP 宿主未继承终端 `PATH`，将 `command` 写成 `keen` 的绝对路径。）*
 
+**DeepSeek Harness（DSH）：**直接安装零运行时 MCP 桥接插件 [`dsh-keen`](https://github.com/bsbofmusic/dsh-keen)：
+
+```bash
+dsh plugin --profile web add github:bsbofmusic/dsh-keen#main
+```
+
 | MCP 工具 | 用途 |
 | :--- | :--- |
 | `keen_search` | 跨集合检索，返回片段、路径与行号。结果就绪后按需触发后台刷新。传 `view="files"` 每个文件只返回一条。 |
