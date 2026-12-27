@@ -180,6 +180,7 @@ pub(crate) struct ScannedMeta {
     pub abs: PathBuf,
     pub rel: String,
     pub size: i64,
+    existing: bool,
 }
 
 pub(crate) struct Prescan {
@@ -524,7 +525,24 @@ pub fn index_paths(
     let mut failed_set = load_failed_docs(&conn);
     let mut unchecked = Vec::new();
 
-    for (rel, abs) in &targets {
+    // Copy moved vectors before a redirect at the old path removes them.
+    // Keep caller order within each group and for forced rebuilds.
+    let mut ordered = Vec::with_capacity(targets.len());
+    {
+        let mut stmt = conn.prepare(
+            "SELECT doc_hash, mtime, size, mtime_subsec_ns FROM docs WHERE path = ?1 AND active = 1",
+        )?;
+        for (rel, abs) in targets {
+            let known: Option<(String, FileStamp)> = stmt.query_row([rel.as_str()], |r| {
+                Ok((r.get(0)?, FileStamp { mtime: r.get(1)?, size: r.get(2)?, subsec_ns: r.get(3)? }))
+            }).optional()?;
+            ordered.push((rel, abs, known));
+        }
+    }
+    if !force && format.reuse.is_some() {
+        ordered.sort_by_key(|(_, _, known)| known.is_some());
+    }
+    for (rel, abs, known) in &ordered {
         report.scanned += 1;
 
         let meta = match std::fs::metadata(abs) {
@@ -540,17 +558,10 @@ pub fn index_paths(
         };
         let stamp = FileStamp::from_metadata(&meta);
 
-        let known: Option<(String, FileStamp)> = conn
-            .query_row(
-                "SELECT doc_hash, mtime, size, mtime_subsec_ns FROM docs WHERE path = ?1 AND active = 1",
-                [rel.as_str()],
-                |r| Ok((r.get(0)?, FileStamp { mtime: r.get(1)?, size: r.get(2)?, subsec_ns: r.get(3)? })),
-            )
-            .optional()?;
         let must_retry = failed_set.contains(rel);
 
         if !force && !must_retry {
-            if let Some((_, known_stamp)) = &known {
+            if let Some((_, known_stamp)) = known {
                 if stamp.matches(*known_stamp) && !format.changed {
                     if plan.embed.is_some() {
                         unchecked.push(rel);
@@ -573,7 +584,7 @@ pub fn index_paths(
         };
         let doc_hash = doc_hash_of(&raw);
 
-        if let Some((hash, _)) = &known {
+        if let Some((hash, _)) = known {
             if !force && *hash == doc_hash && !format.changed && !must_retry {
                 if let Err(e) = conn.execute(
                     UPDATE_STAMP_SQL,
@@ -841,7 +852,7 @@ fn run_full_index(plan: &IndexPlan<'_>, mode: IndexMode) -> Result<(IndexReport,
         let stamp = FileStamp::from_metadata(&meta);
         let must_retry = remaining_retry.contains(&f.rel);
         let known_stat = known.get(&f.rel).map(|(_, known_stamp)| *known_stamp);
-        let scanned = ScannedMeta { abs: f.abs, rel: f.rel, size: stamp.size };
+        let scanned = ScannedMeta { abs: f.abs, rel: f.rel, size: stamp.size, existing: known_stat.is_some() };
         match known_stat {
             // Same bytes and same stamp: nothing to read. A changed mtime with
             // an unchanged size is the mtime-storm case, verified after the
@@ -858,7 +869,9 @@ fn run_full_index(plan: &IndexPlan<'_>, mode: IndexMode) -> Result<(IndexReport,
             _ => priority_docs.push(scanned),
         }
     }
-    priority_docs.sort_by(|a, b| a.size.cmp(&b.size).then_with(|| a.rel.cmp(&b.rel)));
+    // A short redirect must not discard the source vector before its new path can copy it.
+    let key = |f: &ScannedMeta| (format.reuse.is_some() && f.existing, f.size);
+    priority_docs.sort_by(|a, b| key(a).cmp(&key(b)).then_with(|| a.rel.cmp(&b.rel)));
 
     let mut vanished: Vec<String> = known
         .keys()
@@ -3839,6 +3852,55 @@ mod background_refresh_tests {
             "[provider]\nkind = 'openai-compatible'\nbase_url = '{url}'\nmodel = 'mock-embed'\nnative_dims = 8\nbatch_size = 1\n"
         )).unwrap();
         Embedder::from_config(&cfg).unwrap().unwrap()
+    }
+
+    fn check_move_before_redirect(mode: Option<IndexMode>) {
+        let root = std::env::temp_dir().join(format!("keen-w-move-{mode:?}-{}", std::process::id()));
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        let db = root.join("c.sqlite");
+        let (url, log) = start_stub();
+        let embedder = mock_embedder(&url);
+        let plan = legacy_blob_plan(&vault, &db, &embedder);
+        let stored = |path: &str| -> Vec<u8> {
+            open_ro(&db).unwrap().query_row(
+                "SELECT v.embedding FROM chunks c JOIN vec v ON v.rowid = c.id WHERE c.path = ?1",
+                [path],
+                |r| r.get(0),
+            ).unwrap()
+        };
+        let old = vault.join("a.md");
+        fs::write(&old, "The original note is longer than the redirect left behind.").unwrap();
+        assert_eq!(index_collection(&plan, IndexMode::Manual).unwrap().embedded, 1);
+        let original = stored("a.md");
+        log.lock().unwrap().clear();
+
+        fs::rename(&old, vault.join("z.md")).unwrap();
+        let redirect = "Moved to [[z]]";
+        fs::write(&old, redirect).unwrap();
+        let r = match mode {
+            Some(mode) => index_collection(&plan, mode),
+            None => index_paths(&plan, &["a.md".into(), "z.md".into()], false),
+        }.unwrap();
+        assert_eq!(*log.lock().unwrap(), [redirect], "{r:?}");
+        assert_eq!((r.indexed, r.updated, r.chunks_reused, r.embedded, r.pending_chunks, r.errors), (1, 1, 1, 1, 0, 0));
+        assert_eq!(stored("z.md"), original);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn move_before_redirect_full() {
+        check_move_before_redirect(Some(IndexMode::Manual));
+    }
+
+    #[test]
+    fn move_before_redirect_background() {
+        check_move_before_redirect(Some(IndexMode::Background));
+    }
+
+    #[test]
+    fn move_before_redirect_targeted() {
+        check_move_before_redirect(None);
     }
 
     fn failed_backlog(mode: Option<IndexMode>, limit: usize) {
