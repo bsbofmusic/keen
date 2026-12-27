@@ -2,7 +2,7 @@
 
 `keen` reads Markdown and keeps a derived SQLite index for each collection. The CLI and the five read-only MCP tools share the same Rust search engine. SQLite FTS5 weighted BM25 works offline. An embedding provider adds exact vector search through `sqlite-vec`. A reranker can score passages from either source.
 
-**Upgrading from v0.6.2 or v0.6.3 to v0.6.4.** Keep the current embedding profile and `window` or `markdown` strategy. `FORMAT_REV` stays at `3`, `fts_rev` and `links_rev` at `2`. Existing indexes and vectors work immediately. Unchanged notes retain their stored line ranges and links. If an older index split a structured source at a comma, [repair that note](#repair-a-missing-backlink). See the [changelog](../CHANGELOG.md#v064-2026-12-24) for the other changes.
+**Upgrading from v0.6.2–v0.6.4 to v0.6.5.** Keep the current embedding profile and `window` or `markdown` strategy. `FORMAT_REV` stays at `3`, `fts_rev` and `links_rev` at `2`. Existing indexes and vectors work immediately. Unchanged notes retain their stored line ranges and links. If an older index split a structured source at a comma, [repair that note](#repair-a-missing-backlink). See the [changelog](../CHANGELOG.md#v065-2026-12-27) for the other changes.
 
 For Linux filenames containing a literal `\`, run `keen index --collection <name>` once after upgrading. The collection-wide incremental pass removes stale paths recorded with `/`. A targeted `--path` pass cannot remove them.
 
@@ -158,6 +158,10 @@ With a reranker `base_url` and `model` configured, the following settings contro
 
 These `[search]` booleans default to `true`. `parallel` also defaults to `true` and is independent of the 18 states. It overlaps query embedding with lexical retrieval and distributes collection work across bounded standard-library threads. The shared helper budget is capped at the smaller of the available CPU count and four. Results merge in collection order.
 
+At most four multi-collection searches run concurrently. CLI and MCP processes share four empty `.search-*.lock` files per index directory. If file locks are unavailable, `search_limit:process_only` reports the process-local limit. Single-collection queries bypass this queue. `took_ms` includes queue time. The 16-second optional rerank budget excludes it.
+
+Each collection uses `BEGIN DEFERRED` for local reads. Before waiting on a model, the engine releases WAL readers. It checks `data_version` on the same connections when resuming. Concurrent commits can trigger local recall again, with no second model call. If the rerank input changed, the previous scores are discarded and normal confidence checks still apply. Separate collection databases have independent snapshots.
+
 ## CLI
 
 ```bash
@@ -195,7 +199,13 @@ CLI data goes to stdout as JSON. Top-level argument parsing errors such as `--li
 
 ## Retrieval pipeline
 
+For budgeted document reads, Keen counts chunks and orders their IDs and line starts on one snapshot. It fetches bodies through the first chunk that cannot fit. Narrow metadata still has to be sorted on existing indexes.
+
+The optional `KEEN_OPTIMIZE=1` experiment runs ordinary `PRAGMA optimize` only after a successful manual collection pass that inserts or updates at least two documents. Background refresh, targeted updates and reads never request it. SQLite decides whether to update statistics. In a four-pair WeChat export comparison on the previous filtered MATCH query, one chunk went from 122.87 to 254.88 ms while a 19-chunk case improved from 426.34 to 98.60 ms. These measurements cover individual query plans. The experiment defaults off. Test on a disposable copy since generated statistics persist.
+
 ### Exact lookup and lexical recall
+
+For a single `path == 'note.md'` filter with a plain query, `int8[1024]` and the standard 80-candidate window, Keen looks up vector row IDs through the chunk mapping and computes exact cosine distances. The 81st chunk, any tied or undefined distance, query operators, date filters and compound predicates use the original vec0 MATCH path. The graph lookup runs after rerank selection and covers all eligible fused hits if the reranker is skipped or fails.
 
 With mode omitted, pure quoted phrases, error codes like `E0425`, paths like `a/b/c` and rooted routes like `/mcp/keen` qualify for the strict exact shortcut. It skips query embedding, cache, KNN and reranking while preserving the configured background refresh. `--mode hybrid`, `--rerank on` and live smoke queries opt out. `--mode lexical` skips all model calls and rejects `--rerank on`.
 
@@ -361,7 +371,7 @@ Read `found`, `dropped_at`, `stages[].detail` and `notes`. A miss is a successfu
 
 ## Upstream dependencies
 
-Direct external dependencies from [Cargo.lock](../Cargo.lock) for v0.6.4, including target-specific crates. [Dependabot](../.github/dependabot.yml) checks Cargo and GitHub Actions weekly.
+Direct external dependencies from [Cargo.lock](../Cargo.lock) for v0.6.5, including target-specific crates. [Dependabot](../.github/dependabot.yml) checks Cargo and GitHub Actions weekly.
 
 | Crate | Locked version | Role |
 |---|---|---|

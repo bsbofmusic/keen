@@ -4,6 +4,16 @@ All notable changes to `keen` are documented here, ordered from newest to oldest
 
 Future work · [Keen roadmap](README.md#keen-roadmap) · [Upstream candidates](README.md#upstream-candidates) · [Code we can retire](README.md#when-to-remove-local-code)
 
+## [v0.6.5](https://github.com/bsbofmusic/keen/releases/tag/v0.6.5) (2026-12-27)
+
+**Upgrading from v0.6.4.** Reuse your existing index and vectors with the same profile and chunking settings. Restart long-running `keen mcp` processes to load the new executable. No new dependencies or index migration are required.
+
+- Multi-collection searches share four slots per writable index directory. Queue time no longer reduces the optional rerank budget. Single-collection searches bypass the queue.
+- Exact path filters on up to 80 chunks can use direct int8 vector reads. Ties and complex filters keep the original nearest-neighbor search.
+- Search and `get` keep related reads consistent during concurrent writes. Budgeted reads stop fetching bodies once the page is full. Backlink queries run after rerank selection.
+- A move and a redirect in the same refresh can reuse the original vector. SQLite statistics maintenance remains [opt-in](https://github.com/bsbofmusic/keen/blob/v0.6.5/docs/ARCHITECTURE.md#retrieval-pipeline).
+- Release checks verify five platform packages, including Apple Silicon, and both installers before publication.
+
 ## [v0.6.4](https://github.com/bsbofmusic/keen/releases/tag/v0.6.4) (2026-12-24)
 
 **Upgrading from v0.6.2 or v0.6.3.** Keep the same embedding profile and chunking strategy to reuse existing indexes and vectors. This release supersedes v0.6.3.

@@ -25,7 +25,7 @@ Say you remember “money I can’t get back” but your note says “sunk costs
 
 Point `keen` at a folder of `.md` files such as Obsidian notes, project docs or exported chats. **Keyword, phrase and YAML metadata searches work offline** without an API key. To search by meaning, connect an OpenAI-compatible embedding service. You can also add a Cohere-compatible reranker.
 
-**Upgrading from v0.6.2 or v0.6.3 to v0.6.4?** Keep the same embedding profile and chunking strategy to reuse the index and its vectors immediately. Restart long-running `keen mcp` processes. If an older index split a source path at a comma, [refresh just the note declaring the link](docs/ARCHITECTURE.md#repair-a-missing-backlink). [Release notes](CHANGELOG.md#v064-2026-12-24)
+**Upgrading from v0.6.2–v0.6.4 to v0.6.5?** Keep the same embedding profile and chunking strategy to reuse the index and its vectors immediately. Restart long-running `keen mcp` processes. If an older index split a source path at a comma, [refresh just the note declaring the link](docs/ARCHITECTURE.md#repair-a-missing-backlink). [Release notes](CHANGELOG.md#v065-2026-12-27)
 
 If Linux filenames contain a literal `\`, run `keen index --collection <name>` once after upgrading. This incremental scan covers the whole collection and removes stale `/` entries that `--path` alone leaves behind.
 
@@ -321,7 +321,7 @@ A small read-only evaluation (`N = 10`: 9 answerable queries + 1 out-of-vocabula
 
 ## Current components and roadmap
 
-**Upstream components in v0.6.4.** Dependabot checks Cargo dependencies and GitHub Actions weekly. See the [dependency table](docs/ARCHITECTURE.md#upstream-dependencies) for exact versions of direct dependencies.
+**Upstream components in v0.6.5.** Dependabot checks Cargo dependencies and GitHub Actions weekly. See the [dependency table](docs/ARCHITECTURE.md#upstream-dependencies) for exact versions of direct dependencies.
 
 | Layer | Public Crate | Role |
 | :--- | :--- | :--- |

@@ -23,7 +23,7 @@
 
 只要是存放 `.md` 文件的目录就能搜，比如 Obsidian 笔记库、项目文档或导出的聊天记录。**默认离线**，不用密钥就能搜关键词、短语和 YAML 属性。按意思搜需要接入兼容 OpenAI 的嵌入服务，还可以选配兼容 Cohere 的重排服务。
 
-**从 v0.6.2 或 v0.6.3 升级到 v0.6.4**，保留原来的嵌入配置和分块方式即可继续搜索，无需重算向量。重启常驻的 `keen mcp` 进程以加载新版。如果旧索引曾把带逗号的来源路径拆开，可[单独更新写有 `sources` 的笔记](docs/ARCHITECTURE.md#repair-a-missing-backlink)。[更新日志](CHANGELOG.md#v064-2026-12-24)
+**从 v0.6.2 至 v0.6.4 升级到 v0.6.5**，保留原来的嵌入配置和分块方式即可继续搜索，无需重算向量。重启常驻的 `keen mcp` 进程以加载新版。如果旧索引曾把带逗号的来源路径拆开，可[单独更新写有 `sources` 的笔记](docs/ARCHITECTURE.md#repair-a-missing-backlink)。[更新日志](CHANGELOG.md#v065-2026-12-27)
 
 如果 Linux 文件名里有字面反斜杠 `\`，升级后请对受影响的集合跑一次 `keen index --collection <集合名>`。这会扫描整个集合并增量更新，清掉误记为 `/` 的旧记录。只用 `--path` 定向更新会留下这些记录。
 
@@ -286,7 +286,7 @@ keen 借鉴 [QMD](https://github.com/tobi/qmd) 的做法，按初始名次和关
 
 ## 现用组件与未来路线
 
-v0.6.4 用到的主要组件见下表。Dependabot 每周检查 Cargo 依赖和 GitHub Actions。[直接依赖版本表](docs/ARCHITECTURE.md#upstream-dependencies)
+v0.6.5 用到的主要组件见下表。Dependabot 每周检查 Cargo 依赖和 GitHub Actions。[直接依赖版本表](docs/ARCHITECTURE.md#upstream-dependencies)
 
 | 底层模块 | 公版 Crate | 职责 |
 | :--- | :--- | :--- |
