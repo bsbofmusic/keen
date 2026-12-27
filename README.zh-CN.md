@@ -126,11 +126,13 @@ keen search --query "现金流" --limit 3
 
 *（若 MCP 宿主未继承终端 `PATH`，将 `command` 写成 `keen` 的绝对路径。）*
 
-**DeepSeek Harness（DSH）** 用户可以安装 [dsh-keen 0.2.1](https://github.com/bsbofmusic/dsh-keen)。使用带 MCP 管理器和热重载的 DSH Web 或 Desktop（0.3.0-rc.5 起）。在「插件 → 实验性插件」启用「自定义插件索引」，到「发现」添加 [Keen 市场索引](https://raw.githubusercontent.com/bsbofmusic/dsh-keen/main/index.json)，安装并启用插件。
+**DeepSeek Harness（DSH）** 用户可以安装 [dsh-keen](https://github.com/bsbofmusic/dsh-keen)。使用带 MCP 管理器和热重载的 DSH Web 或 Desktop（0.3.0-rc.5 起）。在「插件 → 实验性插件」启用「自定义插件索引」，到「发现」添加 [Keen 市场索引](https://raw.githubusercontent.com/bsbofmusic/dsh-keen/main/index.json)，安装并启用插件。
 
 也可以用 `dsh plugin --profile web add github:bsbofmusic/dsh-keen#main` 从 GitHub 安装插件。
 
 在聊天框输入 `/keen local` 复用默认配置和索引，或输入 `/keen /home/me/notes` 给 DSH 所在机器上的目录建离线关键词索引。插件只负责接入，DSH 通过 MCP 直连 Keen。建索引、检索和刷新都由 Keen 处理。
+
+如果索引是 DSH 给你单独建的，先备份该索引目录，再按连接器里的配置路径和索引路径执行 `keen migrate --collection all --config PATH --index-dir DIR`。迁完重新连接。已有的 Keen 仍由原来的包管理器升级。
 
 | MCP 工具 | 用途 |
 | :--- | :--- |

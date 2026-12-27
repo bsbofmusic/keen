@@ -200,6 +200,60 @@ fn legacy_profile(conn: &Connection) -> Result<(usize, String)> {
     Ok((dims, quant))
 }
 
+// sqlite-vec 0.1.9 scans vec_rowids for public rows, but KNN reads live bits and
+// native-endian i64 IDs from vec_chunks. Compare both streams before vec0 uses
+// an unchecked offset to address the payload. Keen never overrides chunk_size.
+fn check_legacy_slots(conn: &Connection, dims: usize, quant: &str) -> Result<()> {
+    const SLOTS: usize = 1024;
+    let bytes = SLOTS * dims * if quant == "f32" { 4 } else { 1 };
+    let mut index =
+        conn.prepare("SELECT chunk_id, chunk_offset, rowid FROM vec_rowids ORDER BY chunk_id, chunk_offset")?;
+    let mut positions = index.query_map([], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+    })?;
+    // vec_vector_chunks00.rowid is NOT an alias for the SQLite _rowid_ used
+    // by sqlite3_blob_open. Both must match the chunk, including after deletes.
+    let mut chunks = conn.prepare(
+        "SELECT c.chunk_id, c.size, v.rowid, typeof(v.vectors), length(v.vectors),
+                CASE WHEN length(c.validity)=?1 THEN c.validity END,
+                CASE WHEN length(c.rowids)=?2 THEN c.rowids END
+         FROM vec_chunks c LEFT JOIN vec_vector_chunks00 v ON v._rowid_=c.chunk_id
+         ORDER BY c.chunk_id",
+    )?;
+    let mut rows = chunks.query([(SLOTS / 8) as i64, (SLOTS * 8) as i64])?;
+    let mut count = 0_i64;
+    while let Some(row) = rows.next()? {
+        let id = row.get::<_, i64>(0)?;
+        ensure!(
+            id > 0
+                && row.get::<_, i64>(1)? == SLOTS as i64
+                && row.get::<_, i64>(2)? == id
+                && row.get::<_, String>(3)? == "blob"
+                && row.get::<_, i64>(4)? == bytes as i64,
+            "invalid vector chunk {id}"
+        );
+        let validity: &[u8; SLOTS / 8] = row.get_ref(5)?.as_blob()?.try_into()?;
+        let ids: &[u8; SLOTS * 8] = row.get_ref(6)?.as_blob()?.try_into()?;
+        for (slot, &raw) in ids.as_chunks::<8>().0.iter().enumerate() {
+            if validity[slot / 8] & (1 << (slot % 8)) != 0 {
+                let expected = (id, slot as i64, i64::from_ne_bytes(raw));
+                ensure!(
+                    positions.next().transpose()? == Some(expected),
+                    "mismatched vector slot {id}/{slot}"
+                );
+            }
+        }
+        count += 1;
+    }
+    ensure!(
+        positions.next().transpose()?.is_none(),
+        "unmatched vector position"
+    );
+    let payloads: i64 = conn.query_row("SELECT count(*) FROM vec_vector_chunks00", [], |r| r.get(0))?;
+    ensure!(count == payloads, "unmatched vector payload chunk");
+    Ok(())
+}
+
 /// Convert one existing collection without embedding or changing its profile.
 pub fn migrate(path: &Path) -> Result<usize> {
     // Reject missing, blank, foreign and unsupported files before creating a lock.
@@ -220,6 +274,7 @@ pub fn migrate(path: &Path) -> Result<usize> {
         return Ok(0);
     }
     let (dims, quant) = legacy_profile(&tx)?;
+    check_legacy_slots(&tx, dims, &quant).context("invalid legacy vec0 slots")?;
     tx.prepare("SELECT path FROM docs")?;
     tx.prepare("SELECT rowid FROM fts")?;
     let bad_map: bool = tx.query_row(
@@ -552,6 +607,42 @@ mod tests {
         assert_eq!(migrate(&p)?, 1);
         std::fs::remove_file(crate::autosync::sync_lock_path(&p))?;
         std::fs::remove_file(p)?;
+        Ok(())
+    }
+
+    #[test]
+    fn migration_rejects_inconsistent_vec0_slots_before_reading_embeddings() -> Result<()> {
+        for sql in [
+            "DELETE FROM vec_rowids WHERE rowid=7",
+            "UPDATE vec_rowids SET chunk_offset=1-chunk_offset",
+            "UPDATE vec_rowids SET chunk_offset=-1 WHERE rowid=7",
+            "UPDATE vec_rowids SET chunk_offset=1024 WHERE rowid=23",
+            "UPDATE vec_rowids SET chunk_id=-1",
+            "UPDATE vec_chunks SET validity=zeroblob(128)",
+            "UPDATE vec_chunks SET validity=zeroblob(1)",
+            "UPDATE vec_chunks SET rowids=zeroblob(8192)",
+            "UPDATE vec_chunks SET rowids=zeroblob(8191)",
+            "UPDATE vec_chunks SET size=-1",
+            "UPDATE vec_vector_chunks00 SET rowid=99",
+            "INSERT INTO vec_vector_chunks00(_rowid_,rowid,vectors) VALUES(99,99,zeroblob(8192))",
+            "UPDATE vec_vector_chunks00 SET vectors=zeroblob(8191)",
+            "DELETE FROM vec_vector_chunks00",
+        ] {
+            let p = legacy("bad-slots.sqlite");
+            let c = Connection::open(&p)?;
+            c.execute_batch("INSERT INTO vec(rowid,embedding) VALUES(23,vec_int8(x'0102030405060708'))")?;
+            c.execute_batch(sql)?;
+            drop(c);
+            let before = std::fs::read(&p)?;
+            let err = migrate(&p).expect_err(sql);
+            assert!(err.to_string().contains("legacy vec0 slots"), "{sql}: {err:#}");
+            assert_eq!(std::fs::read(&p)?, before, "changed legacy file after {sql}");
+            let c = open_ro(&p)?;
+            assert!(is_legacy(&c)? && !table_exists(&c, "turso_pages"));
+            drop(c);
+            std::fs::remove_file(crate::autosync::sync_lock_path(&p))?;
+            std::fs::remove_file(p)?;
+        }
         Ok(())
     }
 

@@ -1532,14 +1532,17 @@ fn embed_missing(
 
         let mut tripped = false;
         for (group, result) in groups.iter().zip(results) {
-            // Treat a bad retained prefix as a provider batch failure so the
-            // affected chunks stay pending and paid sibling batches still write.
+            // Encode before writing. A valid prefix can still quantize to
+            // zero. Only that batch stays pending, even after the breaker trips.
             let result = result.and_then(|vectors| {
-                for (index, vector) in vectors.iter().enumerate() {
-                    crate::vector::validate_embedding_prefix(vector, dims)
-                        .with_context(|| format!("document embedding at index {index}"))?;
-                }
-                Ok(vectors)
+                vectors.into_iter().enumerate().map(|(index, mut v)| {
+                    // Preserve the document-side normalization of the legacy
+                    // writer, including its rounding at int8 bin boundaries.
+                    v.truncate(dims);
+                    crate::vector::normalize(&mut v);
+                    crate::turso_codec::encode(&v, dims, quant)
+                        .with_context(|| format!("document embedding at index {index}"))
+                }).collect::<Result<Vec<_>>>()
             });
             match result {
                 Ok(vectors) => {
@@ -1547,33 +1550,21 @@ fn embed_missing(
                     // workers in this round, even if another worker tripped the
                     // breaker.
                     consecutive_failures = 0;
-                    let mut items: Vec<(i64, Vec<f32>)> = Vec::new();
-                    let mut extra_copies = 0usize;
-                    for (item, mut v) in group.iter().zip(vectors) {
-                        if dims < v.len() {
-                            v = crate::vector::truncate_normalized(&v, dims);
-                        } else {
-                            crate::vector::normalize(&mut v);
-                        }
-                        for (i, &rowid) in item.rowids.iter().enumerate() {
-                            items.push((rowid, v.clone()));
-                            if i > 0 {
-                                extra_copies += 1;
-                            }
-                        }
-                    }
                     if !stats_cleared {
                         clear_cached_stats(conn)?;
                         stats_cleared = true;
                     }
-                    let written = crate::vector::write_embeddings(conn, dims, quant, &items)?;
+                    let rows = group.iter().zip(vectors).flat_map(|(item, bytes)| {
+                        item.rowids.iter().map(move |&id| Ok((id, bytes.clone())))
+                    });
+                    crate::vector::persist(conn, dims, quant, rows)?;
                     for item in *group {
                         if let Some(&first_rowid) = item.rowids.first() {
                             seen_vhashes.insert(item.vhash.clone(), Some(first_rowid));
+                            report.chunks_reused += item.rowids.len() - 1;
                         }
                     }
-                    total += written.saturating_sub(extra_copies);
-                    report.chunks_reused += extra_copies;
+                    total += group.len();
                 }
                 Err(err) => {
                     if tripped {
@@ -3789,10 +3780,19 @@ mod background_refresh_tests {
 
     #[test]
     fn indexing_rejects_degenerate_mrl_prefix_and_retries_pending_chunk() {
+        exercise_failed_embedding_batch(4, "f32");
+    }
+
+    #[test]
+    fn all_zero_quantization_keeps_successful_sibling_batches() {
+        exercise_failed_embedding_batch(8192, "int8");
+    }
+
+    fn exercise_failed_embedding_batch(dims: usize, quant: &str) {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
 
-        let root = std::env::temp_dir().join(format!("keen-w-zero-prefix-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("keen-w-zero-prefix-{dims}-{}", std::process::id()));
         let vault = root.join("vault");
         fs::create_dir_all(&vault).unwrap();
         fs::write(vault.join("a.md"), "# A\n\nbad prefix witness\n").unwrap();
@@ -3801,23 +3801,25 @@ mod background_refresh_tests {
 
         let fail = Arc::new(AtomicBool::new(true));
         let bad_prefix = fail.clone();
+        let native = dims.max(8);
         let url = crate::testutil::start_stub_response(move |req| {
             let text = req["input"][0].as_str().unwrap();
-            let vector = if text.contains("bad prefix witness") && bad_prefix.load(Ordering::Relaxed) {
-                [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]
+            let mut vector = vec![0.0f32; native];
+            if text.contains("bad prefix witness") && bad_prefix.load(Ordering::Relaxed) {
+                if dims < native { vector[dims] = 1.; } else { vector.fill(1.); }
             } else {
-                [1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]
-            };
+                vector[0] = 1.;
+            }
             serde_json::json!({"data": [{"index": 0, "embedding": vector}]}).to_string()
         });
         let cfg: crate::config::Config = toml::from_str(&format!(
-            "[provider]\nkind = 'openai-compatible'\nbase_url = '{url}'\nmodel = 'mock-embed'\nnative_dims = 8\nbatch_size = 1\n"
+            "[provider]\nkind = 'openai-compatible'\nbase_url = '{url}'\nmodel = 'mock-embed'\nnative_dims = {native}\nbatch_size = 1\n"
         ))
         .unwrap();
         let embedder = crate::provider::Embedder::from_config(&cfg).unwrap().unwrap();
         let plan = IndexPlan {
-            dims: 4,
-            quant: "f32",
+            dims,
+            quant,
             provider_id: embedder.provider_id(),
             model_id: embedder.model_id(),
             embed: Some(EmbedPass {

@@ -169,7 +169,7 @@ fn atomic(conn: &Connection, change: impl FnOnce() -> Result<()>) -> Result<()> 
     result
 }
 
-fn persist(conn: &Connection, dims: usize, quant: &str, rows: impl Iterator<Item = Result<(i64, Vec<u8>)>>) -> Result<()> {
+pub(crate) fn persist(conn: &Connection, dims: usize, quant: &str, rows: impl Iterator<Item = Result<(i64, Vec<u8>)>>) -> Result<()> {
     atomic(conn, || {
         let (width, encoding) = shape(conn)?;
         ensure!(dims == width && encoding == quant, "vector profile mismatch");

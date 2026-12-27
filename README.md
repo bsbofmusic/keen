@@ -126,11 +126,13 @@ Add `keen mcp` to a `stdio` MCP host such as Cursor or Codex.
 
 *(Pass the absolute path to `keen` if your MCP host does not inherit your shell `PATH`.)*
 
-**DeepSeek Harness (DSH)** users can install [dsh-keen 0.2.1](https://github.com/bsbofmusic/dsh-keen) in Web or Desktop (DSH 0.3.0-rc.5 or later with MCP manager and hot reload). Enable **Custom plugin indexes** under **Plugins → Experimental plugins**, add the [Keen index](https://raw.githubusercontent.com/bsbofmusic/dsh-keen/main/index.json) in **Discover**, then install and enable the plugin.
+**DeepSeek Harness (DSH)** users can install [dsh-keen](https://github.com/bsbofmusic/dsh-keen) in Web or Desktop (DSH 0.3.0-rc.5 or later with MCP manager and hot reload). Enable **Custom plugin indexes** under **Plugins → Experimental plugins**, add the [Keen index](https://raw.githubusercontent.com/bsbofmusic/dsh-keen/main/index.json) in **Discover**, then install and enable the plugin.
 
 You can also install the plugin from GitHub with `dsh plugin --profile web add github:bsbofmusic/dsh-keen#main`.
 
 In chat, use `/keen local` to reuse Keen’s defaults or `/keen /home/me/notes` to index a folder on the DSH host offline. The plugin handles setup only. DSH connects directly to Keen over MCP. Keen handles indexing, search and refreshes.
+
+If DSH created a private index, use its own configuration and index directory when you upgrade. Back up that directory, then run `keen migrate --collection all --config PATH --index-dir DIR` with the paths from your Keen connection. Reconnect after upgrading. A healthy existing engine stays under its original package manager.
 
 | MCP Tool | Role |
 | :--- | :--- |
