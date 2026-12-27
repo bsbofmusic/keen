@@ -21,13 +21,7 @@ targets = [
 pr-run-mode = "upload"
 github-build-setup = "../dist-build-setup.yml"
 global-artifacts-jobs = ["./release-smoke"]
+github-custom-job-permissions = { release-smoke = { actions = "read", contents = "read" } }
 
 [dist.github-action-commits]
 "actions/checkout" = "v7"
-
-[dist.github-custom-runners]
-x86_64-unknown-linux-musl = "ubuntu-22.04"
-aarch64-unknown-linux-musl = "ubuntu-22.04-arm"
-x86_64-apple-darwin = "macos-15-intel"
-aarch64-apple-darwin = "macos-15"
-x86_64-pc-windows-msvc = "windows-2022"

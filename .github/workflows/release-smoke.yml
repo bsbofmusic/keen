@@ -9,6 +9,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   smoke:
@@ -33,3 +34,25 @@ jobs:
           VERSION: ${{ fromJSON(inputs.plan).releases[0].app_version }}
           TARGET: ${{ matrix.targets[0] }}
         run: bash scripts/dist-smoke.sh "release-assets/$APP-$TARGET" "$TARGET" "$VERSION"
+
+  installers:
+    needs: smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify five package checksums and both installers before publishing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # dist builds the global artifact alongside the native smoke jobs.
+          for attempt in {1..18}; do
+            if gh run download "$GITHUB_RUN_ID" -n artifacts-build-global -D global; then
+              exec bash scripts/dist-installers.sh global
+            fi
+            echo "Waiting for the global artifact (attempt $attempt)"
+            sleep 10
+          done
+          exit 1
