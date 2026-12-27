@@ -38,17 +38,22 @@ jobs:
   installers:
     needs: smoke
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: artifacts-build-local-*
+          path: global
+          merge-multiple: true
       - name: Verify five package checksums and both installers before publishing
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           # dist builds the global artifact alongside the native smoke jobs.
-          for attempt in {1..18}; do
+          for attempt in {1..48}; do
             if gh run download "$GITHUB_RUN_ID" -n artifacts-build-global -D global; then
               exec bash scripts/dist-installers.sh global
             fi
@@ -56,3 +61,6 @@ jobs:
             sleep 10
           done
           exit 1
+      - name: Check PowerShell syntax without executing the installer
+        shell: pwsh
+        run: '[void][scriptblock]::Create((Get-Content -Raw global/keen-cli-installer.ps1))'
