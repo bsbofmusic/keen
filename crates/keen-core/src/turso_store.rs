@@ -190,13 +190,18 @@ pub(crate) fn nearest(
     quant: &str,
     k: usize,
     eligible: Option<&[i64]>,
-) -> Result<Vec<(i64, f32)>> {
+) -> Result<crate::vector::Neighbors> {
     let query = turso_core::vector::vector_types::Vector::from_vec(encoded)?;
     let mut heap = BinaryHeap::new();
+    let mut first_invalid = None;
     let mut score = |row: &turso_core::Row| -> turso_core::Result<()> {
         let id = row.get::<i64>(0)?;
-        let d = crate::turso_codec::distance(blob(row)?, &query, dims, quant)
-            .map_err(|e| LimboError::Corrupt(format!("invalid embedding {id}: {e}")))?;
+        let Ok(d) = crate::turso_codec::distance(blob(row)?, &query, dims, quant) else {
+            // One malformed payload does not invalidate its healthy neighbors.
+            // Structural page and database errors still abort the vector arm.
+            first_invalid.get_or_insert(id);
+            return Ok(());
+        };
         // Nonnegative finite float bit patterns sort in numerical order.
         let item = (d.max(0.).to_bits(), id);
         if heap.len() < k {
@@ -233,11 +238,12 @@ pub(crate) fn nearest(
         }
         Ok(())
     })?;
-    Ok(heap
+    let rows = heap
         .into_sorted_vec()
         .into_iter()
         .map(|(d, id)| (id, f32::from_bits(d)))
-        .collect())
+        .collect();
+    Ok(crate::vector::Neighbors { rows, first_invalid })
 }
 
 pub(crate) fn verify_batch(

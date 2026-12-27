@@ -657,7 +657,11 @@ mod tests {
         ] {
             let p = legacy("damaged.sqlite");
             Connection::open(&p)?.execute_batch(sql)?;
-            assert!(migrate(&p).is_err(), "accepted {sql}");
+            let err = migrate(&p).expect_err(sql);
+            if sql.contains("zeroblob") {
+                let text = format!("{err:#}");
+                assert!(text.contains("vector 23") && text.contains("a.md") && text.contains("--no-embed"));
+            }
             let c = Connection::open(&p)?;
             assert!(table_exists(&c, "vec_rowids"));
             assert!(!table_exists(&c, "turso_pages"));

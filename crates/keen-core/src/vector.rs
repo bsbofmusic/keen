@@ -10,9 +10,24 @@ use rusqlite::{Connection, OptionalExtension};
 pub(crate) fn import_legacy(conn: &Connection, dims: usize, quant: &str, rows: &[(i64, Vec<u8>)]) -> Result<()> {
     crate::turso_store::write(conn, |db| {
         crate::turso_store::insert(db, rows.iter().map(|(id, raw)| {
-            Ok((*id, crate::turso_codec::pack(raw, dims, quant)?))
+            let blob = turso_codec::pack(raw, dims, quant).with_context(|| format!(
+                "{}; use the previous Keen to rebuild this note with --path, --force and --no-embed before retrying migration",
+                location(conn, *id)
+            ))?;
+            Ok((*id, blob))
         }))
     })
+}
+
+pub(crate) fn location(conn: &Connection, id: i64) -> String {
+    let path = conn.query_row(
+        "SELECT c.path FROM vectors v JOIN chunks c USING(chunk_id) WHERE v.rowid=?1",
+        [id], |r| r.get::<_, String>(0),
+    );
+    match path {
+        Ok(path) => format!("vector {id} in {path:?}"),
+        Err(_) => format!("vector {id}"),
+    }
 }
 
 /// Read-only compatibility with a pre-0.7 collection.
@@ -54,7 +69,13 @@ pub fn knn(
     quant: &str,
     k: usize,
 ) -> Result<Vec<(i64, f32)>> {
-    knn_with_filter(conn, query, dims, quant, k, None, None)
+    Ok(knn_with_filter(conn, query, dims, quant, k, None, None)?.rows)
+}
+
+#[derive(Default)]
+pub(crate) struct Neighbors {
+    pub rows: Vec<(i64, f32)>,
+    pub first_invalid: Option<i64>,
 }
 
 /// Pin metadata, exclusions, vector pages and the chunk mapping together.
@@ -66,7 +87,7 @@ pub(crate) fn knn_with_filter(
     k: usize,
     filter: Option<&CompiledFilter>,
     exclusions: Option<&PushdownExclusions>,
-) -> Result<Vec<(i64, f32)>> {
+) -> Result<Neighbors> {
     validate_embedding_prefix(query, dims)?;
     let _snapshot = conn.is_autocommit().then(|| conn.unchecked_transaction()).transpose()?;
     let legacy = schema::is_legacy(conn)?;
@@ -82,14 +103,16 @@ pub(crate) fn knn_with_filter(
         sql.push_str(" ORDER BY distance");
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| Ok((r.get(0)?, r.get(1)?)))?;
-        return Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?);
+        return Ok(Neighbors { rows: rows.collect::<rusqlite::Result<_>>()?, first_invalid: None });
     }
-    if !conn.query_row("SELECT EXISTS(SELECT 1 FROM vec)", [], |r| r.get::<_,bool>(0))? { return Ok(Vec::new()); }
+    if !conn.query_row("SELECT EXISTS(SELECT 1 FROM vec)", [], |r| r.get::<_,bool>(0))? { return Ok(Neighbors::default()); }
+    let (width, encoding) = shape(conn)?;
+    ensure!(dims == width && encoding == quant, "vector profile mismatch");
     let ids = if let Some(sql) = eligible {
         let mut stmt = conn.prepare(&sql)?;
         let mut ids = stmt.query_map(rusqlite::params_from_iter(args), |r| r.get::<_, i64>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        if ids.is_empty() { return Ok(Vec::new()); }
+        if ids.is_empty() { return Ok(Neighbors::default()); }
         ids.sort_unstable();
         Some(ids)
     } else { None };
@@ -670,7 +693,7 @@ mod tests {
         }
         let search = |input: &str, k, excl: Option<&PushdownExclusions>| {
             let f = crate::filter::compile(input, "c")?;
-            knn_with_filter(&conn, &q, 1024, "int8", k, f.as_ref(), excl)
+            knn_with_filter(&conn, &q, 1024, "int8", k, f.as_ref(), excl).map(|n| n.rows)
         };
         let exact = "((PATH == 'a'))";
         let bits = |v: Vec<(i64, f32)>| {

@@ -19,6 +19,8 @@ Migration is CLI-only. Specify one or more names with `--collection` or `--colle
 
 Under the collection lock, Keen validates the legacy profile, `vec0` declaration and chunk mappings. It imports stored vectors, reads them back and checks the decoded bytes before replacing `vec0` and updating both format markers in one SQLite transaction. A failure rolls back that collection. Migration reads no notes, makes no model calls and preserves FTS, chunk IDs, links and pending embeddings. Run `keen index` separately to pick up source edits. Older binaries cannot open schema 2. To downgrade, restore the pre-migration backup or rebuild separately with the older binary.
 
+If conversion reports a zero or non-finite embedding, keep the backup. Using the old binary and original profile, run `keen index --collection notes --path relative/note.md --force --no-embed` for the reported note. This discards that note’s derived vectors and leaves them pending. Retry migration, then run a targeted index with embeddings enabled when ready to pay for replacement vectors. A `vector_skipped` search note on a current index also identifies the first affected note. Use the current binary to refresh that path with `--force`. For structural damage to an index, restore a known-good backup.
+
 ## Install
 
 The [Quick Start](../README.md#quick-start-3-steps) covers the shell and PowerShell installers. Linux builds use static musl on x86-64 and ARM64. macOS supports Intel and Apple Silicon. Windows uses x86-64 MSVC.

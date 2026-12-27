@@ -4367,6 +4367,11 @@ mod background_refresh_tests {
         assert_eq!(index_collection(&plan, IndexMode::Manual).unwrap().embedded, 2);
         let conn = open_rw(&db, 4, "f32").unwrap();
         let bad_blob = seed_legacy_blob(&conn, "a.md", 0);
+        let neighbors = crate::vector::knn_with_filter(&conn, &[1.; 4], 4, "f32", 10, None, None).unwrap();
+        let bad_id = neighbors.first_invalid.expect("damaged vector should be reported");
+        assert!(crate::vector::location(&conn, bad_id).contains("a.md"));
+        assert_eq!(neighbors.rows.len(), 1, "healthy row must remain searchable");
+        assert_ne!(neighbors.rows[0].0, bad_id);
         drop(conn);
 
         fs::write(vault.join("b.md"), poisoned).unwrap();

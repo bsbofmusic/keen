@@ -1830,9 +1830,15 @@ impl<'a> Engine<'a> {
                     ctx.filter_sql,
                     (!pushdown.is_empty()).then_some(&pushdown),
                 )
-                .and_then(|raw_rows| {
-                    let raw_count = raw_rows.len();
-                    resolve_vector_rows(&conn, raw_rows, ctx.ops, ctx.tok_opts, ARM_K)
+                .and_then(|neighbors| {
+                    if let Some(id) = neighbors.first_invalid {
+                        slot.notes.push(format!(
+                            "vector_skipped:{name}:invalid {}; use keen index --path with --force to repair the note",
+                            vector::location(&conn, id)
+                        ));
+                    }
+                    let raw_count = neighbors.rows.len();
+                    resolve_vector_rows(&conn, neighbors.rows, ctx.ops, ctx.tok_opts, ARM_K)
                         .map(|rows| (raw_count, rows))
                 });
                 match vec_result {
