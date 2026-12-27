@@ -755,6 +755,13 @@ fn index_collection_locked(
             let text = match backoff_reason(plan, report) {
                 Some(reason) => stamp_backoff(now_millis(), reason),
                 None => {
+                    // Statistics can also make selective vector plans slower.
+                    // Opt in per manual batch, after all document commits.
+                    if mode == IndexMode::Manual && report.indexed + report.updated >= 2
+                        && std::env::var_os("KEEN_OPTIMIZE").as_deref() == Some(std::ffi::OsStr::new("1"))
+                    {
+                        let _ = conn.execute_batch("PRAGMA optimize");
+                    }
                     upsert_meta(conn, SYNC_LAST_SECS_META, &started.elapsed().as_secs().to_string())?;
                     stamp_clean(now_millis())
                 }

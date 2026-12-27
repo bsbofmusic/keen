@@ -438,6 +438,34 @@ fn an_unreadable_config_is_exit_1() {
 // ---------------------------------------------------- index, search, get, doctor
 
 #[test]
+fn sqlite_optimize_requires_an_opted_in_successful_manual_batch() {
+    let sb = Sandbox::offline("optimize", &notes());
+    let has_stats = || {
+        let db = rusqlite::Connection::open(sb.index_dir.join("collections/wiki.sqlite")).unwrap();
+        db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='sqlite_stat1')", [],
+            |r| r.get::<_, bool>(0)).unwrap()
+    };
+    let run = |args: &[&str], enabled: &str| {
+        sb.verb_env("index", args, &[("KEEN_OPTIMIZE", enabled)]).assert_code(0);
+    };
+    run(&[], "0");
+    assert!(!has_stats());
+    run(&[], "1"); // idle
+    std::fs::write(sb.root.join("vault/new.md"), "one").unwrap();
+    run(&[], "1");
+    assert!(!has_stats());
+    let targeted = ["--collection", "wiki", "--path", "x.md", "--path", "y.md"];
+    for (i, args) in [targeted.as_slice(), &["--background"], &[]].iter().enumerate() {
+        for path in ["x.md", "y.md"] {
+            std::fs::write(sb.root.join("vault").join(path), "change".repeat(i + 1)).unwrap();
+        }
+        run(args, "1");
+        assert_eq!(has_stats(), i == 2, "{args:?}");
+    }
+    sb.verb("search", &["--query", "zymurgy"]).assert_code(0);
+}
+
+#[test]
 fn index_then_search_finds_the_note() {
     // The CI smoke test, in miniature.
     let sb = Sandbox::offline("smoke", &notes());
