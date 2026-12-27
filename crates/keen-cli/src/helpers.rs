@@ -589,6 +589,9 @@ fn get_by_ids(
     // collection; this holds the statement for the whole call instead.
     let mut lookups: Vec<(&str, rusqlite::Statement<'_>)> = Vec::with_capacity(conns.len());
     for (cname, conn) in &conns {
+        // Keep successive lookups on one snapshot per collection. These private
+        // read handles close on every return, including a budget cut or error.
+        conn.execute_batch("BEGIN DEFERRED")?;
         let stmt = conn.prepare(
             "SELECT c.path, d.title, c.heading, c.line_start, c.line_end, c.text
              FROM chunks c LEFT JOIN docs d ON d.path = c.path WHERE c.chunk_id = ?1",
@@ -684,39 +687,29 @@ fn get_by_path_chunks(
     max_bytes: Option<usize>,
 ) -> Result<Value> {
     let (c, _, conn) = find_document(index_dir, cs, p)?;
-    let mut stmt = conn.prepare(
-        "SELECT seq, line_start, line_end, heading, text FROM chunks
-         WHERE path = ?1 ORDER BY seq ASC",
-    )?;
-    // (line_start, chunk value) in seq order.
-    let mut rows: Vec<(i64, Value)> = Vec::new();
-    {
-        let iter = stmt.query_map([p], |r| {
-            Ok((
-                r.get::<_, i64>(1)?,
-                json!({
-                    "seq": r.get::<_, i64>(0)?,
-                    "line_start": r.get::<_, i64>(1)?,
-                    "line_end": r.get::<_, i64>(2)?,
-                    "heading": r.get::<_, Option<String>>(3)?,
-                    "text": r.get::<_, String>(4)?,
-                    "collection": c.name,
-                }),
-            ))
-        })?;
-        for row in iter {
-            rows.push(row?);
-        }
-    }
-
-    let total = rows.len();
-    let budget = match max_bytes {
-        None => {
-            let chunks: Vec<Value> = rows.into_iter().map(|(_, v)| v).collect();
-            return Ok(path_payload(p, &c.name, &chunks, None));
-        }
-        Some(b) => b,
+    let decode = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Value> {
+        Ok(json!({
+            "seq": r.get::<_, i64>(0)?,
+            "line_start": r.get::<_, i64>(1)?,
+            "line_end": r.get::<_, i64>(2)?,
+            "heading": r.get::<_, Option<String>>(3)?,
+            "text": r.get::<_, String>(4)?,
+            "collection": c.name,
+        }))
     };
+    let Some(budget) = max_bytes else {
+        let mut stmt = conn.prepare(
+            "SELECT seq, line_start, line_end, heading, text FROM chunks WHERE path = ?1 ORDER BY seq",
+        )?;
+        let chunks = stmt
+            .query_map([p], decode)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        return Ok(path_payload(p, &c.name, &chunks, None));
+    };
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM chunks WHERE path = ?1", [p], |r| {
+        r.get(0)
+    })?;
+    let total = usize::try_from(count)?;
 
     // `chunks` is the only variable-size part of the payload, so its page length
     // is `[` + the kept chunks joined by `,` + `]` measured against the shell of
@@ -741,20 +734,30 @@ fn get_by_path_chunks(
 
     let mut kept: Vec<Value> = Vec::new();
     let mut kept_sum = 0usize;
-    let mut i = 0;
-    while i < total {
-        let elem = &rows[i].1;
-        let elem_len = serialized_len(elem);
-        let more = i + 1 < total;
-        let shell = if more {
-            cut_shell(rows[i + 1].0, total - (i + 1))
+    // Older indexes only cover path. Keep the bodies out of SQLite's seq
+    // sort too, then fetch just the prefix and the first item that won't fit.
+    let mut order = conn.prepare("SELECT id, line_start FROM chunks WHERE path = ?1 ORDER BY seq")?;
+    let mut body = conn.prepare(
+        "SELECT seq, line_start, line_end, heading, text FROM chunks WHERE id = ?1",
+    )?;
+    let mut rows = order.query([p])?;
+    let mut current = rows.next()?;
+    while let Some(row) = current {
+        let next_line = row.get::<_, i64>(1)?;
+        let elem = body.query_row([row.get::<_, i64>(0)?], decode)?;
+        let elem_len = serialized_len(&elem);
+        let rem = total - kept.len();
+        // Only the following line number affects the candidate's cursor size.
+        current = rows.next()?;
+        let shell = if let Some(next) = current {
+            cut_shell(next.get(1)?, rem - 1)
         } else {
             full_shell
         };
-        if page_len(shell, kept.len() + 1, kept_sum + elem_len) <= budget {
-            kept.push(elem.clone());
+        let needed = page_len(shell, kept.len() + 1, kept_sum + elem_len);
+        if needed <= budget {
+            kept.push(elem);
             kept_sum += elem_len;
-            i += 1;
             continue;
         }
 
@@ -762,19 +765,10 @@ fn get_by_path_chunks(
         if !kept.is_empty() {
             // The previous iteration already proved this exact page (same shell,
             // next_line = this chunk's line_start) fits.
-            let next_line = rows[i].0;
-            let rem = total - i;
             return Ok(path_payload(p, &c.name, &kept, Some((next_line, rem, None))));
         }
 
         // The first chunk alone does not fit.
-        let next_line = rows[i].0;
-        let rem = total - i;
-        let needed = if more {
-            page_len(cut_shell(rows[i + 1].0, total - (i + 1)), 1, elem_len)
-        } else {
-            page_len(full_shell, 1, elem_len)
-        };
         let hint = format!(
             "increase max_bytes to at least {needed} or fetch by path with from_line/max_lines"
         );
@@ -994,6 +988,9 @@ fn find_document<'c>(
         }
         let found = keen_core::schema::open_ro(&db).and_then(|conn| {
             use rusqlite::OptionalExtension;
+            // Pin the document guard, count and page to one version. The window
+            // branch drops this handle before touching the source file.
+            conn.execute_batch("BEGIN DEFERRED")?;
             let hash = conn
                 .query_row(
                     "SELECT doc_hash FROM docs WHERE path = ?1 AND active = 1",
@@ -1570,6 +1567,60 @@ mod tests {
             .unwrap();
         let rows = stmt.query_map([path], |r| r.get::<_, String>(0)).unwrap();
         rows.map(|r| r.unwrap()).collect()
+    }
+
+    #[test]
+    fn budget_document_guard_keeps_read_snapshot() {
+        let f = fixture("guard-snapshot", &[("a.md", &lines_doc(10))], false);
+        index(&f);
+        let cs = selected(&f.cfg, &f.index_dir, &[]).unwrap();
+        let (_, _, conn) = find_document(&f.index_dir, &cs, "a.md").unwrap();
+        assert!(!conn.is_autocommit());
+        let db = rusqlite::Connection::open(db_path(&f.index_dir, "wiki")).unwrap();
+        db.execute("DELETE FROM chunks WHERE path='a.md'", []).unwrap();
+        let count = |db: &rusqlite::Connection| db.query_row(
+            "SELECT COUNT(*) FROM chunks WHERE path='a.md'", [], |r| r.get::<_, i64>(0),
+        ).unwrap();
+        assert!(count(&conn) > 0);
+        assert_eq!(count(&db), 0);
+    }
+
+    #[test]
+    fn budget_stops_before_decoding_bad_tail_by_path_and_id() {
+        let doc: String = (1..=20).map(|i| format!("{i} \"{}\"\n", "中文".repeat(55))).collect();
+        let f = fixture("bad-tail", &[("a.md", &doc)], false);
+        index(&f);
+        let cs = selected(&f.cfg, &f.index_dir, &[]).unwrap();
+        let path = |budget| get_by_path_chunks(&f.index_dir, &cs, "a.md", budget);
+        let full = path(None).unwrap();
+        let chunks = full["chunks"].as_array().unwrap();
+        let ids = chunk_ids(&f, "a.md");
+        assert!(ids.len() >= 3);
+        let line = chunks[1]["line_start"].as_i64().unwrap();
+        let page = path_payload("a.md", "wiki", &chunks[..1], Some((line, chunks.len() - 1, None)));
+        let budget = serde_json::to_vec(&page).unwrap().len() + 1;
+        let requested = ["missing".to_owned(), ids[0].clone(), ids[1].clone(), ids[2].clone()];
+        let by_id = |budget| get_by_ids(&f.index_dir, &cs, &requested, budget);
+        let all = by_id(None).unwrap();
+        let first = &all["chunks"].as_array().unwrap()[..1];
+        let id_page = ids_payload(first, &requested[..1], Some((&ids[1], 2, None)));
+
+        // The third row supplies only the lookahead line for the second candidate.
+        let db = rusqlite::Connection::open(db_path(&f.index_dir, "wiki")).unwrap();
+        let changed = db
+            .execute("UPDATE chunks SET text = CAST(x'ff' AS TEXT) WHERE chunk_id = ?1", [&ids[2]])
+            .unwrap();
+        assert_eq!(changed, 1);
+        assert!(by_id(None).is_err());
+        assert_eq!(by_id(Some(jb(&id_page))).unwrap(), id_page);
+        assert!(path(None).is_err());
+        assert_eq!(path(Some(budget)).unwrap(), page);
+        let hint = path(Some(budget - 1)).unwrap();
+        assert_eq!(hint["chunks"], json!([]));
+        assert_eq!(hint["next_chunk_bytes"], budget);
+        let from = page["next_line"].as_u64().unwrap() as usize;
+        let resumed = get_by_window(&f.index_dir, &cs, "a.md", Some(from), Some(1), None).unwrap();
+        assert_eq!(resumed["chunks"][0]["text"], doc.lines().nth(from - 1).unwrap());
     }
 
     #[test]

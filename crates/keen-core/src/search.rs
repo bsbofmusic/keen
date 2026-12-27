@@ -457,19 +457,35 @@ impl<'a> Engine<'a> {
         let judged = trace.diagnostic().and_then(|m| m.best_rerank(&scored));
         // A successful rerank pool covers the request. Never let its unjudged
         // tail back in through the score floor, quotas, MMR or AutoCut.
-        scored.retain_mut(|h| {
-            let bd = h.score_breakdown.as_mut().unwrap();
-            if (recalled.verify_vector_only && bd.rerank < VECTOR_HIT_FLOOR)
-                || (best.is_some() && !bd.rerank_applied) {
-                return false;
+        scored.retain(|h| {
+            let bd = h.score_breakdown.as_ref().unwrap();
+            (!recalled.verify_vector_only || bd.rerank >= VECTOR_HIT_FLOOR)
+                && (best.is_none() || bd.rerank_applied)
+        });
+        // Graph bonuses never select the rerank pool. On bypass or failure
+        // the entire fused list remains eligible, just as before.
+        if prep.sw.backlink_boost && !recalled.verify_vector_only {
+            for (name, conn) in prep.names.iter().zip(&recalled.open_conns) {
+                let Some(conn) = conn else { continue };
+                let paths = scored.iter().filter(|h| h.collection == *name).map(|h| h.path.as_str());
+                let mut paths = paths.peekable();
+                if paths.peek().is_none() { continue; }
+                let degrees = crate::backlink::indegrees_for(conn, paths);
+                for h in scored.iter_mut().filter(|h| h.collection == *name) {
+                    if let Some(&degree) = degrees.get(&h.path) {
+                        h.score_breakdown.as_mut().unwrap().backlink_boost = crate::backlink::boost(degree);
+                    }
+                }
             }
+        }
+        for h in &mut scored {
+            let bd = h.score_breakdown.as_mut().unwrap();
             if !bd.rerank_applied || bd.rerank >= 0.20 {
                 let bonus = fuse::clamp_bonus(bd.recency_boost + bd.proximity_boost + bd.backlink_boost);
                 h.score = (h.score + bonus).clamp(0.0, 1.0);
             }
             bd.final_score = h.score;
-            true
-        });
+        }
         scored.sort_by(|a, b| b.score_breakdown.as_ref().unwrap().rerank_applied
             .cmp(&a.score_breakdown.as_ref().unwrap().rerank_applied)
             .then_with(|| b.score.total_cmp(&a.score)));
@@ -843,9 +859,7 @@ impl<'a> Engine<'a> {
             }
         }
 
-        // Phase 2: vector KNN + backlink lookups (reusing the open Connection
-        // inside each slot). When `embedder.is_none()`, backlinks already ran
-        // at the end of Phase 1.
+        // Phase 2 reuses the same read handles for KNN and row resolution.
         let vec_elapsed = if embedder.is_some() {
             let t_v = Instant::now();
             for (idx, slot) in slots.iter().enumerate() {
@@ -950,9 +964,6 @@ impl<'a> Engine<'a> {
                     .chunk_half_life
                     .entry(key)
                     .or_insert(collection.recency_half_life_days);
-            }
-            for (p, b) in slot.backlinks {
-                cands.chunk_backlink.insert((name.clone(), p), b);
             }
             open_conns.push(slot.conn);
         }
@@ -1124,11 +1135,6 @@ impl<'a> Engine<'a> {
                 now_secs,
                 *cands.chunk_half_life.get(&cand.key).unwrap_or(&None),
             );
-            let backlink = cands
-                .chunk_backlink
-                .get(&id.key)
-                .copied()
-                .unwrap_or(0.0);
             let cand_alpha =
                 if recalled.verify_vector_only {
                     1.0
@@ -1139,7 +1145,6 @@ impl<'a> Engine<'a> {
                 };
             let (score, mut bd) = fuse::finalize(cand_alpha, raw, bm, vs, 0.0, cand.rrf);
             if !recalled.verify_vector_only {
-                bd.backlink_boost = backlink;
                 bd.recency_boost = recency;
                 bd.proximity_boost = prox;
             }
@@ -1778,9 +1783,6 @@ impl<'a> Engine<'a> {
             }
         }
 
-        if ctx.embedder.is_none() && ctx.sw.backlink_boost {
-            populate_slot_backlinks(&conn, &mut slot);
-        }
         slot.conn = Some(conn);
         *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = slot;
     }
@@ -1841,9 +1843,6 @@ impl<'a> Engine<'a> {
                     }
                     Err(err) => slot.notes.push(format!("vector_unavailable:{name}: {err:#}")),
                 }
-            }
-            if ctx.sw.backlink_boost {
-                populate_slot_backlinks(&conn, &mut slot);
             }
             slot.conn = Some(conn);
         }
@@ -2102,37 +2101,6 @@ struct CollectionSlot {
     /// as `shared.md` exists in many vaults, so this map is never merged by
     /// path alone — the merge keys it by `(collection, path)`.
     dates: HashMap<String, crate::dates::BusinessDate>,
-    backlinks: Vec<(String, f32)>,
-}
-
-fn populate_slot_backlinks(conn: &rusqlite::Connection, slot: &mut CollectionSlot) {
-    let mut seen = std::collections::HashSet::new();
-    let mut paths: Vec<&str> = Vec::new();
-    if let Some(hits) = &slot.lex_hits {
-        for h in hits {
-            if seen.insert(h.path.as_str()) {
-                paths.push(h.path.as_str());
-            }
-        }
-    }
-    for hits in &slot.hint_hits {
-        for h in hits {
-            if seen.insert(h.path.as_str()) {
-                paths.push(h.path.as_str());
-            }
-        }
-    }
-    for row in &slot.vec_rows {
-        let p = row.path.as_str();
-        if !p.is_empty() && seen.insert(p) {
-            paths.push(p);
-        }
-    }
-    if !paths.is_empty() {
-        for (p, d) in crate::backlink::indegrees_for(conn, paths) {
-            slot.backlinks.push((p, crate::backlink::boost(d)));
-        }
-    }
 }
 
 /// Where one candidate chunk really lives: the (collection, path) that owns it
@@ -2192,7 +2160,7 @@ struct CandidatePool {
     // with a fresh mtime, so using mtime directly would make a 2022 chat
     // and a 2026 chat tie on recency.
     //
-    // Keyed like `chunk_backlink`: by `(collection, path)`, never by chunk id
+    // Keyed by `(collection, path)`, never by chunk id
     // and never by path alone. Chunk ids are content-derived, so an identical
     // file yields the same id in two collections, and the same relative path
     // exists in two vaults; either key would let one collection's date leak
@@ -2201,9 +2169,6 @@ struct CandidatePool {
     doc_date: HashMap<(String, String), crate::dates::BusinessDate>,
     proximity: HashMap<ChunkKey, f32>,
     chunk_half_life: HashMap<ChunkKey, Option<f32>>,
-    // Bounded graph bonus per (collection, path). Keyed by path because the
-    // graph is per-file, and reported per hit through `backlink_boost`.
-    chunk_backlink: HashMap<(String, String), f32>,
     chunk_identity: HashMap<ChunkKey, ChunkIdentity>,
     // Whether the candidate's own collection can answer from a vector arm.
     //
@@ -3914,6 +3879,15 @@ groups = [["K8s", "Kubernetes"]]"#,
     fn a_linked_note_outranks_an_unlinked_note_it_would_tie_with() {
         let (idx, cfg) = build("boost", "full_blood = false\nautocut_enabled = false\n");
         let e = Engine::new(&cfg, idx);
+        let req = ask("资金流", 10);
+        let mut trace = super::SearchTrace::new(None);
+        let super::PrepareOutcome::Ready(prep) = e.prepare_search(&req, None, false, &mut trace).unwrap()
+        else { panic!() };
+        let recalled = e.recall_candidates(&prep, true, &mut trace).unwrap();
+        let before = e.fuse_and_score(&recalled, &prep, &mut trace).unwrap();
+        assert!(before.iter().any(|h| h.path == "concepts/hub.md"));
+        assert!(before.iter().all(|h| h.score_breakdown.as_ref().unwrap().backlink_boost == 0.0));
+        drop(recalled);
         let r = e.search(&ask("资金流", 10)).unwrap();
         let hub = r
             .hits
