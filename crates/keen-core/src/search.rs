@@ -809,7 +809,7 @@ impl<'a> Engine<'a> {
                 match pause_read(conn) {
                     Ok(version) => slot.paused = Some(version),
                     Err(err) => *slot = CollectionSlot {
-                        notes: vec![format!("collection_unavailable:{name}: {err:#}")],
+                        unavailable: Some(format!("collection_unavailable:{name}: {err:#}")),
                         ..CollectionSlot::default()
                     },
                 }
@@ -917,8 +917,10 @@ impl<'a> Engine<'a> {
         let mut vectorless: Vec<String> = Vec::new();
         let mut alpha_note: Option<String> = None;
         let mut open_conns: Vec<Option<rusqlite::Connection>> = Vec::with_capacity(prep.names.len());
+        let mut unavailable = Vec::new();
         for (idx, name) in prep.names.iter().enumerate() {
             let slot = std::mem::take(&mut *slots[idx].lock().unwrap_or_else(|e| e.into_inner()));
+            unavailable.extend(slot.unavailable);
             let Some(collection) = self.cfg.collection(name) else {
                 open_conns.push(slot.conn);
                 continue; // unreachable: `resolve_collections` validated every name
@@ -979,6 +981,10 @@ impl<'a> Engine<'a> {
             }
             open_conns.push(slot.conn);
         }
+        if !unavailable.is_empty() && open_conns.iter().all(Option::is_none) {
+            anyhow::bail!("{}", unavailable.join("; "));
+        }
+        trace.notes.extend(unavailable);
         trace.routing.bm25_ms = bm25_elapsed.as_millis();
         trace.routing.embed_ms += embed_elapsed.as_millis();
         trace.routing.vector_ms = if query_vec.is_some() { vec_elapsed.as_millis() } else { 0 };
@@ -1682,7 +1688,7 @@ impl<'a> Engine<'a> {
         };
         let mut slot = CollectionSlot::default();
         let db = self.db_path(name);
-        if !db.exists() {
+        if matches!(db.try_exists(), Ok(false)) {
             slot.notes.push(format!("collection_not_built:{name}"));
             *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = slot;
             return;
@@ -1695,7 +1701,7 @@ impl<'a> Engine<'a> {
         }) {
             Ok(c) => c,
             Err(err) => {
-                slot.notes.push(format!("collection_unavailable:{name}: {err:#}"));
+                slot.unavailable = Some(format!("collection_unavailable:{name}: {err:#}"));
                 *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = slot;
                 return;
             }
@@ -1980,7 +1986,7 @@ impl<'a> Engine<'a> {
                 ..Default::default()
             };
             let invalid_dims = self.cfg.validate_embedding_dims(c).err().map(|e| e.to_string());
-            if !db.exists() {
+            if matches!(db.try_exists(), Ok(false)) {
                 return unavailable(invalid_dims);
             }
             let mut stats = match schema::open_ro(&db)
@@ -2098,6 +2104,7 @@ struct PhaseCtx<'a> {
 #[derive(Default)]
 struct CollectionSlot {
     conn: Option<rusqlite::Connection>,
+    unavailable: Option<String>,
     paused: Option<i64>,
     dims: usize,
     has_vectors: bool,
@@ -3756,6 +3763,8 @@ include_by_default = true
         let _ = fs::remove_file(f.idx.join("collections/a.sqlite-shm"));
         let cfg = cfg_for(&f.url, &f.vault, "");
         let e = Engine::new(&cfg, f.idx.clone());
+        let broken = SearchRequest { collections: vec!["a".into()], ..req("现金流") };
+        assert!(e.search(&broken).unwrap_err().to_string().contains("collection_unavailable:a"));
         let r = e.search(&req("现金流")).unwrap();
         assert_eq!(r.hits.len(), 1, "collection b still answers: {:?}", r.notes);
         assert!(r.notes.iter().any(|n| n.starts_with("collection_unavailable:a")), "{:?}", r.notes);

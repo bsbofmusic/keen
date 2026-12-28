@@ -855,7 +855,9 @@ fn unknown_flags_and_missing_values_are_errors() {
 
 #[test]
 fn mcp_search_supports_mode_and_full_blood_and_rejects_conflicts() {
-    let env = Env::new();
+    let env = Env::with_search("auto_sync = false\n[[collections]]\nname = 'old'\npath = 'unused'");
+    rusqlite::Connection::open(env.index_dir.join("collections/old.sqlite")).unwrap()
+        .execute_batch("PRAGMA application_id = 0x4B45454E").unwrap();
     let mut c = Client::start(&env);
 
     // Status and doctor expose version + full_blood + switches parity with the CLI.
@@ -866,13 +868,16 @@ fn mcp_search_supports_mode_and_full_blood_and_rejects_conflicts() {
     let doc = payload(&c.call("keen_doctor", json!({})));
     assert_eq!(doc["version"], env!("CARGO_PKG_VERSION"), "{doc}");
 
-    // Lexical mode works and reports itself in routing.
+    // An unreadable index is a tool error on its own, but a warning alongside a healthy hit.
+    let err = tool_error(&c.call("keen_search", json!({ "query": "zebra", "mode": "lexical", "collection": "old" })));
+    assert!(err.contains("collection_unavailable:old") && err.contains("fresh index directory"), "{err}");
     let lex = payload(&c.call(
         "keen_search",
-        json!({ "query": "zebra", "mode": "lexical", "explain": true }),
+        json!({ "query": "zebra", "mode": "lexical", "collections": ["old", "wiki"], "explain": true }),
     ));
     assert_eq!(lex["routing"]["mode"], "lexical", "{lex}");
-    assert!(!lex["hits"].as_array().unwrap().is_empty(), "{lex}");
+    assert_eq!(lex["hits"][0]["collection"], "wiki", "{lex}");
+    assert!(notes_of(&lex).iter().any(|n| n.starts_with("collection_unavailable:old")), "{lex}");
 
     // Per-call full_blood override works.
     let fb_off = payload(&c.call(

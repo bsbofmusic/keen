@@ -8,6 +8,19 @@ use turso_core::vector::{
 };
 use turso_core::Value;
 
+/// The document profile quantizes an already normalized MRL projection.
+/// The second f32 norm in `encode` can change which fixed bin a value occupies.
+pub(crate) fn encode_document(mut values: Vec<f32>, dims: usize, quant: &str) -> Result<Vec<u8>> {
+    if quant == "int8" {
+        let norm = validate_embedding_prefix(&values, dims)?;
+        values.truncate(dims);
+        for v in &mut values {
+            *v /= norm;
+        }
+    }
+    encode(&values, dims, quant)
+}
+
 pub(crate) fn encode(values: &[f32], dims: usize, quant: &str) -> Result<Vec<u8>> {
     let norm = validate_embedding_prefix(values, dims)?;
     let normalized = values[..dims].iter().map(|x| x / norm);
@@ -82,6 +95,17 @@ pub(crate) fn scorer<'a>(
 mod tests {
     use super::*;
     use crate::vector::f32_blob;
+
+    #[test]
+    fn document_projection_keeps_fixed_bin_boundaries() -> Result<()> {
+        let blob = encode_document(vec![329., 781., 1.], 2, "int8")?;
+        assert_eq!(decode(&blob, 2, "int8")?.as_f8_data().0, [176, 245]);
+        let mut wide = vec![0.9; 8192];
+        wide[8191] = 0.958379;
+        let blob = encode_document(wide, 8192, "int8")?;
+        assert_eq!(decode(&blob, 8192, "int8")?.as_f8_data().0[8191], 129);
+        Ok(())
+    }
 
     #[test]
     fn float8_cosine_uses_signed_values() -> Result<()> {

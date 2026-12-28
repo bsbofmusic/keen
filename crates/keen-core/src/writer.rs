@@ -283,7 +283,7 @@ fn prepare_profile(conn: &Connection, plan: &IndexPlan<'_>, changed: bool) -> Re
         vector_prefix: vector_prefix(provider, model, dims),
         reuse: (provider != "none" && !model.is_empty()).then(|| (dims, quant.to_owned())),
     };
-    let existing = get_meta(conn, "profile_hash");
+    let existing = crate::schema::stored_profile(conn)?;
     if plan.provider_id == "disabled" {
         anyhow::ensure!(plan.embed.is_none(), "embedding disabled for collection `{}`", plan.collection);
         // Keep the original vector space even if the global provider changed.
@@ -1486,49 +1486,48 @@ fn embed_missing(
 
         let mut tripped = false;
         for (group, result) in groups.iter().zip(results) {
-            // Encode before writing. A valid prefix can still quantize to
-            // zero. Only that batch stays pending, even after the breaker trips.
-            let result = result.and_then(|vectors| {
-                vectors.into_iter().enumerate().map(|(index, v)| {
-                    crate::turso_codec::encode(&v, dims, quant)
-                        .with_context(|| format!("document embedding at index {index}"))
-                }).collect::<Result<Vec<_>>>()
-            });
+            // A single bad projection must not discard paid siblings. Commit all
+            // good rows together, including results already in flight at cutoff.
+            let mut ready = Vec::with_capacity(group.len());
+            let mut failure = None;
             match result {
+                Err(err) => failure = Some(err),
                 Ok(vectors) => {
-                    // Always persist already-paid vectors returned by sibling
-                    // workers in this round, even if another worker tripped the
-                    // breaker.
-                    consecutive_failures = 0;
-                    if !stats_cleared {
-                        clear_cached_stats(conn)?;
-                        stats_cleared = true;
-                    }
-                    let rows = group.iter().zip(vectors).flat_map(|(item, bytes)| {
-                        item.rowids.iter().map(move |&id| Ok((id, bytes.clone())))
-                    });
-                    crate::vector::persist(conn, dims, quant, rows)?;
-                    for item in *group {
-                        if let Some(&first_rowid) = item.rowids.first() {
-                            seen_vhashes.insert(item.vhash.clone(), Some(first_rowid));
-                            report.chunks_reused += item.rowids.len() - 1;
+                    for (i, (item, v)) in group.iter().zip(vectors).enumerate() {
+                        match crate::turso_codec::encode_document(v, dims, quant) {
+                            Ok(blob) => ready.push((item, blob)),
+                            Err(err) => {
+                                failure.get_or_insert_with(|| err.context(format!("document embedding at index {i}")));
+                            }
                         }
                     }
-                    total += group.len();
                 }
-                Err(err) => {
-                    if tripped {
-                        continue;
-                    }
-                    consecutive_failures += 1;
-                    report.first_error.get_or_insert(format!("embedding: {err:#}"));
-                    report.errors += 1;
-                    if consecutive_failures >= MAX_CONSECUTIVE_EMBED_FAILURES {
-                        report.embed_skipped = Some(format!(
-                            "embedding aborted after {consecutive_failures} consecutive provider failures: {err:#}"
-                        ));
-                        tripped = true;
-                    }
+            }
+            if !ready.is_empty() {
+                consecutive_failures = 0;
+                if !stats_cleared {
+                    clear_cached_stats(conn)?;
+                    stats_cleared = true;
+                }
+                let rows = ready.iter().flat_map(|(item, bytes)| {
+                    item.rowids.iter().map(move |&id| Ok((id, bytes.clone())))
+                });
+                crate::vector::persist(conn, dims, quant, rows)?;
+                total += ready.len();
+                for (item, _) in &ready {
+                    seen_vhashes.insert(item.vhash.clone(), Some(item.rowids[0]));
+                    report.chunks_reused += item.rowids.len() - 1;
+                }
+            }
+            if let Some(err) = failure {
+                report.first_error.get_or_insert(format!("embedding: {err:#}"));
+                report.errors += 1;
+                if ready.is_empty() { consecutive_failures += 1; }
+                if !tripped && consecutive_failures >= MAX_CONSECUTIVE_EMBED_FAILURES {
+                    report.embed_skipped = Some(format!(
+                        "embedding aborted after {consecutive_failures} consecutive provider failures: {err:#}"
+                    ));
+                    tripped = true;
                 }
             }
         }
@@ -3551,19 +3550,25 @@ mod background_refresh_tests {
 
     #[test]
     fn indexing_rejects_degenerate_mrl_prefix_and_retries_pending_chunk() {
-        exercise_failed_embedding_batch(4, "f32");
+        exercise_failed_embedding_batch(4, "f32", 1);
     }
 
     #[test]
     fn all_zero_quantization_keeps_successful_sibling_batches() {
-        exercise_failed_embedding_batch(8192, "int8");
+        exercise_failed_embedding_batch(8192, "int8", 1);
     }
 
-    fn exercise_failed_embedding_batch(dims: usize, quant: &str) {
+    #[test]
+    fn invalid_projection_keeps_paid_siblings_in_the_same_request() {
+        exercise_failed_embedding_batch(4, "f32", 2);
+        exercise_failed_embedding_batch(8192, "int8", 2);
+    }
+
+    fn exercise_failed_embedding_batch(dims: usize, quant: &str, batch: usize) {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
 
-        let root = std::env::temp_dir().join(format!("keen-w-zero-prefix-{dims}-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("keen-w-zero-prefix-{dims}-{batch}-{}", std::process::id()));
         let vault = root.join("vault");
         fs::create_dir_all(&vault).unwrap();
         fs::write(vault.join("a.md"), "# A\n\nbad prefix witness\n").unwrap();
@@ -3574,17 +3579,19 @@ mod background_refresh_tests {
         let bad_prefix = fail.clone();
         let native = dims.max(8);
         let url = crate::testutil::start_stub_response(move |req| {
-            let text = req["input"][0].as_str().unwrap();
-            let mut vector = vec![0.0f32; native];
-            if text.contains("bad prefix witness") && bad_prefix.load(Ordering::Relaxed) {
-                if dims < native { vector[dims] = 1.; } else { vector.fill(1.); }
-            } else {
-                vector[0] = 1.;
-            }
-            serde_json::json!({"data": [{"index": 0, "embedding": vector}]}).to_string()
+            let data = req["input"].as_array().unwrap().iter().enumerate().map(|(index, text)| {
+                let mut vector = vec![0.0f32; native];
+                if text.as_str().unwrap().contains("bad prefix witness") && bad_prefix.load(Ordering::Relaxed) {
+                    if dims < native { vector[dims] = 1.; } else { vector.fill(1.); }
+                } else {
+                    vector[0] = 1.;
+                }
+                serde_json::json!({"index": index, "embedding": vector})
+            }).collect::<Vec<_>>();
+            serde_json::json!({"data": data}).to_string()
         });
         let cfg: crate::config::Config = toml::from_str(&format!(
-            "[provider]\nkind = 'openai-compatible'\nbase_url = '{url}'\nmodel = 'mock-embed'\nnative_dims = {native}\nbatch_size = 1\n"
+            "[provider]\nkind = 'openai-compatible'\nbase_url = '{url}'\nmodel = 'mock-embed'\nnative_dims = {native}\nbatch_size = {batch}\n"
         ))
         .unwrap();
         let embedder = crate::provider::Embedder::from_config(&cfg).unwrap().unwrap();
@@ -4090,6 +4097,7 @@ mod background_refresh_tests {
         let mut plan = f32_plan(&vault, &db, &embedder);
         plan.embed.as_mut().unwrap().max_pending = 1;
         let conn = open_rw(&db, 4, "f32").unwrap();
+        prepare_profile(&conn, &plan, true).unwrap();
         for orphan in [101, 102] {
             crate::vector::store_blob(&conn, orphan, &crate::vector::f32_blob(&[1.0; 4]), "f32").unwrap();
         }

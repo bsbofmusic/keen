@@ -9,9 +9,9 @@ Future work · [Keen roadmap](README.md#keen-roadmap) · [Evaluation criteria](d
 **Breaking change.** Keen now opens only complete Turso collections in the current KEE2 format. If you have a current 0.7.x index, replace the executable and restart `keen mcp`. You can keep your vectors and configuration. If the format check fails, preserve the old directory and [rebuild from Markdown](docs/ARCHITECTURE.md#rebuild-from-markdown) in a new one. Generating new embeddings can incur charges.
 
 - Removed the sqlite-vec extension, legacy reader, migration command, old tokenizer and link upgrades, and the custom Linux build step.
-- Switched to the published [Turso core](https://crates.io/crates/turso_core/0.9.0-pre.10) and SQLite dialect at `0.9.0-pre.10`. Reused chunks copy the original Turso BLOB. New document and query embeddings share one prefix normalization step.
+- Switched to the published [Turso core](https://crates.io/crates/turso_core/0.9.0-pre.10) and SQLite dialect at `0.9.0-pre.10`. Reused chunks copy the original Turso BLOB. A bad projection no longer discards valid embeddings from the same request.
 - Removed the 8,192-dimension ceiling. The model width and the 32 MiB embedding response budget still apply. Reduce batch size for wide models.
-- `keen prune` skips nonempty write-ahead logs. An incomplete index reports an error instead of appearing empty.
+- `keen prune` skips nonempty write-ahead logs. Keen rejects indexes with missing vector profiles or missing vector pages. Search returns an error if all available collections are unreadable and keeps hits from healthy collections in mixed searches.
 - Building from source requires Rust 1.91 or later. Rust callers using vector BLOBs now pass native Turso bytes. Backlink lookups return `Result`.
 
 ## [v0.7.1](https://github.com/bsbofmusic/keen/releases/tag/v0.7.1) (2026-12-28)

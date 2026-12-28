@@ -4,7 +4,7 @@
 //! `(provider, model, dims, quant)` so different vector spaces cannot be mixed.
 
 use anyhow::{anyhow, ensure, Context, Result};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::path::Path;
 use std::time::Duration;
 
@@ -17,8 +17,7 @@ pub(crate) const FTS_REV: &str = "2";
 
 const REBUILD: &str = "Rebuild in a fresh index directory.";
 
-/// Validate the collection on the caller's snapshot before using it or writing to it.
-pub(crate) fn check_version(conn: &Connection) -> Result<()> {
+pub(crate) fn check_owner(conn: &Connection) -> Result<()> {
     let path = conn.path().unwrap_or("database");
     let app: i64 = conn
         .query_row("PRAGMA application_id", [], |r| r.get(0))
@@ -49,17 +48,39 @@ pub(crate) fn check_version(conn: &Connection) -> Result<()> {
             )
         })
         .with_context(|| format!("{path} has invalid index metadata. {REBUILD}"))?;
-    ensure!(current, "{path} has a missing or unsupported keen schema version (expected {SCHEMA_VERSION}) or index revision. {REBUILD}");
+    ensure!(current, "{path} has a missing or unsupported index revision (expected schema {SCHEMA_VERSION}). {REBUILD}");
+    Ok(())
+}
+
+/// Check the whole collection once per open, outside per-vector savepoints.
+pub(crate) fn check_version(conn: &Connection) -> Result<()> {
+    check_owner(conn)?;
+    let path = conn.path().unwrap_or("database");
     // Step the cached statement so SQLite revalidates it after a schema change.
     // LIMIT 0 checks the columns without reading a single vector page.
     conn.prepare_cached(
-        "SELECT docs.path, docs.mtime_subsec_ns, chunks.path, chunks.chunk_id, vectors.vhash,
+        "SELECT docs.id, docs.path, docs.title, docs.doc_hash, docs.mtime, docs.size, docs.active,
+                docs.indexed_at, docs.mtime_subsec_ns, chunks.id, chunks.chunk_id, chunks.path,
+                chunks.seq, chunks.line_start, chunks.line_end, chunks.heading, chunks.meta_json,
+                chunks.text, chunks.text_hash, vectors.rowid, vectors.chunk_id, vectors.vhash,
                 vec.rowid, turso_pages.pos, turso_pages.data, links.src_path, links.dst_path,
-                link_targets.src_path, link_targets.target, fts.rowid
+                link_targets.src_path, link_targets.target, fts.rowid, fts.chunk_id,
+                fts.path, fts.title, fts.heading, fts.body, fts.tags
          FROM docs, chunks, vectors, vec, turso_pages, links, link_targets, fts LIMIT 0",
     )
     .and_then(|mut statement| statement.exists([]))
     .with_context(|| format!("{path} has an incomplete keen index. {REBUILD}"))?;
+    let intact: bool = conn.query_row(
+        "SELECT NOT EXISTS (SELECT 1 FROM vec) OR (
+            EXISTS (SELECT 1 FROM meta WHERE k='profile_hash' AND length(v)=16 AND v NOT GLOB '*[^0-9a-f]*') AND
+            EXISTS (SELECT 1 FROM turso_pages WHERE pos=0 AND typeof(data)='blob' AND length(data)>=512))",
+        [],
+        |r| r.get(0),
+    )?;
+    ensure!(
+        intact,
+        "{path} is missing its vector profile or Turso pages. {REBUILD}"
+    );
     Ok(())
 }
 
@@ -263,9 +284,14 @@ pub fn get_meta(conn: &Connection, key: &str) -> Option<String> {
         .ok()
 }
 
+/// A failed read must never be mistaken for an unbound collection.
+pub(crate) fn stored_profile(conn: &Connection) -> Result<Option<String>> {
+    Ok(conn.query_row("SELECT v FROM meta WHERE k='profile_hash'", [], |r| r.get(0)).optional()?)
+}
+
 /// Refuse to search a collection whose profile differs from the requested one.
 pub fn check_profile(conn: &Connection, want: &str) -> Result<()> {
-    match get_meta(conn, "profile_hash") {
+    match stored_profile(conn)? {
         Some(got) if got != want => Err(anyhow!(
             "index profile mismatch: built with {}, request wants {}. Rebuild the collection \
              or restore the provider settings it was built with.",
@@ -322,6 +348,7 @@ mod tests {
             ("no-links", "DROP TABLE links"),
             ("no-targets", "DROP TABLE link_targets"),
             ("no-fts", "DROP TABLE fts"),
+            ("no-text", "ALTER TABLE chunks DROP COLUMN text"),
             ("tokenizer", "INSERT OR REPLACE INTO meta VALUES('fts_rev','1')"),
             ("link-format", "INSERT OR REPLACE INTO meta VALUES('links_rev','1')"),
             ("missing-links-rev", "DELETE FROM meta WHERE k='links_rev'"),
@@ -352,6 +379,32 @@ mod tests {
             let _ = std::fs::remove_file(wal_path(&p));
             let _ = std::fs::remove_file(p.with_extension("sqlite-shm"));
             std::fs::remove_file(p)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vectors_require_a_profile_and_durable_pages() -> Result<()> {
+        for field in ["profile_hash", "pages"] {
+            let path = tmp(field).with_extension("sqlite");
+            let db = open_rw(&path, 2, "int8")?;
+            upsert_meta(&db, "profile_hash", &profile_hash("test", "model", 2, "int8"))?;
+            crate::vector::write_embeddings(&db, 2, "int8", &[(1, vec![1., 0.])])?;
+            check_version(&db)?;
+            db.execute(
+                if field == "pages" {
+                    "DELETE FROM turso_pages"
+                } else {
+                    "DELETE FROM meta WHERE k='profile_hash'"
+                },
+                [],
+            )?;
+            drop(db);
+            let before = std::fs::read(&path)?;
+            assert!(open_ro(&path).is_err());
+            assert!(open_rw(&path, 2, "int8").is_err());
+            assert_eq!(std::fs::read(&path)?, before);
+            std::fs::remove_file(path)?;
         }
         Ok(())
     }

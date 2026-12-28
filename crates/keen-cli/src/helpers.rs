@@ -572,7 +572,7 @@ fn get_by_ids(
     let mut conns: Vec<(String, rusqlite::Connection)> = Vec::new();
     for c in cs {
         let db = db_path(index_dir, &c.name);
-        if !db.exists() {
+        if matches!(db.try_exists(), Ok(false)) {
             continue;
         }
         let conn =
@@ -979,7 +979,7 @@ fn find_document<'c>(
     let mut unreadable = Vec::new();
     for c in cs {
         let db = db_path(index_dir, &c.name);
-        if !db.exists() {
+        if matches!(db.try_exists(), Ok(false)) {
             continue;
         }
         let found = keen_core::schema::open_ro(&db).and_then(|conn| {
@@ -1014,7 +1014,7 @@ fn find_document<'c>(
 pub fn metadata(cfg: &Config, index_dir: &Path, name: &str, only_key: Option<&str>) -> Result<Value> {
     Engine::new(cfg, index_dir.to_path_buf()).resolve_collections(&[name.to_string()])?;
     let db = db_path(index_dir, name);
-    if !db.exists() {
+    if matches!(db.try_exists(), Ok(false)) {
         bail!("collection `{name}` is not built: run keen index --collection {name}");
     }
     let conn = keen_core::schema::open_ro(&db).with_context(|| format!("collection `{name}`"))?;
@@ -1368,6 +1368,26 @@ mod tests {
         let e = get_windowed(&f.cfg, &f.index_dir, vec![], Some("a.md"), None, None, None, &s(&["nosuch"])).unwrap_err();
         assert!(format!("{e:#}").contains("unknown collection `nosuch`"), "{e:#}");
         assert!(get(&f.cfg, &f.index_dir, vec![], Some("a.md"), &s(&["wiki"])).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_index_probes_are_not_treated_as_missing_files() {
+        let mut f = fixture("probe-error", &[("a.md", "# A\n\nhello world\n")], true);
+        index(&f);
+        // A symlink loop makes stat fail even when the test runs as root.
+        std::os::unix::fs::symlink("empty.sqlite", db_path(&f.index_dir, "empty")).unwrap();
+        f.cfg.collections.swap(0, 1);
+        for result in [
+            get(&f.cfg, &f.index_dir, s(&["ck_x"]), None, &[]),
+            get(&f.cfg, &f.index_dir, vec![], Some("missing.md"), &[]),
+            metadata(&f.cfg, &f.index_dir, "empty", None),
+        ] {
+            let err = format!("{:#}", result.unwrap_err());
+            assert!(err.contains("empty.sqlite"), "{err}");
+        }
+        let hit = get(&f.cfg, &f.index_dir, vec![], Some("a.md"), &[]).unwrap();
+        assert_eq!(hit["collection"], "wiki");
     }
 
     #[test]

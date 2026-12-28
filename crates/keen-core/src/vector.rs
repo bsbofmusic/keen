@@ -146,7 +146,7 @@ pub fn write_embeddings(
 fn atomic(conn: &Connection, change: impl FnOnce() -> Result<()>) -> Result<()> {
     conn.execute_batch("SAVEPOINT keen_vectors")?;
     let result = (|| {
-        schema::check_version(conn)?;
+        schema::check_owner(conn)?;
         change()?;
         Ok(conn.execute_batch("RELEASE keen_vectors")?)
     })();
@@ -454,7 +454,10 @@ mod tests {
             let dims = 32_769;
             let mut v = vec![0.; dims];
             v[dims - 1] = 1.;
-            write_embeddings(&open_rw(&p, dims, quant)?, dims, quant, &[(1, v.clone())])?;
+            let db = open_rw(&p, dims, quant)?;
+            schema::upsert_meta(&db, "profile_hash", &schema::profile_hash("test", "wide", dims, quant))?;
+            write_embeddings(&db, dims, quant, &[(1, v.clone())])?;
+            drop(db);
             let conn = schema::open_ro(&p)?;
             assert_eq!(knn(&conn, &v, dims, quant, 1)?, [(1, 0.)]);
             drop(conn);

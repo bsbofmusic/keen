@@ -1639,6 +1639,8 @@ mod offline_tests {
     #[test]
     fn schema_one_is_unreadable_even_for_offline_commands() {
         let f = fixture("schema-one", &[("a.md", "# Alpha\n\nkeen offline indexing works\n")], true);
+        let cfg = std::fs::read_to_string(&f.config_path).unwrap();
+        std::fs::write(&f.config_path, format!("{cfg}\n[search]\nauto_sync = false\n")).unwrap();
         std::fs::write(f.root.join("other/b.md"), "# Beta\n\nA readable note.\n").unwrap();
         run_ok(&f, "index", &["--collection", "all"]);
         let db = f.index_dir.join("collections/wiki.sqlite");
@@ -1654,6 +1656,9 @@ mod offline_tests {
         assert!(status["collections"][0]["error"].is_string(), "{status}");
         assert_eq!(status["collections"][1]["vector_backend"], "turso");
         assert!(run(command(&f, "doctor", &[])).is_err());
+        let args = ["--collection", "wiki", "--mode", "lexical", "--query", "offline"];
+        let err = format!("{:#}", run(command(&f, "search", &args)).unwrap_err());
+        assert!(err.contains("collection_unavailable:wiki") && err.contains("fresh index directory"), "{err}");
         for args in [&["--path", "a.md"][..], &["--path", "a.md", "--max-lines", "1"]] {
             let err = run(command(&f, "get", args)).unwrap_err();
             let msg = format!("{err:#}");
