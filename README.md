@@ -17,26 +17,26 @@ One statically linked Rust executable. 34 retrieval mechanisms. 18 independent s
 
 </div>
 
-Point it at a folder of `.md` files: an Obsidian vault, project docs, exported chats. Search from your terminal, or let an AI agent call it over MCP. Every hit comes back with a **file path and line numbers**.
+Point it at a Markdown folder. An Obsidian vault, project docs, exported chats. Search. From your terminal, or from an AI agent over MCP. Every hit returns a **file path and line numbers**.
 
-`grep` and `ripgrep` match exact words. Forget how you phrased a note, and they miss it. Heavy RAG stacks understand meaning, but ask you to run Docker, a database server or a background daemon. keen takes neither path. Storage goes to SQLite FTS5 and embedded Turso. The retrieval layer packages classic mechanisms, optimized, into one executable. No Docker. No database server. No daemon.
+Keyword tools match the words you typed. Forget the wording, and they miss. Semantic stacks can search by meaning, and they ask for Docker, a database server, or a daemon. keen pays neither cost. Storage goes to SQLite FTS5 and embedded Turso. The retrieval mechanisms are packaged into this one executable. No Docker. No database server. No daemon.
 
-## Why keen
+## What it does
 
-- **Full power by default, or one switch at a time.** `full_blood = true` is the default and turns on every mechanism whose prerequisites are met. Set it to `false` and the 18 switches are controlled individually. `keen status` reports each switch's configured, available and effective state.
+- **Full power by default. Or one switch at a time.** `full_blood = true` is the default. It turns on every mechanism whose prerequisites are met. Set it to `false`, and the 18 switches are controlled individually. `keen status` reports each switch's configured, available and effective state.
 - **Pure lexical, or hybrid.** `--mode lexical` runs BM25F only. No model calls. No cost. No network. `--mode hybrid` adds vector search and reranking. With no mode given, quoted phrases, error codes like `E0425` and paths take an exact shortcut that skips model calls.
-- **Local or cloud models.** Embeddings use an OpenAI-compatible API; reranking uses a Cohere-compatible API. Cloud options include OpenAI, SiliconFlow and DashScope; local options include Ollama, llama-server, vLLM and TEI. keen links no inference runtime of its own.
+- **Local models. Cloud models.** Embeddings use an OpenAI-compatible API. Reranking uses a Cohere-compatible API. Cloud options include OpenAI, SiliconFlow and DashScope. Local options include Ollama, llama-server, vLLM and TEI. keen links no inference runtime of its own.
 - **Offline by default.** `keen init` builds a keyword index right away. Keyword, phrase and YAML metadata searches need no API key.
-- **Classic mechanisms, packaged.** Field-weighted BM25F, reciprocal rank fusion, intent-weighted convex combination, MMR diversity, AutoCut cliff trimming and FTS5 NEAR proximity boosts, plus position-aware rerank weights adapted from [QMD](https://github.com/tobi/qmd). `keen status` lists 34 mechanisms in all.
-- **Built for Chinese too.** CJK text is indexed per character and matched as phrases. If `Keen语义搜索` misses, keen splits the script boundary and retries. Long unspaced CJK queries fall back to character bigrams, rarest first.
-- **Filter first, then search exactly.** YAML frontmatter filters apply to both the keyword and vector arms, before the nearest vectors are chosen. Vector search is exact cosine.
-- **Clean results.** Per-file quotas, adjacent-chunk dedup, cross-file duplicate removal and MMR keep copies from crowding the list, and AutoCut trims at a score cliff. Unverified vector-only hits stay hidden by default, which helps an agent see when the vault has no answer.
+- **Classic mechanisms. One executable.** Field-weighted BM25F, reciprocal rank fusion, intent-weighted convex combination, MMR diversity, AutoCut cliff trimming and FTS5 NEAR proximity boosts, plus position-aware rerank weights adapted from [QMD](https://github.com/tobi/qmd). `keen status` lists 34 mechanisms in all.
+- **Chinese.** CJK text is indexed per character and matched as phrases. If `Keen语义搜索` misses, keen splits the script boundary and retries. Long unspaced CJK queries fall back to character bigrams, rarest first.
+- **Filter first. Then search exactly.** YAML frontmatter filters apply to both the keyword and vector arms. They apply before the nearest vectors are chosen. Vector search is exact cosine.
+- **Clean results.** Per-file quotas, adjacent-chunk dedup, cross-file duplicate removal and MMR keep copies from crowding the list. AutoCut trims at a score cliff. Unverified vector-only hits stay hidden by default, which helps an agent see when the vault has no answer.
 - **Missed a note? See why.** `keen miss` traces the stage that dropped it.
-- **Original text within an agent's budget.** Results start as snippets. `keen get --max-bytes` reads source lines under a byte cap and returns a resume cursor when truncated. A path with line numbers reads the current file from disk and marks `stale: true` if it changed.
-- **No paying twice for embeddings.** Unchanged text is never re-embedded. Identical text within a collection reuses its vector, and a frontmatter-only change touches no vector.
-- **Read-only, rebuildable.** The Markdown files are the source of truth; keen never edits them. Vector pages, the FTS5 index and ID mappings commit or roll back together in local SQLite. Nothing goes to Turso Cloud. External embedding and reranking services still receive the inputs you configure.
-- **Catches up after the answer.** Once results are returned, a low-priority background refresh updates the index without blocking the query.
-- **Made for agents.** `keen mcp` serves 5 read-only MCP tools over stdio. DeepSeek Harness users can install [dsh-keen](https://github.com/bsbofmusic/dsh-keen).
+- **Original text within an agent's budget.** Results start as snippets. `keen get --max-bytes` reads source lines under a byte cap and returns a resume cursor when truncated. A path with line numbers reads the current file from disk. If it changed, the result is marked `stale: true`.
+- **No paying twice for embeddings.** Unchanged text is never re-embedded. Identical text within a collection reuses its vector. A frontmatter-only change touches no vector.
+- **Read-only. Rebuildable.** The Markdown files are the source of truth. keen never edits them. Vector pages, the FTS5 index and ID mappings commit or roll back together in local SQLite. Nothing goes to Turso Cloud. External embedding and reranking services still receive the inputs you configure.
+- **Catches up after the answer.** Once results are returned, a low-priority background refresh updates the index. It does not block the query.
+- **Built for agents.** `keen mcp` serves 5 read-only MCP tools over stdio. DeepSeek Harness users can install [dsh-keen](https://github.com/bsbofmusic/dsh-keen).
 
 ## Quick Start (3 Steps)
 

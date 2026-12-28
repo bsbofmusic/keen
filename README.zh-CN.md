@@ -6,7 +6,7 @@
 
 **超轻量级 Markdown 搜索刀。**
 
-一个静态链接的 Rust 可执行文件。34 个检索机制。18 个独立开关。默认一键满血。
+一个静态链接的 Rust 可执行文件。34 个检索机制。18 个独立开关。默认满血。
 
 [![Release](https://img.shields.io/github/v/release/bsbofmusic/keen?style=flat-square&color=ea580c)](https://github.com/bsbofmusic/keen/releases/latest)
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg?style=flat-square)](LICENSE)
@@ -17,26 +17,26 @@
 
 </div>
 
-指向一个 Markdown 目录就能搜：Obsidian 笔记库、项目文档、导出的聊天记录。终端里敲命令，AI Agent 走 MCP 调用。每条结果都带**文件路径和行号**。
+指向一个 Markdown 目录。Obsidian 笔记库、项目文档、导出的聊天记录。搜。终端里敲命令。AI Agent 走 MCP 调用。每条结果给出**文件路径和行号**。
 
-`grep` 和 `ripgrep` 只认原字。忘了当初怎么写的，就搜不到。重型 RAG 平台懂语义，但要养 Docker、数据库服务或常驻进程。keen 不走这两条路。存储交给 SQLite FTS5 和内嵌 Turso。检索层把经典机制优化后，封装进一个可执行文件。不用 Docker。不用数据库服务。不用守护进程。
+关键词工具只认原字。忘了原话，就搜不到。语义平台能按意思找，代价是 Docker、数据库服务、常驻进程。keen 不付这两笔代价。存储交给 SQLite FTS5 和内嵌 Turso。检索机制封装进这一个可执行文件。不用 Docker。不用数据库服务。不用守护进程。
 
-## 卖点
+## 能力
 
-- **一键满血，也能逐项拆开。** `full_blood = true` 默认开启，拉起所有已具备条件的机制。设为 `false`，18 个开关各自独立控制。`keen status` 报出每个开关的配置值、可用性和实际生效状态。
-- **纯机械，或混合。** `--mode lexical` 只跑 BM25F。不调用任何模型。零费用，可断网。`--mode hybrid` 叠加向量检索和重排。不指定模式时，引号短语、`E0425` 这类错误码和路径会自动走精确捷径，跳过模型调用。
-- **模型本地、云端都能接。** 嵌入走 OpenAI 兼容接口，重排走 Cohere 兼容接口。云端可用 OpenAI、SiliconFlow、DashScope 等，本地可用 Ollama、llama-server、vLLM、TEI。keen 自身不内置推理引擎。
-- **默认离线。** `keen init` 直接建好关键词索引，不用 API key 就能搜关键词、短语和 YAML 属性。
-- **机制怪，封装成一把刀。** 多字段加权 BM25F、RRF 融合、按查询意图分配权重的凸组合打分、MMR 多样性、AutoCut 断崖截断、FTS5 NEAR 邻近加分，加上借鉴 [QMD](https://github.com/tobi/qmd) 的按名次重排权重。`keen status` 一共列出 34 项机制。
-- **中文友好。** 中文按字切分、按短语匹配。`Keen语义搜索` 没命中时，自动在中英文边界拆开重试。无空格的中文长句退回到二字组合，优先试罕见组合。
-- **先过滤，再精确检索。** YAML 文件头过滤同时作用于关键词和向量两条路径，并且在取最近向量之前生效。向量检索是精确余弦。
-- **结果干净。** 每篇文件限额、相邻切片去重、跨文件相同内容去重、MMR 打散相似段落，AutoCut 在分数断崖处截尾。默认隐藏未经重排验证的纯向量命中，帮 Agent 识别“库里根本没有这回事”。
-- **查不到，告诉你为什么。** `keen miss` 追踪一篇笔记在哪一步被淘汰。
-- **按 Agent 的预算给原文。** 先返回片段，再用 `keen get --max-bytes` 按字节上限读原文，截断时给出续读位置。按路径加行号可直读磁盘上的当前原文，文件改过会标 `stale: true`。
-- **省嵌入费。** 内容没变就不重新嵌入。同一集合内相同正文复用向量，只改文件头不碰向量。
-- **只读，索引可重建。** 以原始 Markdown 为准，keen 不改笔记。向量页、FTS5 索引和 ID 映射在同一个本地 SQLite 事务里提交或回滚，不上传 Turso 云。你配置的外部嵌入和重排服务仍会照常收到输入。
-- **搜完自动追平。** 返回答案后，后台以低优先级增量刷新索引，不阻塞本次查询。
-- **为 Agent 而生。** `keen mcp` 通过 stdio 提供 5 个只读 MCP 工具。DeepSeek Harness 用户可装 [dsh-keen](https://github.com/bsbofmusic/dsh-keen)。
+- **默认满血，也能逐项拆开。** `full_blood = true` 是默认值。它拉起所有已具备条件的机制。设为 `false`，18 个开关各自独立。`keen status` 报出每个开关的配置值、可用性和实际生效状态。
+- **纯机械，或混合。** `--mode lexical` 只跑 BM25F。不调用任何模型。零费用。可断网。`--mode hybrid` 叠加向量检索和重排。不指定模式时，引号短语、`E0425` 这类错误码和路径走精确捷径，跳过模型调用。
+- **本地模型，云端模型。** 嵌入走 OpenAI 兼容接口。重排走 Cohere 兼容接口。云端可用 OpenAI、SiliconFlow、DashScope 等。本地可用 Ollama、llama-server、vLLM、TEI。keen 自身不内置推理引擎。
+- **默认离线。** `keen init` 直接建好关键词索引。不用 API key，就能搜关键词、短语和 YAML 属性。
+- **经典机制，一个可执行文件。** 多字段加权 BM25F、RRF 融合、按查询意图分配权重的凸组合打分、MMR 多样性、AutoCut 断崖截断、FTS5 NEAR 邻近加分，加上借鉴 [QMD](https://github.com/tobi/qmd) 的按名次重排权重。`keen status` 一共列出 34 项机制。
+- **中文。** 中文按字切分，按短语匹配。`Keen语义搜索` 没命中时，自动在中英文边界拆开重试。无空格的中文长句退回到二字组合，优先试罕见组合。
+- **先过滤，再精确检索。** YAML 文件头过滤同时作用于关键词和向量两条路径。它在取最近向量之前生效。向量检索是精确余弦。
+- **结果干净。** 每篇文件限额、相邻切片去重、跨文件相同内容去重、MMR 打散相似段落。AutoCut 在分数断崖处截尾。默认隐藏未经重排验证的纯向量命中，帮 Agent 识别“库里根本没有这回事”。
+- **查不到，看原因。** `keen miss` 追踪一篇笔记在哪一步被淘汰。
+- **按 Agent 的预算给原文。** 先返回片段。`keen get --max-bytes` 按字节上限读原文，截断时给出续读位置。按路径加行号，直读磁盘上的当前原文。文件改过，标 `stale: true`。
+- **不重复付嵌入费。** 内容没变，不重新嵌入。同一集合内相同正文复用向量。只改文件头，不碰向量。
+- **只读，索引可重建。** 以原始 Markdown 为准。keen 不改笔记。向量页、FTS5 索引和 ID 映射在同一个本地 SQLite 事务里提交或回滚。不上传 Turso 云。你配置的外部嵌入和重排服务仍会照常收到输入。
+- **搜完自动追平。** 返回答案后，后台以低优先级增量刷新索引。不阻塞本次查询。
+- **给 Agent。** `keen mcp` 通过 stdio 提供 5 个只读 MCP 工具。DeepSeek Harness 用户可装 [dsh-keen](https://github.com/bsbofmusic/dsh-keen)。
 
 ## 快速上手（3 步跑通）
 
