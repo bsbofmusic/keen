@@ -387,12 +387,9 @@ impl<'a> TargetValidator<'a> {
     }
 }
 
-/// Store `/` separators without changing literal backslashes in Unix filenames.
+/// Preserve literal backslashes in filenames for both scans and targeted indexing.
 pub(crate) fn rel_path_string(rel: &Path) -> String {
-    #[cfg(windows)]
-    { rel.to_string_lossy().replace('\\', "/") }
-    #[cfg(not(windows))]
-    { rel.to_string_lossy().into_owned() }
+    rel.to_string_lossy().into_owned()
 }
 
 /// The per-file rules: a regular `.md` file whose root-relative path passes the
@@ -693,7 +690,6 @@ mod tests {
         assert_eq!(scan_rels(&parent, &ScanOptions::default()), Vec::<String>::new());
     }
 
-    #[cfg(unix)]
     #[test]
     fn symlinks_are_not_followed() {
         let root = tree("symlinks", &[("real/a.md", ""), ("f.md", "")]);
@@ -703,7 +699,6 @@ mod tests {
         assert_eq!(scan_rels(&root, &ScanOptions::default()), ["f.md", "real/a.md"]);
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_symlinked_root_is_walked() {
         let real = tree("rootlink-real", &[("a.md", ""), ("sub/b.md", "")]);

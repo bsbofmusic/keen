@@ -9,7 +9,7 @@ Use `keen` to find passages in a local Markdown vault. It reads notes without
 editing them and returns the path, heading, line range and score. Read the
 source lines before quoting a result.
 
-For a fresh installation, use the [release installers](https://github.com/bsbofmusic/keen/releases/latest)
+On Linux x86-64 or ARM64, use the [shell installer](https://github.com/bsbofmusic/keen/releases/latest)
 and run `keen init --path <notes-directory>`. It builds a keyword index you
 can query immediately. Repeating the command for the same collection keeps
 your config and indexes incrementally. Offline initialization sets `embed = false`.
@@ -17,7 +17,7 @@ To switch to hybrid, configure an embedding provider, set `embed = true` and
 build into a fresh `KEEN_INDEX_DIR` with `keen index --collection <name>`.
 Keep using that directory for search. It applies to all collections.
 
-## Upgrading to Keen 0.8.0
+## Upgrading to Keen 0.8
 
 Keen 0.8 accepts only Turso indexes (schema 2). Before upgrading from 0.7.x,
 check `collections[].vector_backend` in `keen status`. Run `keen doctor` after

@@ -282,7 +282,7 @@ fn help_exits_zero_with_clap_help_on_stdout() {
             let usage = out.stdout.lines().find_map(|line| line.strip_prefix("Usage: "))
                 .unwrap_or_else(|| panic!("{args:?}: {}", out.stdout));
             let mut words = usage.split_whitespace();
-            assert!(matches!(words.next(), Some("keen" | "keen.exe")), "{usage}");
+            assert_eq!(words.next(), Some("keen"), "{usage}");
             assert_eq!(words.next(), Some(verb), "{usage}");
         }
     }
@@ -333,6 +333,7 @@ fn every_usage_error_is_exit_2_json_on_stderr_and_nothing_on_stdout() {
         // no command, unknown command
         &[],
         &["migrate", "--collection", "all"],
+        &["status", "--json"],
         // `--limit abc` does not parse as a number: usage error, not runtime
         &["search", "--query", "x", "--limit", "abc"],
         &["search", "--query", "x", "--limit", "2.5"],
@@ -485,9 +486,9 @@ fn index_then_search_finds_the_note() {
     assert_eq!(v["ok"], true);
     assert_eq!(hit_paths(&v)[0], "zym.md", "{v}");
 
-    // `--collection` and `--collections`, and a no-op `--json`, change nothing.
+    // Both spellings select the same collection.
     for flag in ["--collection", "--collections"] {
-        let out = sb.verb("search", &["--query", "zymurgy", flag, "wiki", "--json"]);
+        let out = sb.verb("search", &["--query", "zymurgy", flag, "wiki"]);
         out.assert_code(0);
         assert_eq!(hit_paths(&out.json())[0], "zym.md");
     }
@@ -2888,8 +2889,7 @@ fn init_handles_reserved_all_dir_spaces_blank_env_and_symlinks() {
     explicit_all.assert_code(1);
     assert!(explicit_all.error().contains("reserved"), "{}", explicit_all.stderr);
 
-    // Windows uses the OS known folders, so a temporary HOME isolates only Unix.
-    #[cfg(unix)]
+    // A temporary HOME isolates both default paths.
     {
         let clean_home = sb.root.join("clean-home");
         let space_dir = clean_home.join("my notes");

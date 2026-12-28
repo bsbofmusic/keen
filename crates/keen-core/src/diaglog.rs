@@ -14,6 +14,7 @@ use chrono::SecondsFormat;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -160,58 +161,29 @@ fn record_inner(index_dir: &Path, event: LogEvent, max_bytes: u64) -> std::io::R
 }
 
 fn open_log_append(path: &Path) -> std::io::Result<File> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "refusing to open symlinked log path",
-            ));
-        }
-    }
-    let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
-    // Windows refuses to lock an append-only handle.
-    #[cfg(windows)]
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let file = opts.open(path)?;
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
     let meta = file.metadata()?;
-    if !meta.file_type().is_file() {
+    if !meta.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "log path is not a regular file",
         ));
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o077 != 0 {
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
+    if meta.mode() & 0o077 != 0 {
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
     Ok(file)
 }
 
-#[cfg(unix)]
 fn same_file_identity(fmeta: &fs::Metadata, path: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    match fs::symlink_metadata(path) {
-        Ok(pmeta) => {
-            !pmeta.file_type().is_symlink()
-                && pmeta.dev() == fmeta.dev()
-                && pmeta.ino() == fmeta.ino()
-        }
-        Err(_) => false,
-    }
-}
-
-#[cfg(not(unix))]
-fn same_file_identity(_fmeta: &fs::Metadata, path: &Path) -> bool {
-    path.exists()
+    fs::symlink_metadata(path).is_ok_and(|pmeta| {
+        !pmeta.is_symlink() && pmeta.dev() == fmeta.dev() && pmeta.ino() == fmeta.ino()
+    })
 }
 
 fn encode_event_line(mut event: LogEvent) -> std::io::Result<String> {
@@ -526,12 +498,8 @@ mod tests {
         let parsed: LogEvent = serde_json::from_str(first_line).unwrap();
         assert!(parsed.detail.as_deref().unwrap().ends_with("..."));
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(dir.join(LOG_FILE)).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600);
-        }
+        let mode = fs::metadata(dir.join(LOG_FILE)).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o600);
 
         let summary = summarize(&dir, &["wiki".into(), "notes".into()]);
         assert_eq!(summary.counts_24h.index_refresh_error, 1);
@@ -788,21 +756,17 @@ mod tests {
         let _ = fs::remove_file(&log_path);
         let victim = dir.join("victim.txt");
         fs::write(&victim, "untouched").unwrap();
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&victim, &log_path).unwrap();
-            record(&dir, LogEvent::new("warn", "slow_search").with_collection("wiki"));
-            assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
-            let _ = fs::remove_file(&log_path);
+        std::os::unix::fs::symlink(&victim, &log_path).unwrap();
+        record(&dir, LogEvent::new("warn", "slow_search").with_collection("wiki"));
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
+        let _ = fs::remove_file(&log_path);
 
-            // Pre-existing 0644 file is tightened to 0600 on append.
-            use std::os::unix::fs::PermissionsExt;
-            fs::write(&log_path, "").unwrap();
-            fs::set_permissions(&log_path, fs::Permissions::from_mode(0o644)).unwrap();
-            record(&dir, LogEvent::new("warn", "slow_search").with_collection("wiki"));
-            let mode = fs::metadata(&log_path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600);
-        }
+        // Pre-existing 0644 file is tightened to 0600 on append.
+        fs::write(&log_path, "").unwrap();
+        fs::set_permissions(&log_path, fs::Permissions::from_mode(0o644)).unwrap();
+        record(&dir, LogEvent::new("warn", "slow_search").with_collection("wiki"));
+        let mode = fs::metadata(&log_path).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o600);
         let _ = fs::remove_dir_all(&dir);
     }
 

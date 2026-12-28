@@ -4,10 +4,12 @@ All notable changes to `keen` are documented here, ordered from newest to oldest
 
 Future work · [Keen roadmap](README.md#keen-roadmap) · [Evaluation criteria](docs/ARCHITECTURE.md#upgrade-and-retirement-criteria)
 
-## [v0.8.0](https://github.com/bsbofmusic/keen/releases/tag/v0.8.0) (2026-12-28)
+## [v0.8.1](https://github.com/bsbofmusic/keen/releases/tag/v0.8.1) (2026-12-28)
 
-**Breaking change.** Keen now opens only complete Turso collections in the current KEE2 format. If you have a current 0.7.x index, replace the executable and restart `keen mcp`. You can keep your vectors and configuration. If the format check fails, preserve the old directory and [rebuild from Markdown](docs/ARCHITECTURE.md#rebuild-from-markdown) in a new one. Generating new embeddings can incur charges.
+**Breaking change.** Keen now runs on Linux x86-64 and ARM64 and opens only complete Turso collections in the current KEE2 format. If you have a current 0.7.x Turso index, replace the executable and restart `keen mcp`. You can keep your vectors and configuration. If the format check fails, preserve the old directory and [rebuild from Markdown](https://github.com/bsbofmusic/keen/blob/v0.8.1/docs/ARCHITECTURE.md#rebuild-from-markdown) in a new one. Generating new embeddings can incur charges.
 
+- Both Linux archives contain static musl executables. Each runs an offline indexing and search check on its native architecture before publication. The shell installer covers both architectures. The [v0.8.0 source tag](https://github.com/bsbofmusic/keen/tree/v0.8.0) has no binary release.
+- Remove `--json` from scripts. CLI commands already return JSON.
 - Removed the sqlite-vec extension, legacy reader, migration command, old tokenizer and link upgrades, and the custom Linux build step.
 - Switched to the published [Turso core](https://crates.io/crates/turso_core/0.9.0-pre.10) and SQLite dialect at `0.9.0-pre.10`. Reused chunks copy the original Turso BLOB. A bad projection no longer discards valid embeddings from the same request.
 - Removed the 8,192-dimension ceiling. The model width and the 32 MiB embedding response budget still apply. Reduce batch size for wide models.

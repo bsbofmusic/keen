@@ -395,9 +395,9 @@ fn open_sync_lock(db_path: &Path) -> Result<File> {
 /// another writer held the lock so callers can discard stale path checks.
 fn lock_blocking(db_path: &Path) -> Result<(File, bool)> {
     let file = open_sync_lock(db_path)?;
-    let waited = match crate::autosync::try_lock(&file) {
+    let waited = match file.try_lock() {
         Ok(()) => Ok(false),
-        Err(TryLockError::WouldBlock) => crate::autosync::lock(&file).map(|()| true),
+        Err(TryLockError::WouldBlock) => file.lock().map(|()| true),
         Err(TryLockError::Error(e)) => Err(e),
     }.with_context(|| format!("acquire index lock {}", crate::autosync::sync_lock_path(db_path).display()))?;
     Ok((file, waited))
@@ -418,7 +418,7 @@ fn lock_background(db_path: &Path) -> Result<Option<File>> {
     let path = crate::autosync::sync_lock_path(db_path);
     for _ in 0..HANDOFF_TRIES {
         let file = open_sync_lock(db_path)?;
-        match crate::autosync::try_lock(&file) {
+        match file.try_lock() {
             Ok(()) => return Ok(Some(file)),
             Err(TryLockError::WouldBlock) => {
                 // Only `running:` proves another refresh owns the collection.
@@ -3446,7 +3446,7 @@ mod background_refresh_tests {
             .write(true)
             .open(sync_lock_path(&db))
             .unwrap();
-        crate::autosync::try_lock(&holder).unwrap();
+        holder.try_lock().unwrap();
         let before = stamp(&db);
         let report = index_collection(&plan, IndexMode::Background).unwrap();
         assert!(report.skipped, "{report:?}");

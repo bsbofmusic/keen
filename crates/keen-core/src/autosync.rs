@@ -15,7 +15,7 @@
 //!    Every time difference self-heals a future timestamp (`ts > now` counts as
 //!    expired).
 //! 3. **One merged child.** Every eligible collection goes to a single
-//!    `keen index --background --collections a,b,c`, detached with platform APIs and
+//!    `keen index --background --collections a,b,c`, detached with `setsid` and
 //!    disconnected stdio, so the MCP JSON-RPC channel and the caller's stdout stay
 //!    untouched and the query never waits for indexing.
 //!
@@ -30,12 +30,10 @@ use crate::switches::Switches;
 use anyhow::{Context, Result};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-#[cfg(windows)]
-use std::os::windows::io::OwnedHandle;
-use std::process::Command;
-#[cfg(not(windows))]
-use std::process::{Child as RefreshChild, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -55,16 +53,15 @@ pub fn lock_path(index_dir: &Path, collection: &str) -> PathBuf {
     sync_lock_path(&index_dir.join("collections").join(format!("{collection}.sqlite")))
 }
 
-/// On Unix, refuse symlinks at the sidecar path before writing a stamp.
+/// Refuse symlinks at the sidecar path before writing a stamp.
 pub(crate) fn open_lock_file(path: &Path, create: bool) -> std::io::Result<File> {
-    let mut opts = OpenOptions::new();
-    opts.read(true).write(true).create(create).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    opts.open(path)
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(create)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
 }
 
 /// One line of `<collection>.sqlite.sync`.
@@ -139,57 +136,6 @@ fn read_stamp(file: &mut File) -> Option<SyncStamp> {
     parse_stamp(&text)
 }
 
-#[cfg(not(windows))]
-pub(crate) fn lock(file: &File) -> std::io::Result<()> {
-    file.lock()
-}
-
-#[cfg(windows)]
-pub(crate) fn lock(file: &File) -> std::io::Result<()> {
-    lock_windows(file, 0)
-}
-
-pub(crate) fn try_lock(file: &File) -> Result<(), TryLockError> {
-    #[cfg(not(windows))]
-    {
-        file.try_lock()
-    }
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
-        use windows_sys::Win32::Storage::FileSystem::LOCKFILE_FAIL_IMMEDIATELY;
-
-        lock_windows(file, LOCKFILE_FAIL_IMMEDIATELY).map_err(|err| {
-            if err.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32) {
-                TryLockError::WouldBlock
-            } else {
-                TryLockError::Error(err)
-            }
-        })
-    }
-}
-
-#[cfg(windows)]
-fn lock_windows(file: &File, flags: u32) -> std::io::Result<()> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{LockFileEx, LOCKFILE_EXCLUSIVE_LOCK};
-    use windows_sys::Win32::System::IO::OVERLAPPED;
-
-    // Windows byte locks are mandatory. Lock at 4 GiB so even a buffered
-    // read of the short stamp cannot overlap the locked byte.
-    let mut offset = OVERLAPPED::default();
-    offset.Anonymous.Anonymous.OffsetHigh = 1;
-    // SAFETY: the handle is valid for this call and was opened synchronously.
-    // Closing the file releases the lock.
-    let ok = unsafe {
-        LockFileEx(file.as_raw_handle(), flags | LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &mut offset)
-    };
-    if ok == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
-
 /// The stamp as it is on disk right now, without taking the lock. Only good
 /// enough to tell a hand-off window from a real refresh in progress.
 pub(crate) fn stamp_on_disk(path: &Path) -> Option<SyncStamp> {
@@ -206,7 +152,6 @@ fn bg_spawn_disabled() -> bool {
     spawn_disabled_by_env(std::env::var("KEEN_NO_BG_SPAWN").ok().as_deref())
 }
 
-#[cfg(unix)]
 fn pid_alive(pid: u32) -> bool {
     if pid == 0 || pid > i32::MAX as u32 {
         return false;
@@ -216,31 +161,6 @@ fn pid_alive(pid: u32) -> bool {
     // (ESRCH). It touches no memory owned by this process.
     let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
     rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
-#[cfg(windows)]
-fn pid_alive(pid: u32) -> bool {
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, WAIT_TIMEOUT};
-    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
-
-    if pid == 0 {
-        return false;
-    }
-    // SAFETY: only request wait access and close the handle after the probe.
-    unsafe {
-        let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
-        if process.is_null() {
-            return std::io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED as i32);
-        }
-        let alive = WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
-        CloseHandle(process);
-        alive
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-fn pid_alive(_pid: u32) -> bool {
-    false
 }
 
 fn in_cooldown(ts_ms: u128, now_ms: u128, cooldown_ms: u128) -> bool {
@@ -272,21 +192,8 @@ fn spawning_is_live(stamp: Option<&SyncStamp>, now_ms: u128) -> bool {
 
 /// A detached refresh this process launched and has not reaped yet.
 struct TrackedChild {
-    child: RefreshChild,
+    child: Child,
     collections: Vec<String>,
-}
-
-#[cfg(windows)]
-struct RefreshChild {
-    pid: u32,
-    handle: OwnedHandle,
-}
-
-#[cfg(windows)]
-impl RefreshChild {
-    fn id(&self) -> u32 {
-        self.pid
-    }
 }
 
 static TRACKED: Mutex<Vec<TrackedChild>> = Mutex::new(Vec::new());
@@ -304,26 +211,12 @@ fn reap_tracked() {
 /// Whether a tracked child is still running. `ECHILD` means someone else
 /// already reaped it, which is as finished as it gets; any other error is
 /// transient, so the entry is kept and retried instead of leaking a zombie.
-#[cfg(not(windows))]
-fn child_still_running(child: &mut RefreshChild) -> bool {
+fn child_still_running(child: &mut Child) -> bool {
     match child.try_wait() {
         Ok(None) => true,
         Ok(Some(_)) => false,
-        #[cfg(unix)]
         Err(e) => e.raw_os_error() != Some(libc::ECHILD),
-        #[cfg(not(unix))]
-        Err(_) => true,
     }
-}
-
-#[cfg(windows)]
-fn child_still_running(child: &mut RefreshChild) -> bool {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
-    use windows_sys::Win32::System::Threading::WaitForSingleObject;
-
-    // SAFETY: the owned process handle is live, and a zero timeout never waits.
-    (unsafe { WaitForSingleObject(child.handle.as_raw_handle(), 0) }) != WAIT_OBJECT_0
 }
 
 /// A detached child that died before it ever took a collection's lock leaves a
@@ -338,8 +231,9 @@ pub fn mark_background_error(index_dir: &Path, name: &str) {
     // A child can fail while the parent still has the lock to publish its pid.
     // Retry across that hand-off and update only our own spawn marker.
     for attempt in 0..40 {
-        if try_lock(&file).is_ok() {
-            if matches!(read_stamp(&mut file), Some(SyncStamp::Spawning { pid, .. }) if pid == std::process::id()) {
+        if file.try_lock().is_ok() {
+            if matches!(read_stamp(&mut file), Some(SyncStamp::Spawning { pid, .. }) if pid == std::process::id())
+            {
                 let _ = write_stamp(&mut file, &stamp_backoff(now_millis(), "error"));
             }
             return;
@@ -383,9 +277,6 @@ fn decide(
     if !sw.auto_sync || bg_spawn_disabled() {
         return Decision::Silent;
     }
-    if !cfg!(any(unix, windows)) {
-        return skipped(name, "unsupported_platform");
-    }
     let Some(c) = cfg.collection(name) else {
         return Decision::Silent;
     };
@@ -402,7 +293,7 @@ fn decide(
         Ok(f) => f,
         Err(_) => return skipped(name, "lock_error"),
     };
-    match try_lock(&file) {
+    match file.try_lock() {
         Err(TryLockError::WouldBlock) => Decision::Running(running_eta(read_stamp(&mut file), now_ms)),
         Err(TryLockError::Error(_)) => skipped(name, "lock_error"),
         Ok(()) => {
@@ -555,7 +446,7 @@ fn spawn_refresh(
     index_dir: &Path,
     config_path: Option<&Path>,
     want_embed: bool,
-) -> Result<Option<RefreshChild>> {
+) -> Result<Option<Child>> {
     // A unit-test harness is not `keen`: re-executing it would fork-bomb the
     // test run. The gate itself stays fully exercised; the real child is
     // covered end to end by the `keen-cli` black-box tests.
@@ -577,119 +468,24 @@ fn spawn_refresh(
     if !want_embed {
         cmd.arg("--no-embed");
     }
-    #[cfg(not(windows))]
-    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: `pre_exec` runs in the forked child between `fork` and
-        // `exec`, where only async-signal-safe work is allowed. `setsid` is
-        // POSIX async-signal-safe; it detaches the new session and touches no
-        // parent state, failing only via `errno` returned as `io::Error`.
-        //
-        // `setpriority` is not on the POSIX async-signal-safe list; it is used
-        // here on the implementation-level ground that the glibc and musl
-        // wrappers are thin syscall stubs (no heap allocation, no locks; error
-        // paths only write static-TLS `errno`, which is safe post-`fork`).
-        // `PRIO_PROCESS` with `who = 0` addresses the forked child itself;
-        // raising nice to `+10` needs no privilege unless the parent already
-        // runs at `nice > 10` (in which case `EACCES` is harmlessly ignored by
-        // `let _ =`). It stays advisory so a refusing kernel never aborts the
-        // spawn, while keeping the background sweep from starving foreground
-        // searches of CPU.
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
-                Ok(())
-            });
-        }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: `pre_exec` runs between `fork` and `exec`. `setsid` is
+    // async-signal-safe. On Linux, glibc and musl implement `setpriority`
+    // as a syscall wrapper without allocation or locks, updating only the
+    // thread-local `errno` on failure. Lowering CPU priority is best effort
+    // because the parent may already run at a nice value above 10.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+            Ok(())
+        });
     }
-    #[cfg(not(windows))]
-    let child = cmd.spawn();
-    #[cfg(windows)]
-    let child = spawn_detached_windows(&cmd);
-    child.map(Some).context("spawn the background refresh")
-}
-
-#[cfg(windows)]
-fn spawn_detached_windows(cmd: &Command) -> std::io::Result<RefreshChild> {
-    use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
-    use std::ptr::null;
-    use windows_sys::Win32::System::Threading::{
-        CreateProcessW, BELOW_NORMAL_PRIORITY_CLASS, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS,
-        PROCESS_INFORMATION, STARTUPINFOW,
-    };
-
-    let mut exe: Vec<_> = cmd.get_program().encode_wide().collect();
-    let mut command_line = Vec::new();
-    append_windows_arg(&mut command_line, exe.iter().copied());
-    for arg in cmd.get_args() {
-        command_line.push(b' ' as u16);
-        append_windows_arg(&mut command_line, arg.encode_wide());
-    }
-    if command_line.contains(&0) {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in refresh command"));
-    }
-    exe.push(0);
-    command_line.push(0);
-
-    let startup = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, ..Default::default() };
-    let mut process = PROCESS_INFORMATION::default();
-    let flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | BELOW_NORMAL_PRIORITY_CLASS;
-    // std::process::Command inherits all inheritable Windows handles even when
-    // stdio is set to NUL. Disable inheritance so the worker cannot keep a
-    // caller's pipes open. Without STARTF_USESTDHANDLES the detached worker
-    // has no console stdio.
-    // SAFETY: both UTF-16 buffers are NUL-terminated, the command line is mutable,
-    // and the initialized structures remain valid for the duration of the call.
-    let started = unsafe {
-        CreateProcessW(
-            exe.as_ptr(),
-            command_line.as_mut_ptr(),
-            null(),
-            null(),
-            0, // bInheritHandles
-            flags,
-            null(),
-            null(),
-            &startup,
-            &mut process,
-        )
-    };
-    if started == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: CreateProcessW returned both handles to this process on success.
-    let handle = unsafe {
-        drop(OwnedHandle::from_raw_handle(process.hThread));
-        OwnedHandle::from_raw_handle(process.hProcess)
-    };
-    Ok(RefreshChild { pid: process.dwProcessId, handle })
-}
-
-#[cfg(any(windows, test))]
-fn append_windows_arg(line: &mut Vec<u16>, arg: impl IntoIterator<Item = u16>) {
-    // The CRT collapses backslash pairs before a quote. Escape literal quotes
-    // and double any trailing backslashes before the closing quote.
-    const QUOTE: u16 = b'"' as u16;
-    const BACKSLASH: u16 = b'\\' as u16;
-    line.push(QUOTE);
-    let mut backslashes = 0;
-    for ch in arg {
-        if ch == BACKSLASH {
-            backslashes += 1;
-            continue;
-        }
-        let escaped = if ch == QUOTE { 2 * backslashes + 1 } else { backslashes };
-        line.extend(std::iter::repeat_n(BACKSLASH, escaped));
-        line.push(ch);
-        backslashes = 0;
-    }
-    line.extend(std::iter::repeat_n(BACKSLASH, 2 * backslashes));
-    line.push(QUOTE);
+    cmd.spawn().map(Some).context("spawn the background refresh")
 }
 
 #[cfg(test)]
@@ -697,21 +493,6 @@ mod tests {
     use super::*;
     use crate::switches::Mode;
     use std::fs;
-
-    #[test]
-    fn windows_arguments_keep_spaces_quotes_and_trailing_backslashes() {
-        for (arg, want) in [
-            ("", "\"\""),
-            ("中文 脚本", r#""中文 脚本""#),
-            (r"C:\vault space\", r#""C:\vault space\\""#),
-            (r#"note"quote"#, r#""note\"quote""#),
-            (r#"note\"quote"#, r#""note\\\"quote""#),
-        ] {
-            let mut line = Vec::new();
-            append_windows_arg(&mut line, arg.encode_utf16());
-            assert_eq!(String::from_utf16(&line).unwrap(), want);
-        }
-    }
 
     struct Fixture {
         root: PathBuf,
@@ -839,7 +620,6 @@ mod tests {
         assert!(!lock_path(&f.index_dir, "wiki").exists());
     }
 
-    #[cfg(unix)]
     #[test]
     fn background_stamp_writers_reject_symlinked_locks() {
         let f = fixture("lock-link", true);
@@ -921,7 +701,7 @@ mod tests {
             .truncate(false)
             .open(lock_path(&f.index_dir, "wiki"))
             .unwrap();
-        try_lock(&holder).unwrap();
+        holder.try_lock().unwrap();
         write_stamp(&mut holder, &stamp_running(now_millis(), 30)).unwrap();
         assert!(matches!(decide_now(&f, &sw), Decision::Running(Some(rem)) if rem > 0 && rem <= 30));
 
@@ -949,22 +729,12 @@ mod tests {
         assert!(matches!(decide_now(&f, &sw), Decision::Request(_)));
     }
 
-    #[cfg(unix)]
     #[test]
     fn rejects_pid_values_that_do_not_name_one_process() {
         for pid in [0, i32::MAX as u32 + 1, u32::MAX] {
             assert!(!pid_alive(pid), "invalid pid {pid}");
         }
         assert!(pid_alive(std::process::id()));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn a_terminated_windows_process_is_not_live_even_with_an_open_handle() {
-        // 259 is a valid exit code as well as the Win32 STILL_ACTIVE sentinel.
-        let mut child = Command::new("cmd.exe").args(["/C", "exit", "259"]).spawn().unwrap();
-        assert_eq!(child.wait().unwrap().code(), Some(259));
-        assert!(!pid_alive(child.id()));
     }
 
     #[test]
@@ -991,7 +761,7 @@ mod tests {
         let p = lock_path(&f.index_dir, "wiki");
         write(&f, &stamp_spawning(now_millis(), std::process::id()));
         let holder = OpenOptions::new().read(true).write(true).open(&p).unwrap();
-        try_lock(&holder).unwrap();
+        holder.try_lock().unwrap();
         let releaser = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(30));
             drop(holder);
