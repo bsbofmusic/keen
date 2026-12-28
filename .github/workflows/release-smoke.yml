@@ -48,7 +48,7 @@ jobs:
           pattern: artifacts-build-local-*
           path: global
           merge-multiple: true
-      - name: Verify five package checksums and both installers before publishing
+      - name: Verify both Linux packages and the shell installer
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -61,6 +61,3 @@ jobs:
             sleep 10
           done
           exit 1
-      - name: Check PowerShell syntax without executing the installer
-        shell: pwsh
-        run: '[void][scriptblock]::Create((Get-Content -Raw global/keen-cli-installer.ps1))'

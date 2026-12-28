@@ -52,7 +52,7 @@ fn search_slot(dir: &std::path::Path) -> (Option<std::fs::File>, std::sync::Mute
                 Err(std::sync::TryLockError::WouldBlock) => { busy |= file.is_ok(); continue; }
             };
             if let Ok(file) = file {
-                match crate::autosync::try_lock(&file) {
+                match file.try_lock() {
                     Ok(()) => return (Some(file), guard),
                     Err(std::fs::TryLockError::WouldBlock) => { busy = true; continue; }
                     Err(std::fs::TryLockError::Error(_)) => {}
@@ -1973,7 +1973,7 @@ impl<'a> Engine<'a> {
     fn refresh_owns(&self, collection: &str) -> bool {
         let path = crate::autosync::lock_path(&self.index_dir, collection);
         match std::fs::OpenOptions::new().read(true).write(true).open(path) {
-            Ok(file) => crate::autosync::try_lock(&file).is_err(),
+            Ok(file) => file.try_lock().is_err(),
             Err(err) => err.kind() != std::io::ErrorKind::NotFound,
         }
     }
@@ -2438,7 +2438,7 @@ mod tests {
         let engine = Engine::new(&cfg, idx.clone());
         let mut held: Vec<_> = (0..4).map(|i| {
             let file = crate::autosync::open_lock_file(&idx.join(format!(".search-{i}.lock")), true).unwrap();
-            crate::autosync::try_lock(&file).unwrap();
+            file.try_lock().unwrap();
             file
         }).collect();
         std::thread::scope(|s| {
@@ -2456,7 +2456,7 @@ mod tests {
             let answer = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
             assert!(!answer.hits.is_empty());
             let slot = crate::autosync::open_lock_file(&idx.join(".search-2.lock"), false).unwrap();
-            crate::autosync::try_lock(&slot).unwrap();
+            slot.try_lock().unwrap();
         });
     }
 
@@ -4242,7 +4242,7 @@ groups = [["K8s", "Kubernetes"]]"#,
         let orphan = e.db_path("wiki");
         let lock = crate::autosync::sync_lock_path(&orphan);
         let holder = fs::OpenOptions::new().read(true).write(true).open(&lock).unwrap();
-        crate::autosync::try_lock(&holder).unwrap();
+        holder.try_lock().unwrap();
         assert!(e.prune_orphans().unwrap().is_empty());
         let original = lock.metadata().unwrap().permissions();
         let mut readonly = original.clone();

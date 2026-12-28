@@ -142,16 +142,12 @@ struct PruneArgs {
 #[derive(Args, Debug)]
 #[command(args_override_self = true, allow_negative_numbers = true)]
 struct Common {
-    /// Config file [default: $KEEN_CONFIG or the platform's Keen config directory]
+    /// Config file [default: $KEEN_CONFIG or ~/.config/keen/config.toml]
     #[arg(long, value_name = "PATH", value_parser = OsStringValueParser::new().map(PathBuf::from))]
     config: Option<PathBuf>,
-    /// Index directory [default: $KEEN_INDEX_DIR or the platform's Keen index directory]
+    /// Index directory [default: $KEEN_INDEX_DIR or ~/.local/state/keen]
     #[arg(long, value_name = "DIR", value_parser = OsStringValueParser::new().map(PathBuf::from))]
     index_dir: Option<PathBuf>,
-    /// Accepted for compatibility; output is always JSON
-    #[arg(long)]
-    #[allow(dead_code)]
-    json: bool,
 }
 
 #[derive(Args, Debug)]
@@ -1387,11 +1383,6 @@ mod arg_tests {
         assert!(search(&["--query", "x", "--explain"]).explain);
         assert!(!search(&["--query", "x"]).explain);
         assert!(parse(&["search", "--query", "x", "--explain=true"]).is_err());
-        // `--json` is accepted on every verb except mcp, and does nothing.
-        for verb in ["status", "doctor"] {
-            assert!(parse(&[verb, "--json"]).is_ok(), "{verb}");
-        }
-        assert!(parse(&["search", "--query", "x", "--json"]).is_ok());
     }
 
     #[test]
@@ -1496,9 +1487,9 @@ mod arg_tests {
     #[test]
     fn usage_errors_render_as_one_plain_line() {
         let one = one_line(
-            "error: unexpected argument '--bogus' found\n\n  tip: a similar argument exists: '--json'\n\nUsage: keen status [OPTIONS]\n\nFor more information, try '--help'.\n",
+            "error: unexpected argument '--conf' found\n\n  tip: a similar argument exists: '--config'\n\nUsage: keen status [OPTIONS]\n\nFor more information, try '--help'.\n",
         );
-        assert_eq!(one, "unexpected argument '--bogus' found tip: a similar argument exists: '--json'");
+        assert_eq!(one, "unexpected argument '--conf' found tip: a similar argument exists: '--config'");
         let one = one_line("error: the following required arguments were not provided:\n  --query <TEXT>\n\nUsage: keen search --query <TEXT>\n\nFor more information, try '--help'.\n");
         assert_eq!(one, "the following required arguments were not provided: --query <TEXT>");
     }
@@ -1760,7 +1751,6 @@ mod offline_tests {
             common: Common {
                 config: Some(cfg_path.clone()),
                 index_dir: Some(root.join("index")),
-                json: false,
             },
         })
         .unwrap_err();

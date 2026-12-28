@@ -9,34 +9,26 @@ asset_stem=$(basename -- "$asset_prefix")
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
-case "$target" in
-  *-windows-*) archive="$asset_stem.zip" ;;
-  *) archive="$asset_stem.tar.xz" ;;
-esac
+test "$target" = "$(uname -m)-unknown-linux-musl"
+grep -Fxq "ARG KEEN_VERSION=v$version" "$(dirname -- "$0")/../Dockerfile"
+archive="$asset_stem.tar.xz"
 (
   cd "$asset_dir"
-  if command -v sha256sum >/dev/null; then
-    sha256sum -c "$archive.sha256"
-  else
-    shasum -a 256 -c "$archive.sha256"
+  # dist adds a blank line. Match the digest and filename without trailing newlines.
+  actual=$(sha256sum -b "$archive")
+  if [[ $actual != "$(<"$archive.sha256")" ]]; then
+    echo "Checksum mismatch for $archive" >&2
+    exit 1
   fi
 )
 
-if [[ $archive == *.zip ]]; then
-  python -m zipfile -e "$asset_dir/$archive" "$work"
-  keen="$work/keen.exe"
-else
-  tar -xJf "$asset_dir/$archive" -C "$work"
-  keen="$work/$asset_stem/keen"
-fi
-
-if [[ $target == *-linux-musl ]]; then
-  headers=$(LC_ALL=C readelf -lW "$keen")
-  dynamic=$(LC_ALL=C readelf -dW "$keen")
-  if [[ $headers =~ [[:space:]]INTERP[[:space:]] || $dynamic == *'(NEEDED)'* ]]; then
-    echo "Expected a static musl ELF with no PT_INTERP or DT_NEEDED" >&2
-    exit 1
-  fi
+tar -xJf "$asset_dir/$archive" -C "$work"
+keen="$work/$asset_stem/keen"
+headers=$(LC_ALL=C readelf -lW "$keen")
+dynamic=$(LC_ALL=C readelf -dW "$keen")
+if [[ $headers =~ [[:space:]]INTERP[[:space:]] || $dynamic == *'(NEEDED)'* ]]; then
+  echo "Expected a static musl ELF with no PT_INTERP or DT_NEEDED" >&2
+  exit 1
 fi
 
 cd "$work"

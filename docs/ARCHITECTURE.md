@@ -2,7 +2,7 @@
 
 `keen` reads Markdown and keeps one local SQLite index per collection. The CLI and five read-only MCP tools share the Rust search engine. SQLite FTS5 provides offline weighted BM25. Embedded Turso stores vectors and computes cosine distances. Storage needs no cloud account or service. Embedding and reranking providers are optional.
 
-## Upgrading to 0.8.0
+## Upgrading to 0.8
 
 Keen 0.8 supports only Turso indexes (schema 2). In 0.7.x, check `collections[].vector_backend` in `keen status`. After replacing the executable, run `keen doctor`. Complete 0.7.x Turso indexes and their vectors work unchanged. Keep the same index directory, embedding settings and chunking strategy, then restart `keen mcp`.
 
@@ -23,7 +23,7 @@ For a collection with embeddings enabled, run `keen index --collection notes` to
 
 ## Install
 
-The [Quick Start](../README.md#quick-start-3-steps) covers the shell and PowerShell installers. Linux builds use static musl on x86-64 and ARM64. macOS supports Intel and Apple Silicon. Windows uses x86-64 MSVC.
+The [Quick Start](../README.md#quick-start-3-steps) covers the shell installer. Both Linux builds use static musl. Each release runs indexing and search on native x86-64 and ARM64 runners.
 
 Building from source requires Rust 1.91 or later and a C toolchain for bundled SQLite.
 
@@ -36,16 +36,16 @@ cargo build --release --locked --target x86_64-unknown-linux-musl
 
 ## Config
 
-| Location | Linux and macOS | Windows | Override |
-|---|---|---|---|
-| Config | `~/.config/keen/config.toml` | `%APPDATA%\keen\config.toml` | `--config` or `KEEN_CONFIG` |
-| Index directory | `~/.local/state/keen` | `%LOCALAPPDATA%\keen` | `--index-dir` or `KEEN_INDEX_DIR` |
+| Location | Linux default | Override |
+|---|---|---|
+| Config | `~/.config/keen/config.toml` | `--config` or `KEEN_CONFIG` |
+| Index directory | `~/.local/state/keen` | `--index-dir` or `KEEN_INDEX_DIR` |
 
 `keen init --path ~/notes` creates an offline config (`kind = "none"`, `embed = false`) and builds the keyword index. To start a new hybrid collection, supply `--base-url`, `--model`, `--dims` and, if needed, `--api-key-file` at initialization. `init` still skips embedding. Run `keen index` to fill the vectors. Repeating `init` for the same collection accepts a provider URL with or without trailing slashes. A different endpoint, model, dimension or key file still prevents config reuse.
 
 `init --force` requires a fresh index. When switching `--index-dir`, also switch `--config` or keep passing the paths shown in `next` (POSIX quoting). The config does not store the index directory.
 
-Here is a hybrid example. Omit `[reranker]` and its subtable to run without a reranker. Use a separate key file for each service. On Unix, group or other permissions on a key file are rejected. Use mode `0600`. Omit the key for local services that need no authentication.
+Here is a hybrid example. Omit `[reranker]` and its subtable to run without a reranker. Use a separate key file for each service. Keen rejects key files with group or other permissions. Use mode `0600`. Omit the key for local services that need no authentication.
 
 ```toml
 [provider]
@@ -337,7 +337,7 @@ A targeted pass considers only the requested paths for embedding. `--no-embed` k
 
 `[index].embed_limit` defaults to `0` (unlimited). A positive limit in the config or `--embed-limit N` applies **per collection**. Before sending the first batch, keen checks how many chunks in scope lack vectors. If more than N are waiting, it skips embedding for that collection. Two collections with N each can send 2N chunks in one run. `--embed-all` overrides the cap. Check `embed_skipped` and `pending_chunks`. Keen reuses identical vectors within a run and stops scheduling batches after three consecutive embedding failures.
 
-Once the answer is ready, search closes collection readers before checking each built collection’s `.sqlite.sync` stamp and non-blocking lock. The default cooldown is 60 seconds. One detached `keen index --background` process handles eligible collections with null stdio, a separate session and best-effort `nice +10` on Unix, or no console window on Windows. An explicit lexical search passes `--no-embed` to the child. `auto_sync = false` or `KEEN_NO_BG_SPAWN=1` prevents spawning.
+Once the answer is ready, search closes collection readers before checking each built collection’s `.sqlite.sync` stamp and non-blocking lock. The default cooldown is 60 seconds. One detached `keen index --background` process handles eligible collections with null stdio, a separate session and best-effort `nice +10`. An explicit lexical search passes `--no-embed` to the child. `auto_sync = false` or `KEEN_NO_BG_SPAWN=1` prevents spawning.
 
 The stamp records a clean timestamp, `spawning`, `running` or `backoff`. A live lock prevents a duplicate refresh. `notes` reports `index_refresh:<collection>:requested`, `:running` or `:skipped:<reason>`. Results reflect the index available to the foreground request. `keen prune` previews recognized orphan indexes and a disabled query cache. `--apply` removes eligible groups while skipping locked collections. Files of uncertain ownership, including sidecars without their primary database, stay in place. Keep backups outside the index directory because a copy of a Keen index can still carry the Keen identifier.
 

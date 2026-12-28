@@ -6,18 +6,12 @@ cargo-dist-version = "0.34.0"
 ci = ["github"]
 packages = ["keen-cli"]
 hosting = ["github"]
-installers = ["shell", "powershell"]
+installers = ["shell"]
 install-path = "~/.local/bin"
 checksum = "sha256"
 auto-includes = false
 include = ["LICENSE", "README.md", "CHANGELOG.md"]
-targets = [
-    "x86_64-unknown-linux-musl",
-    "aarch64-unknown-linux-musl",
-    "x86_64-apple-darwin",
-    "aarch64-apple-darwin",
-    "x86_64-pc-windows-msvc",
-]
+targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]
 pr-run-mode = "upload"
 global-artifacts-jobs = ["./release-smoke"]
 github-custom-job-permissions = { release-smoke = { actions = "read", contents = "read" } }

@@ -23,7 +23,7 @@
 
 只要是存放 `.md` 文件的目录就能搜，比如 Obsidian 笔记库、项目文档或导出的聊天记录。**默认离线**，不用密钥就能搜关键词、短语和 YAML 属性。按意思搜需要接入兼容 OpenAI 的嵌入服务，还可以选配兼容 Cohere 的重排服务。
 
-## 升级到 Keen 0.8.0
+## 升级到 Keen 0.8
 
 Keen 0.8 只支持 Turso 索引（schema 2）。如果在用 0.7.x，升级前先运行 `keen status`，查看每个集合的 `vector_backend`。更新程序后运行 `keen doctor` 检查索引。
 
@@ -63,18 +63,10 @@ Keen 用内嵌的 Turso 在本地存向量。向量数据页、FTS5 全文索引
 
 ### 1. 安装
 
-可用平台、安装脚本和 SHA-256 校验文件以[最新发布页](https://github.com/bsbofmusic/keen/releases/latest)为准。
-
-**macOS / Linux**
+Keen 运行在 **Linux x86-64 和 ARM64** 上。[最新发布页](https://github.com/bsbofmusic/keen/releases/latest)提供两个架构的静态 musl 包、Shell 安装脚本和 SHA-256 校验文件。
 
 ```bash
 curl --proto '=https' --tlsv1.2 -fsSL https://github.com/bsbofmusic/keen/releases/latest/download/keen-cli-installer.sh | sh
-```
-
-**Windows（x86-64 PowerShell）**
-
-```powershell
-irm https://github.com/bsbofmusic/keen/releases/latest/download/keen-cli-installer.ps1 | iex
 ```
 
 从源码安装需要 Rust（1.91 起）和 C 工具链。在仓库根目录运行 `cargo install --locked --path crates/keen-cli`。
@@ -137,9 +129,9 @@ DSH 通过 MCP 直连 Keen。若用的是单独建的索引，升级前先在连
 
 ## 配置
 
-Linux 和 macOS 默认使用 `~/.config/keen/config.toml` 与 `~/.local/state/keen`，Windows 使用 `%APPDATA%\keen\config.toml` 与 `%LOCALAPPDATA%\keen`。可用 `KEEN_CONFIG` 和 `KEEN_INDEX_DIR` 覆盖。
+Keen 默认读取 `~/.config/keen/config.toml`，索引放在 `~/.local/state/keen`。可用 `KEEN_CONFIG` 和 `KEEN_INDEX_DIR` 覆盖。
 
-离线使用时，保持 `[provider]` 下的 `kind = "none"`，省略 `[reranker]`。混合检索可参考下面的配置。只需要嵌入时，省略 `[reranker]` 即可。Unix 上请将密钥文件权限设为 `0600`。
+离线使用时，保持 `[provider]` 下的 `kind = "none"`，省略 `[reranker]`。混合检索可参考下面的配置。只需要嵌入时，省略 `[reranker]` 即可。请将密钥文件权限设为 `0600`。
 
 ```toml
 [provider]

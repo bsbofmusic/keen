@@ -23,7 +23,7 @@ Say you remember “money I can’t get back” but your note says “sunk costs
 
 Point `keen` at a folder of `.md` files such as Obsidian notes, project docs or exported chats. **Keyword, phrase and YAML metadata searches work offline** without an API key. To search by meaning, connect an OpenAI-compatible embedding service. You can also add a Cohere-compatible reranker.
 
-## Upgrading to Keen 0.8.0
+## Upgrading to Keen 0.8
 
 Keen 0.8 supports only Turso indexes (schema 2). On 0.7.x, check each collection’s `vector_backend` in `keen status` before upgrading. Run `keen doctor` after updating the executable.
 
@@ -63,18 +63,10 @@ Keen stores vectors locally in embedded Turso. The vector pages, FTS5 keyword in
 
 ### 1. Install
 
-Check the [latest release](https://github.com/bsbofmusic/keen/releases/latest) for available platforms, installers and SHA-256 checksums.
-
-**macOS / Linux**
+Keen runs on **Linux x86-64 and ARM64**. The [latest release](https://github.com/bsbofmusic/keen/releases/latest) includes both static musl archives, the shell installer and SHA-256 checksums.
 
 ```bash
 curl --proto '=https' --tlsv1.2 -fsSL https://github.com/bsbofmusic/keen/releases/latest/download/keen-cli-installer.sh | sh
-```
-
-**Windows (x86-64 PowerShell)**
-
-```powershell
-irm https://github.com/bsbofmusic/keen/releases/latest/download/keen-cli-installer.ps1 | iex
 ```
 
 To build from source, run `cargo install --locked --path crates/keen-cli` from the repository root with Rust 1.91 or later and a C toolchain.
@@ -137,9 +129,9 @@ DSH connects directly to Keen over MCP. For a private index, check the configura
 
 ## Configuration
 
-Linux and macOS use `~/.config/keen/config.toml` and `~/.local/state/keen`. Windows uses `%APPDATA%\keen\config.toml` and `%LOCALAPPDATA%\keen`. Override them with `KEEN_CONFIG` and `KEEN_INDEX_DIR`.
+Keen reads `~/.config/keen/config.toml` and stores indexes in `~/.local/state/keen`. Override them with `KEEN_CONFIG` and `KEEN_INDEX_DIR`.
 
-For offline use, keep `[provider]` at `kind = "none"` and omit `[reranker]`. For hybrid search, adapt the example below. Omit `[reranker]` if you only want embeddings. On Unix, set key file permissions to `0600`.
+For offline use, keep `[provider]` at `kind = "none"` and omit `[reranker]`. For hybrid search, adapt the example below. Omit `[reranker]` if you only want embeddings. Set key file permissions to `0600`.
 
 ```toml
 [provider]

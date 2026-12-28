@@ -565,9 +565,8 @@ impl Default for Collection {
 impl Collection {
     /// Normalize a vault-relative directory prefix for [`Collection::dir_descriptions`].
     ///
-    /// Accepts Windows separators and stray leading/trailing slashes so a
-    /// hand-written config can spell `policy\` or `/policy/` and mean the same
-    /// directory. Everything else is a hard error: an empty prefix, an empty
+    /// Config keys accept both `/` and `\` as separators. Backslashes in
+    /// actual filenames stay literal. An empty prefix, an empty
     /// segment (`a//b`), or a `.`/`..` segment would either never match or match
     /// outside the collection root, and a display description that silently
     /// applies to nothing is worse than a loud config error.
@@ -603,18 +602,7 @@ impl Collection {
     /// sitting directly in a directory whose name equals the prefix
     /// (`api` next to `api/`) is not "inside" it and does not match.
     pub fn describe_path(&self, rel_path: &str) -> Option<(Option<String>, &str)> {
-        #[cfg(windows)]
-        let unified = rel_path.replace('\\', "/");
-        #[cfg(windows)]
-        let mut rel = unified.as_str();
-        #[cfg(not(windows))]
-        let mut rel = rel_path;
-        if let Some(rest) = rel.strip_prefix("./") {
-            rel = rest;
-        }
-        if let Some(rest) = rel.strip_prefix('/') {
-            rel = rest;
-        }
+        let rel = rel_path.strip_prefix("./").unwrap_or(rel_path);
         let path_segs: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
 
         let mut best: Option<(usize, String, &str)> = None;
@@ -800,7 +788,6 @@ impl Config {
     pub fn valid_collection_name(name: &str) -> bool {
         !name.is_empty() && name != "all" && !name.contains(['/', '\\', ','])
             && !name.chars().any(char::is_whitespace)
-            && !(cfg!(windows) && name.contains(':'))
     }
 
     pub fn collection(&self, name: &str) -> Option<&Collection> {
@@ -853,77 +840,40 @@ impl Config {
 }
 
 pub fn expand_home(s: &str) -> String {
-    #[cfg(windows)]
-    if s != "~" && !s.starts_with("~/") && !s.starts_with(r"~\") {
-        return s.to_string();
-    }
-    let home = std::env::var("HOME").ok();
-    #[cfg(windows)]
-    let home = home.filter(|h| !h.trim().is_empty()).or_else(|| {
-        dirs::home_dir().and_then(|p| p.into_os_string().into_string().ok())
-    });
-    expand_home_with(s, home.as_deref())
+    expand_home_with(s, std::env::var("HOME").ok().as_deref())
 }
 
 fn expand_home_with(s: &str, home: Option<&str>) -> String {
-    let home = home.filter(|h| !h.trim().is_empty());
-    #[cfg(windows)]
-    if let (Some(h), Some(rest)) = (home, s.strip_prefix(r"~\")) {
-        return format!("{}\\{rest}", h.trim_end_matches(['/', '\\']));
-    }
+    let Some(home) = home.filter(|h| !h.trim().is_empty()) else {
+        return s.to_owned();
+    };
     if s == "~" {
-        if let Some(h) = home {
-            return h.to_string();
-        }
-    } else if let Some(rest) = s.strip_prefix("~/") {
-        if let Some(h) = home {
-            #[cfg(windows)]
-            let trimmed = h.trim_end_matches(['/', '\\']);
-            #[cfg(not(windows))]
-            let trimmed = h.trim_end_matches('/');
-            return if trimmed.is_empty() {
-                format!("/{rest}")
-            } else {
-                format!("{trimmed}/{rest}")
-            };
-        }
+        return home.to_owned();
     }
-    s.to_string()
+    if let Some(rest) = s.strip_prefix("~/") {
+        return format!("{}/{rest}", home.trim_end_matches('/'));
+    }
+    s.to_owned()
 }
 
 pub fn default_config_path() -> PathBuf {
-    if let Ok(p) = std::env::var("KEEN_CONFIG") {
-        if !p.trim().is_empty() {
-            return PathBuf::from(p);
-        }
-    }
-    #[cfg(windows)]
-    let root = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
-    #[cfg(not(windows))]
-    let root = posix_home().join(".config");
-    root.join("keen").join("config.toml")
+    env_path("KEEN_CONFIG").unwrap_or_else(|| home_dir().join(".config/keen/config.toml"))
 }
 
 pub fn default_index_dir() -> PathBuf {
-    if let Ok(p) = std::env::var("KEEN_INDEX_DIR") {
-        if !p.trim().is_empty() {
-            return PathBuf::from(p);
-        }
-    }
-    #[cfg(windows)]
-    let root = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
-    #[cfg(not(windows))]
-    let root = posix_home().join(".local/state");
-    root.join("keen")
+    env_path("KEEN_INDEX_DIR").unwrap_or_else(|| home_dir().join(".local/state/keen"))
 }
 
-#[cfg(not(windows))]
-fn posix_home() -> PathBuf {
-    // Blank or unset HOME keeps these defaults relative to the caller.
-    std::env::var("HOME")
+fn env_path(name: &str) -> Option<PathBuf> {
+    std::env::var(name)
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .map_or_else(|| PathBuf::from("."), PathBuf::from)
+        .map(PathBuf::from)
+}
+
+fn home_dir() -> PathBuf {
+    // Blank or unset HOME keeps these defaults relative to the caller.
+    env_path("HOME").unwrap_or_else(|| PathBuf::from("."))
 }
 
 #[cfg(test)]
@@ -1244,21 +1194,11 @@ mrl_dimensions = 512
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn literal_backslashes_do_not_select_a_directory_description() {
         assert_eq!(
             described_collection().describe_path(r"api\note.md"),
             Some((None, "Personal knowledge base"))
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_paths_match_slash_separated_descriptions() {
-        assert_eq!(
-            described_collection().describe_path(r"policy\2026\a.md"),
-            Some((Some("policy/2026".into()), "This year's decision log"))
         );
     }
 
@@ -1438,40 +1378,9 @@ quantization = "int8"
             assert_eq!(expand_home_with("~/notes", blank), "~/notes");
         }
         // Non-self tilde prefixes and plain paths stay untouched.
+        assert_eq!(expand_home_with(r"~\notes", Some("/home/alice")), r"~\notes");
         assert_eq!(expand_home_with("~bob/notes", Some("/home/alice")), "~bob/notes");
         assert_eq!(expand_home_with("/abs/notes", Some("/home/alice")), "/abs/notes");
         assert_eq!(expand_home_with("rel/notes", Some("")), "rel/notes");
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn expand_home_accepts_a_windows_separator() {
-        assert_eq!(expand_home_with(r"~\notes", Some(r"C:\Users\Alice\")), r"C:\Users\Alice\notes");
-        assert_eq!(expand_home_with(r"~\notes", Some(r"C:\")), r"C:\notes");
-        assert_eq!(expand_home_with(r"~\notes", None), r"~\notes");
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_defaults_use_roaming_config_and_local_index() {
-        const PROBE: &str = "KEEN_TEST_WINDOWS_DEFAULTS";
-        if std::env::var_os(PROBE).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "config::tests::windows_defaults_use_roaming_config_and_local_index"])
-                .env(PROBE, "1")
-                .env("HOME", r"C:\FakeHome")
-                .env("KEEN_CONFIG", " ")
-                .env_remove("KEEN_INDEX_DIR")
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
-            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
-            return;
-        }
-
-        let roaming = dirs::config_dir().unwrap();
-        let local = dirs::data_local_dir().unwrap();
-        assert_eq!(default_config_path(), roaming.join(r"keen\config.toml"));
-        assert_eq!(default_index_dir(), local.join("keen"));
     }
 }
