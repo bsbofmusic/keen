@@ -12,6 +12,7 @@ checksum = "sha256"
 auto-includes = false
 include = ["LICENSE", "README.md", "CHANGELOG.md"]
 targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]
+dispatch-releases = true
 pr-run-mode = "upload"
 global-artifacts-jobs = ["./release-smoke"]
 github-custom-job-permissions = { release-smoke = { actions = "read", contents = "read" } }

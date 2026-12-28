@@ -1,6 +1,10 @@
 name: Dependabot auto-merge
 
-on: pull_request
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+    branches: ['dependabot/**']
 
 permissions:
   contents: write
@@ -8,19 +12,28 @@ permissions:
 
 jobs:
   auto-merge:
+    # The Release PR run includes both Linux builds, native search and installer tests.
+    # Never check out PR code or consume its artifacts with the merge token.
+    if: >-
+      github.repository == 'bsbofmusic/keen' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.path == '.github/workflows/release.yml' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.actor.login == 'dependabot[bot]' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
-    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.repository == 'bsbofmusic/keen'
+    timeout-minutes: 5
     steps:
-      - name: Dependabot metadata
-        id: metadata
-        uses: dependabot/fetch-metadata@v3
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Enable auto-merge for minor and patch updates
-        if: >-
-          steps.metadata.outputs.update-type == 'version-update:semver-minor' ||
-          steps.metadata.outputs.update-type == 'version-update:semver-patch'
-        run: gh pr merge --auto --squash "$PR_URL"
+      - name: Match the open bot PR and wait for the protected test check
         env:
-          PR_URL: ${{ github.event.pull_request.html_url }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          pr=$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f base=main \
+            -f "head=$GITHUB_REPOSITORY_OWNER:$HEAD_BRANCH" | jq -r '
+              .[] | select(.user.login == "dependabot[bot]" and .draft == false and
+                .head.repo.full_name == env.GITHUB_REPOSITORY and .head.sha == env.HEAD_SHA) | .number')
+          if [[ -n "$pr" ]]; then
+            gh pr merge "$pr" --repo "$GITHUB_REPOSITORY" --match-head-commit "$HEAD_SHA" --auto --squash
+          fi

@@ -387,7 +387,11 @@ Read `found`, `dropped_at`, `stages[].detail` and `notes`. A miss is a successfu
 
 ## Upstream dependencies
 
-The [workspace manifest](../Cargo.toml) pins `turso_core` and `turso_sqlite` to the same prerelease (`0.9.0-pre.10`). The [core](../crates/keen-core/Cargo.toml) and [CLI](../crates/keen-cli/Cargo.toml) manifests list direct dependencies, including platform-specific crates. [Cargo.lock](../Cargo.lock) records exact versions. [Dependabot](../.github/dependabot.yml) checks Cargo and GitHub Actions weekly.
+The [workspace manifest](../Cargo.toml) pins `turso_core` and `turso_sqlite` to the same exact version. [Dependabot](../.github/dependabot.yml) checks Cargo and GitHub Actions on Mondays. Turso updates travel together, including updates within a prerelease series. CI rejects mismatched pins. Bot PRs can merge after the Linux package checks and the protected workspace test succeed. Major updates get the same tests. Failed updates stay open for investigation.
+
+The [weekly release](../.github/workflows/weekly.yml) compares `main` with the latest published version on Tuesdays at 01:17 UTC. Changes to Rust sources, manifests, the lockfile, build scripts or the container trigger a patch release. A version already raised on `main` is reused. The workflow tests the exact version commit before fast-forwarding `main`, reruns CI on `main` and calls [dist](../dist-workspace.toml) on the immutable tag. Both architectures must pass before publication.
+
+Run **Weekly Linux release** on `main` to retry. A tag on a different commit stops the run. For a manual release, set the version and container pin together and push the matching `vX.Y.Z` tag at the tip of `main`. To exercise the package checks without publishing, run **Release** with `tag=dry-run`.
 
 ### Upgrade and retirement criteria
 
@@ -399,6 +403,6 @@ The [bilingual test](SEMANTIC-CHECK.md) measures a cosine cutoff on synthetic no
 | Exact vector scan | Same vectors, distance metric, filter and K. Test unfiltered, sparse, dense and empty selections. Include ties, malformed rows and a case where all global top K rows fail the filter. | Compare IDs, distances and order with exact filtered KNN. Check that a bad row leaves valid matches intact. Time reading, filtering and scoring separately from the whole query. |
 | Approximate or quantized search | Use exact KNN on the eligible rows as the reference. Include inserts, edits and deletes. | Reject out-of-filter rows first. Measure how many exact neighbours survive, latency, disk use, index build time and recovery after an interrupted update. |
 | Tokenizer, chunker or embedding inputs | Keep the original index available. Use a separate `KEEN_INDEX_DIR` for any incompatible experiment. | Distinguish an FTS rebuild from re-embedding. For inline images, check source lines, chunk boundaries and `text_hash` under both strategies. Compare `chunk_id`, vector reuse and the cost of changed inputs. |
-| Build and packaging | Use the targets in the [cargo-dist configuration](../dist-workspace.toml). | Check both installers, static linkage on both musl targets, offline search, and root `LICENSE`, `README.md` and `CHANGELOG.md` in every archive. |
+| Build and packaging | Use the targets in the [cargo-dist configuration](../dist-workspace.toml). | Check the shell installer, static linkage on both musl targets, offline search, and root `LICENSE`, `README.md` and `CHANGELOG.md` in every archive. |
 
 See the [MIT + NO CLAUDE License (MITNC-1.0)](../LICENSE) for redistribution terms and exclusions.

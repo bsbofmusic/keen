@@ -1,0 +1,129 @@
+name: Weekly Linux release
+
+on:
+  schedule:
+    - cron: '17 1 * * 2'
+  workflow_dispatch:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+
+concurrency: weekly-linux-release
+
+jobs:
+  prepare:
+    if: >-
+      github.repository == 'bsbofmusic/keen' &&
+      (github.ref == 'refs/heads/main' || github.event_name == 'push')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      sha: ${{ steps.plan.outputs.sha }}
+      branch: ${{ steps.plan.outputs.branch }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Keep manual tag pushes working. A tag created by this workflow does not emit a push run.
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            { echo "tag=$GITHUB_REF_NAME"; echo "sha=$(git rev-parse HEAD)"; } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          last=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          tag=$(python3 scripts/weekly.py "$last")
+          if [[ -z "$tag" ]]; then
+            echo "No product changes since $last" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if ! git diff --quiet; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git commit -m "Release Keen $tag" -- Cargo.toml Cargo.lock Dockerfile CHANGELOG.md
+            branch="weekly/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            git push origin "HEAD:refs/heads/$branch"
+            echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          fi
+          { echo "tag=$tag"; echo "sha=$(git rev-parse HEAD)"; } >> "$GITHUB_OUTPUT"
+
+  candidate:
+    needs: prepare
+    if: needs.prepare.outputs.branch != ''
+    uses: ./.github/workflows/ci.yml
+    with:
+      candidate: ${{ needs.prepare.outputs.sha }}
+
+  publish:
+    needs: [prepare, candidate]
+    if: >-
+      always() && !cancelled() && needs.prepare.result == 'success' && needs.prepare.outputs.tag != '' &&
+      (needs.prepare.outputs.branch == '' || needs.candidate.result == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    permissions:
+      contents: write
+      statuses: write
+      actions: write
+      checks: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SHA: ${{ needs.prepare.outputs.sha }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - name: Report the tested candidate and fast-forward main
+        if: needs.prepare.outputs.branch != ''
+        run: |
+          repo="repos/$GITHUB_REPOSITORY"
+          test "$(gh api "$repo/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          # A reusable job reports against the caller. Attach its real result to the checkout it tested.
+          gh api "$repo/statuses/$SHA" -f state=success -f context=test \
+            -f description='Linux workspace tests passed on this release commit' \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --silent
+          gh api -X PATCH "$repo/git/refs/heads/main" -f sha="$SHA" -F force=false --silent
+      - name: Verify main and publish its immutable tag with dist
+        run: |
+          repo="repos/$GITHUB_REPOSITORY"
+          dispatch() {
+            local workflow=$1 ref=$2 run
+            shift 2
+            run=$(gh api -H 'X-GitHub-Api-Version: 2026-03-10' "$repo/actions/workflows/$workflow/dispatches" \
+              -f ref="$ref" "$@" --jq .workflow_run_id)
+            test "$(gh api "$repo/actions/runs/$run" --jq .head_sha)" = "$SHA"
+            gh run watch "$run" -R "$GITHUB_REPOSITORY" --exit-status --interval 20 --compact
+            test "$(gh api "$repo/actions/runs/$run" --jq .conclusion)" = success
+          }
+          test "$(gh api "$repo/commits/main" --jq .sha)" = "$SHA"
+          dispatch ci.yml main
+          test "$(gh api "$repo/commits/main" --jq .sha)" = "$SHA"
+          if [[ -z "$(gh api "$repo/git/matching-refs/tags/$TAG" --jq '.[] | select(.ref == ("refs/tags/" + env.TAG)) | .ref')" ]]; then
+            gh api "$repo/git/refs" -f ref="refs/tags/$TAG" -f sha="$SHA" --silent
+          fi
+          test "$(gh api "$repo/commits/$TAG" --jq .sha)" = "$SHA"
+          dispatch release.yml "$TAG" -f "inputs[tag]=$TAG"
+          test "$(gh api "$repo/releases/latest" --jq .tag_name)" = "$TAG"
+
+  cleanup:
+    needs: [prepare, candidate, publish]
+    if: always() && needs.prepare.outputs.branch != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Remove this run's temporary branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ needs.prepare.outputs.branch }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          ref="repos/$GITHUB_REPOSITORY/git/refs/heads/$BRANCH"
+          test "$(gh api "$ref" --jq .object.sha)" = "$SHA"
+          gh api -X DELETE "$ref"

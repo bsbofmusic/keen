@@ -4,12 +4,18 @@ on:
   pull_request:
   push:
     branches: ["main"]
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      candidate:
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ inputs.candidate || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -19,7 +25,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ inputs.candidate || github.sha }}
           persist-credentials: false
+
+      - name: Check paired Turso versions
+        run: python3 scripts/weekly.py --check
 
       - uses: dtolnay/rust-toolchain@stable
 
