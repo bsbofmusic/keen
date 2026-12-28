@@ -25,16 +25,22 @@ def replace(path, old, new):
     file.write_text(text.replace(old, new))
 
 
+def product_changed(previous):
+    git('merge-base', '--is-ancestor', previous, 'HEAD')
+    paths = ['Cargo.toml', 'Cargo.lock', 'crates/*/Cargo.toml', 'crates/*/src/**',
+             'crates/*/build.rs', 'Dockerfile']
+    # Ignore a workspace version bump on its own. A registry update also changes checksums.
+    return bool(git('diff', '--no-ext-diff', '-I', '^version = "[0-9.]+"$',
+                    '-I', '^ARG KEEN_VERSION=v[0-9.]+$', previous, 'HEAD', '--', *paths))
+
+
 def prepare(previous, current):
     major, minor, patch = version(previous)
     if version(current) < (major, minor, patch):
         raise SystemExit('The checkout is older than the published release')
-    git('merge-base', '--is-ancestor', previous, 'HEAD')
+    if not product_changed(previous):
+        return
     if previous == current:
-        paths = ['Cargo.toml', 'Cargo.lock', 'crates/*/Cargo.toml', 'crates/*/src/**',
-                 'crates/*/build.rs', 'Dockerfile']
-        if not git('diff', '--name-only', previous, 'HEAD', '--', *paths):
-            return
         current = f'v{major}.{minor}.{patch + 1}'
         if git('tag', '--list', current):
             raise SystemExit(f'{current} already exists, refusing to move it')
@@ -59,6 +65,11 @@ if __name__ == '__main__':
         raise SystemExit('Pin turso_core and turso_sqlite to the same exact version')
     tag = 'v' + workspace['package']['version']
     if sys.argv[1] == '--check':
+        print(tag)
+    elif sys.argv[1] == '--verify':
+        previous = sys.argv[2]
+        if version(tag) <= version(previous) or not product_changed(previous):
+            raise SystemExit('Publication requires a newer version with product changes')
         print(tag)
     else:
         prepare(sys.argv[1], tag)

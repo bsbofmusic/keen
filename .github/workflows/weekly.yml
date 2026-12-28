@@ -84,7 +84,9 @@ jobs:
         if: needs.prepare.outputs.branch != ''
         run: |
           repo="repos/$GITHUB_REPOSITORY"
-          test "$(gh api "$repo/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          main=$(gh api "$repo/commits/main" --jq .sha)
+          if [[ "$main" == "$SHA" ]]; then exit 0; fi
+          test "$main" = "$GITHUB_SHA"
           # A reusable job reports against the caller. Attach its real result to the checkout it tested.
           gh api "$repo/statuses/$SHA" -f state=success -f context=test \
             -f description='Linux workspace tests passed on this release commit' \
@@ -103,6 +105,10 @@ jobs:
             test "$(gh api "$repo/actions/runs/$run" --jq .conclusion)" = success
           }
           test "$(gh api "$repo/commits/main" --jq .sha)" = "$SHA"
+          if [[ "$(gh api "$repo/releases/latest" --jq .tag_name)" == "$TAG" ]]; then
+            test "$(gh api "$repo/commits/$TAG" --jq .sha)" = "$SHA"
+            exit 0
+          fi
           dispatch ci.yml main
           test "$(gh api "$repo/commits/main" --jq .sha)" = "$SHA"
           existing=$(gh api "$repo/git/matching-refs/tags/$TAG" --jq '.[] | select(.ref == ("refs/tags/" + env.TAG)) | .ref')
@@ -126,6 +132,9 @@ jobs:
           BRANCH: ${{ needs.prepare.outputs.branch }}
           SHA: ${{ needs.prepare.outputs.sha }}
         run: |
-          ref="repos/$GITHUB_REPOSITORY/git/refs/heads/$BRANCH"
-          test "$(gh api "$ref" --jq .object.sha)" = "$SHA"
-          gh api -X DELETE "$ref"
+          repo="repos/$GITHUB_REPOSITORY/git"
+          current=$(gh api "$repo/matching-refs/heads/$BRANCH" --jq '.[] | select(.ref == ("refs/heads/" + env.BRANCH)) | .object.sha')
+          if [[ -n "$current" ]]; then
+            test "$current" = "$SHA"
+            gh api -X DELETE "$repo/refs/heads/$BRANCH"
+          fi
