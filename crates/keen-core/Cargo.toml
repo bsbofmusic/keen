@@ -18,11 +18,11 @@ serde.workspace = true
 serde-saphyr.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-sqlite-vec.workspace = true
 text-splitter.workspace = true
 ureq.workspace = true
 toml.workspace = true
 turso_core.workspace = true
+turso_sqlite.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # `setsid` and `setpriority` for the detached background refresh child, and

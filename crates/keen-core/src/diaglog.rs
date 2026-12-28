@@ -227,7 +227,7 @@ fn encode_event_line(mut event: LogEvent) -> std::io::Result<String> {
         // Leave headroom for JSON escapes and "..." suffix, then refine cleanly
         // at UTF-8 char boundaries.
         while end > 0 {
-            let truncated = format!("{}...", floor_char_slice(&detail, end));
+            let truncated = format!("{}...", &detail[..detail.floor_char_boundary(end)]);
             event.detail = Some(truncated);
             s = serde_json::to_string(&event)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -249,14 +249,16 @@ fn encode_event_line(mut event: LogEvent) -> std::io::Result<String> {
     }
 
     if s.len() + 1 > MAX_LINE_BYTES {
-        event.collection = event.collection.map(|c| floor_char_slice(&c, 64).to_string());
+        if let Some(c) = &mut event.collection {
+            c.truncate(c.floor_char_boundary(64));
+        }
         s = serde_json::to_string(&event)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     }
     if s.len() + 1 > MAX_LINE_BYTES {
-        event.event = floor_char_slice(&event.event, 64).to_string();
-        event.level = floor_char_slice(&event.level, 16).to_string();
-        event.ts = floor_char_slice(&event.ts, 32).to_string();
+        event.event.truncate(event.event.floor_char_boundary(64));
+        event.level.truncate(event.level.floor_char_boundary(16));
+        event.ts.truncate(event.ts.floor_char_boundary(32));
         s = serde_json::to_string(&event)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     }
@@ -269,17 +271,6 @@ fn encode_event_line(mut event: LogEvent) -> std::io::Result<String> {
     s.push('\n');
     debug_assert!(s.len() <= MAX_LINE_BYTES);
     Ok(s)
-}
-
-fn floor_char_slice(s: &str, max_bytes: usize) -> &str {
-    if max_bytes >= s.len() {
-        return s;
-    }
-    let mut i = max_bytes;
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    &s[..i]
 }
 
 /// Read at most [`TAIL_READ_BYTES`] across `keen.log` and `keen.log.1` and
@@ -516,7 +507,7 @@ mod tests {
     #[test]
     fn record_and_summarize_roundtrip_and_utf8_truncation() {
         let dir = tmpdir("roundtrip");
-        let long_detail = "中文长错误".repeat(1500);
+        let long_detail = "中文长错误🧭".repeat(1500);
         record(
             &dir,
             LogEvent::new("error", "index_refresh_error")

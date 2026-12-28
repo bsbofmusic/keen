@@ -6,9 +6,10 @@ use rusqlite::{Connection, OptionalExtension};
 use std::collections::BinaryHeap;
 use std::sync::Arc;
 use turso_core::{
-    io::FileSyncType, storage::database::DatabaseFile, Buffer, CheckpointMode, Completion,
-    Connection as Turso, Database, File, LimboError, MemoryIO, OpenFlags, OpenOptions, SqliteDialect,
+    io::FileSyncType, storage::database::DatabaseFile, Buffer, CheckpointMode, Completion, ConnectOpts,
+    Connection as Turso, Database, File, LimboError, MemoryIO, OpenFlags, OpenOptions, SessionRole,
 };
+use turso_sqlite::SqliteDialect;
 
 // Turso's File is 'static + Send + Sync, but a rusqlite snapshot is borrowed
 // and single-threaded. Only synchronous calls inside this scope can use it.
@@ -93,7 +94,7 @@ fn open(flags: OpenFlags) -> Result<Arc<Turso>> {
         .storage(Arc::new(DatabaseFile::new(Arc::new(Pages))))
         .flags(flags);
     let db = Database::open(Arc::new(MemoryIO::new()), ":memory:", options)?;
-    let conn = db.connect()?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
     // Keep the streaming reader's page cache bounded even with large pages.
     conn.execute("PRAGMA cache_size=256")?;
     Ok(conn)
@@ -114,7 +115,7 @@ pub(crate) fn write<T>(outer: &Connection, f: impl FnOnce(&Arc<Turso>) -> Result
     );
     OUTER.set(outer, || {
         let fresh = Pages.size()? == 0;
-        if fresh && !crate::schema::is_legacy(outer)? {
+        if fresh {
             ensure!(
                 !crate::vector::any_stored(outer),
                 "missing Turso pages for existing vectors"
@@ -126,7 +127,7 @@ pub(crate) fn write<T>(outer: &Connection, f: impl FnOnce(&Arc<Turso>) -> Result
         if fresh {
             // A 4 KiB leaf fits only three 1024-dimensional Float8 rows.
             // Pack about 30 in a page to amortize the outer B-tree seek.
-            db.reset_page_size(32_768)?;
+            db.reset_page_size(turso_core::MAIN_DB_ID, 32_768)?;
             db.execute("CREATE TABLE embeddings(id INTEGER PRIMARY KEY, embedding BLOB NOT NULL)")?;
         }
         db.execute("BEGIN")?;
@@ -236,32 +237,6 @@ pub(crate) fn nearest(
         .map(|(d, id)| (id, f32::from_bits(d)))
         .collect();
     Ok(crate::vector::Neighbors { rows, first_invalid })
-}
-
-pub(crate) fn verify_batch(
-    outer: &Connection,
-    dims: usize,
-    quant: &str,
-    rows: &[(i64, Vec<u8>)],
-) -> Result<()> {
-    read(outer, |db| {
-        let mut stmt =
-            db.prepare("SELECT id,embedding FROM embeddings WHERE id BETWEEN ?1 AND ?2 ORDER BY id")?;
-        stmt.bind_at(1.try_into()?, turso_core::Value::from_i64(rows[0].0))?;
-        stmt.bind_at(2.try_into()?, turso_core::Value::from_i64(rows[rows.len() - 1].0))?;
-        let mut expected = rows.iter();
-        stmt.run_with_row_callback(|r| {
-            let id = r.get::<i64>(0)?;
-            if let (Some((key, raw)), turso_core::Value::Blob(blob)) = (expected.next(), r.get_value(1)) {
-                if *key == id && crate::turso_codec::unpack(blob, dims, quant).is_ok_and(|v| v == *raw) {
-                    return Ok(());
-                }
-            }
-            Err(LimboError::Corrupt(format!("vector {id} did not round trip")))
-        })?;
-        ensure!(expected.next().is_none(), "missing vectors after import");
-        Ok(())
-    })
 }
 
 #[cfg(test)]

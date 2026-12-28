@@ -398,7 +398,9 @@ fn every_tool_succeeds_with_one_block_and_structured_content() {
 
     let status = payload(&c.call("keen_status", json!({})));
     assert_eq!(status["ok"], true);
+    assert_eq!(status["vector_backend"], "turso");
     assert_eq!(status["collections"][0]["name"], "wiki");
+    assert_eq!(status["collections"][0]["vector_backend"], "turso");
 
     let doctor = payload(&c.call("keen_doctor", json!({})));
     assert_eq!(doctor["ok"], true, "{doctor}");

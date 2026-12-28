@@ -1,7 +1,7 @@
 # Minimal container for running keen as a read-only stdio MCP server (Glama / Docker compatible).
 FROM alpine:3.21
 
-ARG KEEN_VERSION=v0.7.1
+ARG KEEN_VERSION=v0.8.0
 ARG TARGETARCH
 
 RUN set -eu; \

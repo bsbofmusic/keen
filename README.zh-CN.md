@@ -4,14 +4,14 @@
 
 # keen
 
-**一个可执行文件，无需守护进程。给 Markdown 知识库与 AI Agent 用的混合检索引擎。**
+**用 BM25、向量和重排检索 Markdown，在终端或 AI Agent 里按行读原文。**
 
 [![Release](https://img.shields.io/github/v/release/bsbofmusic/keen?style=flat-square&color=ea580c)](https://github.com/bsbofmusic/keen/releases/latest)
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg?style=flat-square)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-1.90%2B-58a6ff?style=flat-square&logo=rust)](Cargo.toml)
+[![Rust](https://img.shields.io/badge/Rust-1.91%2B-58a6ff?style=flat-square&logo=rust)](Cargo.toml)
 [![MCP](https://img.shields.io/badge/MCP-stdio%20就绪-a371f7?style=flat-square)](#3-接入-ai-agentmcp)
 
-[English](README.md) · **简体中文** · [更新日志](CHANGELOG.md) · [自研路线](#自研路线) · [公版路线](#公版路线) · [架构与完整参考](docs/ARCHITECTURE.md)
+[English](README.md) · **简体中文** · [更新日志](CHANGELOG.md) · [后续计划](#后续计划) · [架构与使用参考](docs/ARCHITECTURE.md)
 
 </div>
 
@@ -23,17 +23,12 @@
 
 只要是存放 `.md` 文件的目录就能搜，比如 Obsidian 笔记库、项目文档或导出的聊天记录。**默认离线**，不用密钥就能搜关键词、短语和 YAML 属性。按意思搜需要接入兼容 OpenAI 的嵌入服务，还可以选配兼容 Cohere 的重排服务。
 
-## 升级到 Keen 0.7.1
+## 升级到 Keen 0.8.0
 
-**已经在用 0.7.0 的用户**，更新程序后重启正在运行的 `keen mcp` 即可。`keen status` 里标为 `turso` 的集合直接沿用现有索引和向量，无需迁移或重新嵌入。
+Keen 0.8 只支持 Turso 索引（schema 2）。如果在用 0.7.x，升级前先运行 `keen status`，查看每个集合的 `vector_backend`。更新程序后运行 `keen doctor` 检查索引。
 
-新索引用内嵌的 [Turso 0.8.4](https://github.com/tursodatabase/turso/releases/tag/v0.8.4) 存向量。旧的 [sqlite-vec](https://github.com/asg017/sqlite-vec/releases/tag/v0.1.9) 索引还能搜，但只能读。**要更新旧索引，先手动迁移**，纯关键词集合也一样。用 `keen doctor` 可以查出哪些集合需要迁移。
-
-1. 停掉常驻的旧版 `keen mcp`，等索引任务结束。**把整个索引目录另存一份**，保留旧版程序，并为新向量页和事务日志留出磁盘空间。
-2. 用新版程序运行 `keen migrate --collection notes` 迁移单个集合。要迁移配置中所有已建索引的集合，运行 `keen migrate --collection all`。
-3. 用 `keen status` 核对结果，再用新版程序重启 `keen mcp`。
-
-迁移会**原地更新索引**，逐个集合提交。Keen 复制并核对已有的 `int8` 或 `f32` 向量，不读笔记，也不用重新嵌入。后面的集合迁移失败，前面已提交的集合仍是新格式。要回滚，停掉 Keen，恢复迁移前备份的索引目录，再换回旧版程序。
+- **0.7.x 中标为 `turso` 的完整索引**和向量可以直接沿用。保留原配置和索引目录，重启正在运行的 `keen mcp` 即可。默认的 `int8` 量化规则没变。
+- **如果索引是旧格式，或没通过格式检查**，请保留旧目录。Keen 0.8 不会检索或覆盖这些索引，也没有迁移命令。即使只搜关键词，也要把 `KEEN_INDEX_DIR` 指向新目录，[从 Markdown 原文重建](docs/ARCHITECTURE.md#rebuild-from-markdown)。后续检索和 MCP 都用这个目录。重新生成向量可能产生费用。
 
 <details>
 <summary>检索和索引常见问题</summary>
@@ -59,10 +54,10 @@
 | 哪份内容说了算？ | 以原始 Markdown 为准。keen 只读笔记，每个集合的 SQLite 索引都能重建。 |
 | 第一轮漏掉的答案，重排能找回来吗？ | 不能。先用关键词找原话，用向量找近义表达。只搜指定范围时，先过滤，再选最相关的段落。 |
 | 前十条都在重复同一段话怎么办？ | 去掉重复段落，让不同内容排上来。命令行和 MCP 先返回片段，需要时再按行号和字节上限读原文。 |
-| 笔记没变，为什么要再付一次嵌入费？ | 嵌入配置兼容、正文相同时复用向量。由你决定何时换模型或分块方式。 |
+| 笔记没变，为什么要再付一次嵌入费？ | 在同一集合的索引内，嵌入配置兼容、正文相同就能复用向量。由你决定何时换模型或分块方式。 |
 | 搜一个文件夹要装什么？ | 一个 Rust 可执行文件就够了，无需 Docker、数据库服务或守护进程。 |
 
-Turso 自己管理 `embeddings` 表和 B 树。Keen 实现了本地页存储，把 Turso 数据页、FTS5 全文索引和 ID 映射放在同一集合的 SQLite 事务里，一起提交或回滚。数据不会上传到 Turso 云。原先配置的外部嵌入和重排服务仍会照常收到输入。
+Keen 用内嵌的 Turso 在本地存向量。向量数据页、FTS5 全文索引和 ID 映射在同一个 SQLite 事务里提交或回滚。数据不会上传到 Turso 云。你配置的外部嵌入和重排服务仍会照常收到输入。
 
 ## 快速上手（3 步跑通）
 
@@ -82,7 +77,7 @@ curl --proto '=https' --tlsv1.2 -fsSL https://github.com/bsbofmusic/keen/release
 irm https://github.com/bsbofmusic/keen/releases/latest/download/keen-cli-installer.ps1 | iex
 ```
 
-从源码安装需准备 Rust 和 C 工具链，在仓库根目录运行 `cargo install --locked --path crates/keen-cli`。
+从源码安装需要 Rust（1.91 起）和 C 工具链。在仓库根目录运行 `cargo install --locked --path crates/keen-cli`。
 
 ### 2. 建索引并开搜
 
@@ -105,7 +100,7 @@ keen search --query "现金流" --limit 3
       "heading": "Cashflow",
       "line_start": 1,
       "line_end": 3,
-      "snippet": "Cashflow Operating cashflow. 现金流。"
+      "snippet": "# Cashflow Operating cashflow. 现金流。"
     }
   ]
 }
@@ -128,13 +123,9 @@ keen search --query "现金流" --limit 3
 
 *（若 MCP 宿主未继承终端 `PATH`，将 `command` 写成 `keen` 的绝对路径。）*
 
-**DeepSeek Harness（DSH）** 用户可以安装 [dsh-keen](https://github.com/bsbofmusic/dsh-keen)。使用带 MCP 管理器和热重载的 DSH Web 或 Desktop（0.3.0-rc.5 起）。在「插件 → 实验性插件」启用「自定义插件索引」，到「发现」添加 [Keen 市场索引](https://raw.githubusercontent.com/bsbofmusic/dsh-keen/main/index.json)，安装并启用插件。
+使用 **DeepSeek Harness（DSH）** 时，可在 Web 或 Desktop 安装 [dsh-keen](https://github.com/bsbofmusic/dsh-keen)。在聊天框输入 `/keen local` 复用默认配置和索引，或输入 `/keen /home/me/notes` 给 DSH 主机上的目录单独建一份离线关键词索引。
 
-也可以用 `dsh plugin --profile web add github:bsbofmusic/dsh-keen#main` 从 GitHub 安装插件。
-
-在聊天框输入 `/keen local` 复用默认配置和索引，或输入 `/keen /home/me/notes` 给 DSH 所在机器上的目录建离线关键词索引。插件只负责接入，DSH 通过 MCP 直连 Keen。建索引、检索和刷新都由 Keen 处理。
-
-如果索引是 DSH 给你单独建的，先备份该索引目录，再按连接器里的配置路径和索引路径执行 `keen migrate --collection all --config PATH --index-dir DIR`。迁完重新连接。已有的 Keen 仍由原来的包管理器升级。
+DSH 通过 MCP 直连 Keen。若用的是单独建的索引，升级前先在连接器里核对配置和索引路径。升级后用新版程序和选定的索引目录重新连接。
 
 | MCP 工具 | 用途 |
 | :--- | :--- |
@@ -220,30 +211,29 @@ dir_descriptions = { policy = "当前有效决策" }  # 可选：按目录一句
 | `keen search --query <词>` | 检索集合（`--mode`、`--filter`、`--lex`、`--collections`、`--context-chunks`、`--explain`、`--files`）。 |
 | `keen get` | 按 ID/路径取切片或按行直读原文（`--from-line`、`--max-lines`、`--max-bytes`）。 |
 | `keen index` | 建立或刷新索引（`--collection all`，单文件重建用 `--collection notes --path <文件> --force`）。 |
-| `keen migrate --collection notes` | 原地迁移旧索引。用 `--collection all` 迁移配置中所有已建索引的集合。 |
 | `keen miss` | 按当前配置搜一次，跟踪某篇笔记。沿用原查询的 `--query`、`--collection` 和 `--filter`，加上预期命中的 `--path`。 |
 | `keen status` | 查看各集合文档数、切片数、向量数与配置指纹。 |
 | `keen doctor` | 检查配置、凭证、索引和日志。加 `--smoke-query <词>` 实测查询。 |
 | `keen prune` | 列出（加 `--apply` 清理）已删除集合遗留的孤儿 SQLite 文件。 |
-| `keen mcp` | 启动纯只读 `stdio` MCP 服务。 |
+| `keen mcp` | 通过 `stdio` 提供只读工具。检索时可能刷新本地索引。 |
 
 ```bash
 # 先按 YAML 文件头筛选，再选最近的向量
 keen search --query "架构" --filter "status == 'stable' && has:tags"
 
-# 轻量按文件视图（每文件只返一条，跳过片段与邻接块）
+# 每个文件只返回一条结果，省略片段和相邻内容
 keen search --query "架构" --files
 
 # 引号短语与排除（搜 "C++" 能匹配 c++，不会匹配普通 C）
 keen search --query '"C++" -草稿' --mode lexical
 
-# 附带额外词法提示（同义词或跨语种词）
+# 补充同义词或其他语言的说法
 keen search --query "cashflow" --lex "现金流" --lex "营运资金"
 
-# 严格 UTF-8 字节封顶读取，超限时带续读游标
+# 按 UTF-8 字节数限制返回内容，超限时给出续读位置
 keen get --collection notes --path cashflow.md --from-line 1 --max-bytes 8192
 
-# 排查漏召原因，或做一次端到端实测体检
+# 排查某篇笔记为什么没搜到，或实际跑一次查询检查配置
 keen miss --collection notes --path cashflow.md --query "毛利率"
 keen doctor --smoke-query "现金流"
 ```
@@ -261,7 +251,7 @@ keen doctor --smoke-query "现金流"
 | 搜 `C++` 时保留加号 | 搜 `"C++"`，关键词和语义结果都要带上加号。引号内的短语不区分大小写，连续空白按一个空格处理，中日韩文字之间的空白可省略。省略模式时，`E0425`、`/mcp/keen` 和引号短语可以跳过模型调用，`--mode hybrid` 会关闭这条捷径。 |
 | 排除某个词 | `-path` 会检查路径、标题、章节、正文和标签。系统自己加的 `path` 字样不算。`-status`、`-source` 同理。 |
 | 中英文连着搜 | `Keen语义搜索` 没找到时，会拆成 `Keen 语义搜索` 再试。中日韩长句会从两头取最多 32 组不同的相邻字，先试少见的组合。 |
-| 只搜符合条件的笔记 | 先过滤，再按余弦距离选出最近的 K 个向量。新索引里，距离相同的向量按 ID 从小到大排列。迁移后，距离和排名可能变化。 |
+| 只搜符合条件的笔记 | 先过滤，再按余弦距离选最近的向量。距离相同时，向量 ID 小的排在前面。哪怕最近的十篇都是草稿，只搜已发布的笔记时也能找到第十一篇正式稿。 |
 | 换个说法搜 | 搜“回不来的钱”，也可能找到“沉没成本”。默认情况下，关键词没命中且语义足够接近时，keen 可以多调用一次已配置的重排模型，复核最多 16 条。没通过的结果不会显示。 |
 | 同时搜几个库 | 名额够时，每个库的第一名都能参加重排。模型一起看标题、章节和正文，相同输入只打一次分。重排成功后只返回打过分的结果。 |
 | 指定重排 | 只有第一名直接命中关键词，`margin_bypass` 才能因分差大而跳过重排。加 `--rerank on`，分差再大也会请求重排。 |
@@ -284,18 +274,18 @@ keen 借鉴 [QMD](https://github.com/tobi/qmd) 的做法，按初始名次和关
 
 </details>
 
-## 现用组件与未来路线
+## 现用组件
 
-[直接依赖版本表](docs/ARCHITECTURE.md#upstream-dependencies) · [耗时和内存实测](docs/ARCHITECTURE.md#measured-numbers)
-
-| 底层模块 | 公版 Crate | 职责 |
+| 模块 | 组件 | 用途 |
 | :--- | :--- | :--- |
-| 命令行与扫盘 | `clap` · [`ignore`](https://docs.rs/ignore/0.4.35/ignore/struct.WalkBuilder.html#method.build_matchers) | 参数校验与兼容 `.gitignore` 的并发扫盘 |
-| YAML 与 Markdown | `serde-saphyr 3.1` · `pulldown-cmark` · `text-splitter` | 文件头解析、识别代码围栏、可选结构分块 |
-| 存储、全文与向量 | `rusqlite` · SQLite FTS5 · `turso_core 0.8.4` | 每个集合一份索引，支持加权 BM25 和精确余弦检索。`sqlite-vec 0.1.9` 只用于读取和迁移旧库。 |
-| MCP 与网络 | `rmcp 3.17` · `tokio 1.55` · `ureq` | 官方 MCP `stdio` 服务与同步 HTTP，`ureq` 通过 `rustls` 提供 TLS。 |
+| 命令行与文件扫描 | `clap` · `ignore` | 校验参数，按 `.gitignore` 规则并行扫描文件 |
+| YAML 与 Markdown | `serde-saphyr` · `pulldown-cmark` · `text-splitter` | 解析文件头，识别代码围栏外的标题，可按文档结构分块 |
+| 存储与检索 | `rusqlite` · SQLite FTS5 · `turso_core` · `turso_sqlite` | 每个集合一份索引，按加权 BM25 搜关键词，按余弦距离精确检索已存向量 |
+| MCP 与网络 | `rmcp` · `tokio` · `ureq` | 通过 `stdio` 提供 MCP 服务，同步 HTTP 请求用 `rustls` 支持 TLS |
 
-### 自研路线
+[依赖与锁定版本](docs/ARCHITECTURE.md#upstream-dependencies) · [怎样比较准确率、耗时和索引成本](docs/ARCHITECTURE.md#upgrade-and-retirement-criteria)
+
+## 后续计划
 
 下表列的是候选方案，已上线的功能见[更新日志](CHANGELOG.md)。
 
@@ -304,39 +294,9 @@ keen 借鉴 [QMD](https://github.com/tobi/qmd) 的做法，按初始名次和关
 | 用同一批问题比较新旧版本 | 优先把[双语测试](docs/SEMANTIC-CHECK.md)扩展到完整检索流程 | 测专名、换个说法的问题，也测库里答不了的问题。看第一条正确答案排第几、前十条有几条有用、误报多少、调了几次模型。 |
 | 沿 `[[wikilink]]` 多找一层 | 先做小实验 | 有时搜到的是会议纪要，答案却在它引用的决策记录里。先只跟一层链接，看能多找回多少答案、会慢多少。 |
 | 自动补同义词 | 先用 `--lex` 和同义词组 | 搜俗称可能漏掉正式名称。等这类漏检多了，再测自动补词能找回多少笔记、带来多少无关结果。 |
-| 把几篇笔记放在一起重排 | 等接口稳定，按需开启 | 有些问题得合看两篇才有答案。先测能否找齐证据，再算多花的时间和模型调用费。 |
+| 把几篇笔记放在一起重排 | 按需开启 | 有些问题得合看两篇才有答案。先测能否找齐证据，再算多花的时间和模型调用费。 |
 | 把路径和标题写进向量 | 等下次主动换模型 | 只看“适用范围”很难知道它讲的是哪份合同。加标题可能有用，但得重算向量，等本来就要重算时再试。 |
-| [NumKong](https://github.com/ashvardanian/NumKong) | 暂缓 | 先分开测量读取、过滤和计算距离各花多少时间。 |
 | 用二进制向量粗筛 | 暂缓 | 1,024 维按每维 1 位只占 128 字节，但第一轮漏掉的答案，精排也找不回来。还得多维护一份索引。 |
-
-### 公版路线
-
-评估其他方案时，先看能否在选前 K 名之前过滤。比如距离最近的十篇都是草稿，只搜已发布的笔记时，仍应找到排在第十一的正式稿。
-
-| 公版方案 | 现在怎么选 | 能省什么，还差什么 |
-| :--- | :--- | :--- |
-| [sqlite-vector](https://github.com/sqliteai/sqlite-vector/tree/1.2.0) | 尚未接入 | 可用索引副本比较过滤效果和漏检率。 |
-| [Lindera 词典分词](https://github.com/lindera/lindera-sqlite) | 继续逐字检索 | 分词可能改善中日韩复合词检索，但要额外下载词典、重建全文索引。先用短词、专名和混写查询比较准确率。 |
-
-<details>
-<summary>旧版 sqlite-vec 索引的上游资料</summary>
-
-- [打包](https://github.com/asg017/sqlite-vec/issues/387)、[AVX2](https://github.com/asg017/sqlite-vec/pull/379)、[NEON](https://github.com/asg017/sqlite-vec/pull/377)、[CPU 检测](https://github.com/asg017/sqlite-vec/pull/307)
-- [整块过滤](https://github.com/asg017/sqlite-vec/pull/330)、[前 K 名](https://github.com/asg017/sqlite-vec/pull/378)、[距离精度](https://github.com/asg017/sqlite-vec/pull/376)
-- [DiskANN](https://github.com/asg017/sqlite-vec/pull/348)、[IVF](https://github.com/asg017/sqlite-vec/pull/350)、[行过滤](https://github.com/asg017/sqlite-vec/issues/308)、[距离限制](https://github.com/asg017/sqlite-vec/pull/316)
-
-</details>
-
-### 哪些本地代码可以退役
-
-| 可以删什么 | 等谁补上 | 什么时候删 |
-| :--- | :--- | :--- |
-| `scripts/musl-compat.h` 和强制引入参数 | sqlite-vec [#314](https://github.com/asg017/sqlite-vec/issues/314) | 去掉补丁后，Linux x86-64 和 ARM64 的 musl 静态包都能编译、运行。 |
-| 结构分块前折叠内联图片的代码 | [text-splitter #1434](https://github.com/benbrandt/text-splitter/issues/1434) | 上游能跳过 `data:image`，原文行号、分块边界和 `text_hash` 都不变。默认 `window` 仍保留这项处理。 |
-| 指定 `actions/checkout` 版本的配置 | [cargo-dist #2508](https://github.com/axodotdev/cargo-dist/pull/2508) 已合并 | 项目用的生成器默认输出 v7，发布目标的打包和安装都跑通。 |
-| 截断日志用的 `diaglog::floor_char_slice` | Rust 1.91 的 [`str::floor_char_boundary`](https://doc.rust-lang.org/std/primitive.str.html#method.floor_char_boundary) | 最低 Rust 版本升到 1.91，按字节截断时中文和表情仍然完整。 |
-
-[怎样比较新旧方案的准确率、耗时和索引成本](docs/ARCHITECTURE.md#upgrade-and-retirement-criteria)
 
 ## 更新日志与许可
 

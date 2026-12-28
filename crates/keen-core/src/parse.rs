@@ -32,17 +32,6 @@ pub fn doc_hash_of(raw: &str) -> String {
     sha256_hex(strip_bom(raw).as_bytes())
 }
 
-/// Parse a markdown document into just its body.
-///
-/// Strips a UTF-8 BOM and runs the frontmatter split, then returns the body
-/// slice. The YAML is never parsed: callers that only need the text after the
-/// closing fence (or the whole document when there is none) pay for nothing
-/// more.
-pub(crate) fn body_of_raw(raw: &str) -> &str {
-    let (_, body, _) = split_frontmatter(strip_bom(raw));
-    body
-}
-
 /// Parse a markdown document.
 ///
 /// `path` must be the vault-relative path using forward slashes.
@@ -775,18 +764,6 @@ mod tests {
         let d = parse_document("x.md", raw, 0, 0);
         assert_eq!(d.body, "body\n");
         assert_eq!(d.body_first_line, 5);
-    }
-
-    #[test]
-    fn body_of_raw_strips_bom_and_frontmatter_without_touching_yaml() {
-        // BOM + frontmatter.
-        assert_eq!(body_of_raw("\u{feff}---\ntype: note\n---\n# T\nbody\n"), "# T\nbody\n");
-        // No frontmatter at all: the whole document, unchanged.
-        assert_eq!(body_of_raw("# T\nbody\n"), "# T\nbody\n");
-        // An unterminated header is all body, BOM still stripped.
-        assert_eq!(body_of_raw("\u{feff}---\nnot closed\n"), "---\nnot closed\n");
-        // `--- stuff` does not close the block.
-        assert_eq!(body_of_raw("---\nkey: v\n--- stuff\n---\nbody\n"), "body\n");
     }
 
     #[test]

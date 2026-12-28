@@ -7,18 +7,6 @@ use anyhow::{bail, ensure, Context, Result};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension};
 
-pub(crate) fn import_legacy(conn: &Connection, dims: usize, quant: &str, rows: &[(i64, Vec<u8>)]) -> Result<()> {
-    crate::turso_store::write(conn, |db| {
-        crate::turso_store::insert(db, rows.iter().map(|(id, raw)| {
-            let blob = turso_codec::pack(raw, dims, quant).with_context(|| format!(
-                "{}; use the previous Keen to rebuild this note with --path, --force and --no-embed before retrying migration",
-                location(conn, *id)
-            ))?;
-            Ok((*id, blob))
-        }))
-    })
-}
-
 pub(crate) fn location(conn: &Connection, id: i64) -> String {
     let path = conn.query_row(
         "SELECT c.path FROM vectors v JOIN chunks c USING(chunk_id) WHERE v.rowid=?1",
@@ -30,25 +18,14 @@ pub(crate) fn location(conn: &Connection, id: i64) -> String {
     }
 }
 
-/// Read-only compatibility with a pre-0.7 collection.
-pub fn encode_expr(dims: usize, quant: &str) -> String {
-    let sliced = format!("vec_normalize(vec_slice(vec_f32(?{{BLOB}}), 0, {dims}))");
-    match quant {
-        "int8" => format!("vec_quantize_int8({sliced}, 'unit')"),
-        // `f32` is stored as-is in a `float[N]` column (`schema::vec_column_type`).
-        _ => sliced,
-    }
-}
-
-/// Validate the prefix before MRL normalization for this collection.
-pub(crate) fn validate_embedding_prefix(vector: &[f32], dims: usize) -> Result<()> {
+/// Return the norm of the exact prefix stored in this collection.
+pub(crate) fn validate_embedding_prefix(vector: &[f32], dims: usize) -> Result<f32> {
     let Some(prefix) = vector.get(..dims) else {
         bail!("embedding length {} is shorter than storage dimension {dims}", vector.len());
     };
-    if !crate::provider::valid_embedding(prefix) {
-        bail!("invalid embedding prefix for storage dimension {dims}: expected a finite, nonzero f32 L2 norm");
-    }
-    Ok(())
+    crate::provider::embedding_norm(prefix).with_context(|| format!(
+        "invalid embedding prefix for storage dimension {dims}: expected a finite, nonzero f32 L2 norm"
+    ))
 }
 
 /// Insert or replace a vector for `rowid`.
@@ -88,27 +65,13 @@ pub(crate) fn knn_with_filter(
     filter: Option<&CompiledFilter>,
     exclusions: Option<&PushdownExclusions>,
 ) -> Result<Neighbors> {
-    validate_embedding_prefix(query, dims)?;
+    let encoded = turso_codec::encode(query, dims, quant)?;
     let _snapshot = conn.is_autocommit().then(|| conn.unchecked_transaction()).transpose()?;
-    let legacy = schema::is_legacy(conn)?;
-    let mut args = Vec::new();
-    if legacy {
-        args.extend([Value::Blob(f32_blob(query)), Value::Integer(k.max(1) as i64)]);
-    }
-    let eligible = eligible_sql(&mut args, filter, exclusions);
-    if legacy {
-        let expr = encode_expr(dims, quant).replace("{BLOB}", "1");
-        let mut sql = format!("SELECT rowid,distance FROM vec WHERE embedding MATCH {expr} AND k=?2");
-        if let Some(ids) = eligible { sql.push_str(&format!(" AND rowid IN ({ids})")); }
-        sql.push_str(" ORDER BY distance");
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| Ok((r.get(0)?, r.get(1)?)))?;
-        return Ok(Neighbors { rows: rows.collect::<rusqlite::Result<_>>()?, first_invalid: None });
-    }
     if !conn.query_row("SELECT EXISTS(SELECT 1 FROM vec)", [], |r| r.get::<_,bool>(0))? { return Ok(Neighbors::default()); }
     let (width, encoding) = shape(conn)?;
     ensure!(dims == width && encoding == quant, "vector profile mismatch");
-    let ids = if let Some(sql) = eligible {
+    let mut args = Vec::new();
+    let ids = if let Some(sql) = eligible_sql(&mut args, filter, exclusions) {
         // Exclude pending mappings before estimating selectivity or opening Turso.
         let mut stmt = conn.prepare(&format!("{sql} AND {}", has_vector_sql("v.rowid")))?;
         let mut ids = stmt.query_map(rusqlite::params_from_iter(args), |r| r.get::<_, i64>(0))?
@@ -117,7 +80,7 @@ pub(crate) fn knn_with_filter(
         ids.sort_unstable();
         Some(ids)
     } else { None };
-    turso_store::nearest(conn, turso_codec::encode(query, dims, quant)?, dims, quant, k.max(1), ids.as_deref())
+    turso_store::nearest(conn, encoded, dims, quant, k.max(1), ids.as_deref())
 }
 
 fn eligible_sql(
@@ -183,7 +146,7 @@ pub fn write_embeddings(
 fn atomic(conn: &Connection, change: impl FnOnce() -> Result<()>) -> Result<()> {
     conn.execute_batch("SAVEPOINT keen_vectors")?;
     let result = (|| {
-        ensure!(!schema::is_legacy(conn)?, "run keen migrate before writing");
+        schema::check_version(conn)?;
         change()?;
         Ok(conn.execute_batch("RELEASE keen_vectors")?)
     })();
@@ -392,7 +355,7 @@ pub fn any_stored(conn: &Connection) -> bool {
 pub const REUSABLE_VECTOR_SQL: &str = "SELECT v.rowid FROM vectors v
       WHERE v.vhash = ?1 AND EXISTS (SELECT 1 FROM vec e WHERE e.rowid = v.rowid)";
 
-/// Read the first usable blob for this hash. An invalid legacy row may share
+/// Read the first usable blob for this hash. A damaged row may share
 /// the hash of a valid vector produced by a later embedding pass.
 pub(crate) fn find_reusable(
     conn: &Connection,
@@ -404,7 +367,7 @@ pub(crate) fn find_reusable(
     let mut rows = stmt.query([vhash])?;
     while let Some(row) = rows.next()? {
         if let Some(blob) = read_blob(conn, row.get(0)?)? {
-            if reusable_blob(&blob, dims, quant) {
+            if turso_codec::decode(&blob, dims, quant).is_ok() {
                 return Ok(Some(blob));
             }
         }
@@ -412,19 +375,13 @@ pub(crate) fn find_reusable(
     Ok(None)
 }
 
-/// Return already quantized bytes, suitable for exact reuse without embedding.
+/// Read the original Turso BLOB, including its encoding and scale.
 pub fn read_blob(conn: &Connection, rowid: i64) -> Result<Option<Vec<u8>>> {
     let _snapshot = conn.is_autocommit().then(|| conn.unchecked_transaction()).transpose()?;
-    if schema::is_legacy(conn)? {
-        return Ok(conn.query_row("SELECT embedding FROM vec WHERE rowid=?1", [rowid], |r| r.get(0)).optional()?);
-    }
     if !conn.query_row("SELECT EXISTS(SELECT 1 FROM vec WHERE rowid=?1)", [rowid], |r| r.get::<_, bool>(0))? {
         return Ok(None);
     }
-    let blob = turso_store::get(conn, rowid)?.context("missing Turso vector")?;
-    let (dims, quant) = shape(conn)?;
-    if quant == "f32" { return Ok(Some(blob)); }
-    Ok(Some(turso_codec::unpack(&blob, dims, &quant)?))
+    Ok(Some(turso_store::get(conn, rowid)?.context("missing Turso vector")?))
 }
 
 /// `(vhash, bytes)` of a usable stored vector for one chunk, if any.
@@ -438,25 +395,14 @@ pub(crate) fn stored_for_chunk(
         "SELECT vhash, rowid FROM vectors WHERE chunk_id=?1", [chunk_id], |r| Ok((r.get(0)?, r.get(1)?)),
     ).optional()?;
     let Some((hash, id)) = stored else { return Ok(None) };
-    Ok(read_blob(conn, id)?.filter(|b| reusable_blob(b, dims, quant)).map(|b| (hash, b)))
-}
-
-fn reusable_blob(blob: &[u8], dims: usize, quant: &str) -> bool {
-    match quant {
-        "f32" => {
-            dims.checked_mul(size_of::<f32>()) == Some(blob.len())
-                && crate::provider::valid_embedding(&blob_to_f32(blob))
-        }
-        "int8" => blob.len() == dims && blob.iter().any(|&byte| byte != 0),
-        _ => false,
-    }
+    Ok(read_blob(conn, id)?.filter(|b| turso_codec::decode(b, dims, quant).is_ok()).map(|b| (hash, b)))
 }
 
 /// Reuse original bytes without a second quantization step.
 pub fn store_blob(conn: &Connection, rowid: i64, blob: &[u8], quant: &str) -> Result<()> {
     let (dims, _) = shape(conn)?;
-    let encoded = turso_codec::pack(blob, dims, quant)?;
-    persist(conn, dims, quant, std::iter::once(Ok((rowid, encoded))))
+    turso_codec::decode(blob, dims, quant)?;
+    persist(conn, dims, quant, std::iter::once(Ok((rowid, blob.to_vec()))))
 }
 
 /// Delete the vector of a chunk (found through the `vectors` map).
@@ -490,30 +436,6 @@ pub fn blob_to_f32(b: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-/// L2-normalize in place. Safe on a zero vector (leaves it untouched).
-pub fn normalize(v: &mut [f32]) {
-    let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-    if norm > f32::EPSILON {
-        for x in v.iter_mut() {
-            *x /= norm;
-        }
-    }
-}
-
-/// Client-side truncation mirror of `encode_expr`, used for validation tests.
-pub fn truncate_normalized(v: &[f32], dims: usize) -> Vec<f32> {
-    let mut out: Vec<f32> = v.iter().take(dims).cloned().collect();
-    normalize(&mut out);
-    out
-}
-
-pub fn validate_dims(actual: usize, expected: usize) -> Result<()> {
-    if actual != expected {
-        bail!("vector length {actual} != storage dimension {expected}");
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -526,12 +448,35 @@ mod tests {
     }
 
     #[test]
-    fn encode_expr_matches_measured_api() {
-        let e = encode_expr(512, "int8");
-        assert!(e.contains("vec_quantize_int8"), "{e}");
-        assert!(e.contains("vec_slice"), "{e}");
-        assert!(e.contains("vec_normalize"), "{e}");
-        assert!(!e.contains("vec_quantize_i8("), "the nonexistent function must never appear: {e}");
+    fn wide_turso_vectors_round_trip_across_pages() -> Result<()> {
+        for quant in ["int8", "f32"] {
+            let p = tmpdb(&format!("wide-{quant}"));
+            let dims = 32_769;
+            let mut v = vec![0.; dims];
+            v[dims - 1] = 1.;
+            write_embeddings(&open_rw(&p, dims, quant)?, dims, quant, &[(1, v.clone())])?;
+            let conn = schema::open_ro(&p)?;
+            assert_eq!(knn(&conn, &v, dims, quant, 1)?, [(1, 0.)]);
+            drop(conn);
+            std::fs::remove_file(p)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn int8_reuse_preserves_the_native_turso_payload() -> Result<()> {
+        let p = tmpdb("native-copy");
+        let conn = open_rw(&p, 3, "int8")?;
+        put(&conn, 1, &f32_blob(&[3., -4., 0.]), 3, "int8")?;
+        let original = turso_store::get(&conn, 1)?.unwrap();
+        assert_eq!(read_blob(&conn, 1)?.unwrap(), original);
+        store_blob(&conn, 2, &original, "int8")?;
+        assert_eq!(turso_store::get(&conn, 2)?.unwrap(), original);
+        assert!(store_blob(&conn, 3, &[1, 2, 3], "int8").is_err());
+        assert_eq!(count_vectors(&conn)?, 2);
+        drop(conn);
+        std::fs::remove_file(p)?;
+        Ok(())
     }
 
     #[test]
@@ -574,9 +519,7 @@ mod tests {
         let p = tmpdb("batch-zero-prefix");
         let conn = open_rw(&p, 4, "f32").unwrap();
         let valid = vec![1.0, 0.0, 0.0, 0.0];
-        let retained = truncate_normalized(&ZERO_PREFIX, 4);
-
-        let result = write_embeddings(&conn, 4, "f32", &[(1, valid), (2, retained)]);
+        let result = write_embeddings(&conn, 4, "f32", &[(1, valid), (2, ZERO_PREFIX.to_vec())]);
         assert!(result.is_err(), "invalid prefix was accepted: {result:?}");
         assert_eq!(count_vectors(&conn).unwrap(), 0, "failed batch must leave no vector rows");
         let tx = conn.unchecked_transaction().unwrap();
@@ -620,9 +563,7 @@ mod tests {
 
     #[test]
     fn mrl_truncation_renormalizes() {
-        let mut v = vec![0.6, 0.8, 0.0, 0.0];
-        normalize(&mut v);
-        let t = truncate_normalized(&v, 2);
+        let t = blob_to_f32(&turso_codec::encode(&[3., 4., 99.], 2, "f32").unwrap());
         let norm: f32 = t.iter().map(|x| x * x).sum::<f32>().sqrt();
         assert!((norm - 1.0).abs() < 1e-5, "norm={norm}");
         assert_eq!(t.len(), 2);
@@ -633,12 +574,6 @@ mod tests {
         assert!((distance_to_sim(0.0) - 1.0).abs() < 1e-6);
         assert!((distance_to_sim(2.0) - 0.0).abs() < 1e-6);
         assert_eq!(distance_to_sim(5.0), 0.0);
-    }
-
-    #[test]
-    fn validate_dims_rejects_mismatch() {
-        assert!(validate_dims(8, 8).is_ok());
-        assert!(validate_dims(4, 8).is_err());
     }
 
     #[test]
@@ -686,11 +621,14 @@ mod tests {
         )?;
         let mut q = [0.0; 1024];
         q[0] = 1.0;
-        let mut blob = [0_u8; 1024];
-        blob[0] = 100;
+        let vector = |i: u8| {
+            let mut v = [0.; 1024];
+            v[0] = 100.;
+            v[1] = f32::from(i);
+            turso_codec::encode(&v, 1024, "int8")
+        };
         for i in 1..=79 {
-            blob[1] = i;
-            store_blob(&conn, 500 - i64::from(i), &blob, "int8")?;
+            store_blob(&conn, 500 - i64::from(i), &vector(i)?, "int8")?;
         }
         let search = |input: &str, k, excl: Option<&PushdownExclusions>| {
             let f = crate::filter::compile(input, "c")?;
@@ -719,10 +657,9 @@ mod tests {
         let excl = pushdown_bare_exclusions(&["blocked".into()], Default::default());
         assert_eq!(bits(search(exact, 80, Some(&excl))?), expected);
         assert!(store_blob(&conn, 420, &[0;1024], "int8").is_err());
-        store_blob(&conn, 420, &blob, "int8")?;
+        store_blob(&conn, 420, &vector(79)?, "int8")?;
         assert_eq!(bits(search(exact, 80, None)?), bits(search(exact, 400, None)?));
-        blob[1] = 80;
-        store_blob(&conn, 420, &blob, "int8")?;
+        store_blob(&conn, 420, &vector(80)?, "int8")?;
         let eighty = bits(search(exact, 400, None)?);
         assert_eq!(eighty.len(), 80);
         assert_eq!(bits(search(exact, 80, None)?), eighty);

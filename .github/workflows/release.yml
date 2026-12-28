@@ -127,16 +127,6 @@ jobs:
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
             echo "$HOME/.cargo/bin" >> $GITHUB_PATH
           fi
-      - name: "Set musl C flags for sqlite-vec"
-        if: "contains(matrix.targets, 'x86_64-unknown-linux-musl') || contains(matrix.targets, 'aarch64-unknown-linux-musl')"
-        run: |
-          target="$(uname -m)_unknown_linux_musl"
-          {
-            echo "CC_$target=musl-gcc"
-            echo "CC_SHELL_ESCAPED_FLAGS=1"
-            echo "CFLAGS_$target=-include \"$GITHUB_WORKSPACE/scripts/musl-compat.h\""
-          } >> "$GITHUB_ENV"
-        shell: "bash"
       - uses: swatinem/rust-cache@v2
         with:
           key: ${{ join(matrix.targets, '-') }}

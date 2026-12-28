@@ -4,7 +4,7 @@
 //! `keen_search {"limit": 0}` fail with the same reason instead of one surface
 //! clamping and the other erroring.
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use keen_core::config::Config;
 use keen_core::model::CollectionStats;
 pub use keen_core::search::{MAX_CONTEXT_CHUNKS, MAX_LIMIT};
@@ -19,11 +19,7 @@ pub const MAX_GET_IDS: usize = 50;
 pub const MAX_WINDOW_LINES: usize = 2000;
 /// Window size when only `from_line` is given.
 pub const DEFAULT_WINDOW_LINES: usize = 400;
-/// Vector column width for a collection that never stores a vector.
-///
-/// The schema always creates a `vec0` table and the profile hash includes its
-/// width, so a collection indexed without an embedder still needs some width;
-/// 8 keeps the empty table tiny.
+/// Offline indexes still need a positive dimension in the stored profile.
 pub const PLACEHOLDER_DIMS: usize = 8;
 
 /// Range checks shared by `keen search` and the `keen_search` tool.
@@ -138,9 +134,6 @@ pub fn collection_check(s: &CollectionStats, embed_configured: bool) -> Value {
     if s.profile_mismatch {
         detail.push_str(" profile_mismatch (restore the embedding profile or rebuild in a fresh index directory)");
     }
-    if s.vector_backend == "sqlite-vec" {
-        detail.push_str(&format!(" legacy read-only index (run keen migrate --collection {})", s.name));
-    }
     if s.failed_documents > 0 {
         detail.push_str(&format!(" failed_documents={} (repair and re-index)", s.failed_documents));
     }
@@ -159,8 +152,6 @@ pub fn collection_check(s: &CollectionStats, embed_configured: bool) -> Value {
 pub fn status_report(cfg: &Config, index_dir: &Path) -> Value {
     let engine = Engine::new(cfg, index_dir.to_path_buf());
     let stats = engine.status();
-    let modern = stats.iter().any(|s| s.vector_backend == "turso");
-    let legacy = stats.iter().any(|s| s.vector_backend == "sqlite-vec");
     let sw = keen_core::switches::Switches::resolve(cfg, None, keen_core::switches::Mode::Hybrid);
     let mut capabilities = keen_core::mechanisms::capabilities_with_switches(cfg, index_dir, &sw);
     if stats.iter().any(|s| s.profile_mismatch || (s.error.is_some() && !s.stale)) {
@@ -175,9 +166,7 @@ pub fn status_report(cfg: &Config, index_dir: &Path) -> Value {
         "index_dir": index_dir.display().to_string(),
         "full_blood": sw.full_blood,
         "vectors_enabled": cfg.vectors_enabled(),
-        "vector_backend": match (modern, legacy) {
-            (true, true) => "mixed", (false, true) => "sqlite-vec", _ => "turso",
-        },
+        "vector_backend": "turso",
         "reranker_enabled": sw.rerank,
         "switches": sw.states,
         "mechanisms": keen_core::mechanisms::global_with_switches(cfg, &sw),
@@ -742,8 +731,7 @@ fn get_by_path_chunks(
 
     let mut kept: Vec<Value> = Vec::new();
     let mut kept_sum = 0usize;
-    // Older indexes only cover path. Keep the bodies out of SQLite's seq
-    // sort too, then fetch just the prefix and the first item that won't fit.
+    // Keep bodies out of the seq sort. Fetch only the prefix and the first item that won't fit.
     let mut order = conn.prepare("SELECT id, line_start FROM chunks WHERE path = ?1 ORDER BY seq")?;
     let mut body = conn.prepare(
         "SELECT seq, line_start, line_end, heading, text FROM chunks WHERE id = ?1",
@@ -1014,11 +1002,10 @@ fn find_document<'c>(
             Err(e) => unreadable.push(format!("{}: {e:#}", c.name)),
         }
     }
-    let mut msg = format!("not_found: `{rel}` is not an indexed document in {}", names(cs));
     if !unreadable.is_empty() {
-        msg.push_str(&format!(" (unreadable: {})", unreadable.join("; ")));
+        bail!("unreadable: could not look up `{rel}` in {}", unreadable.join("; "));
     }
-    Err(anyhow!(msg))
+    bail!("not_found: `{rel}` is not an indexed document in {}", names(cs))
 }
 
 /// List frontmatter keys and their most common values in a collection.

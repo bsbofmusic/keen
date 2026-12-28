@@ -470,7 +470,13 @@ impl<'a> Engine<'a> {
                 let paths = scored.iter().filter(|h| h.collection == *name).map(|h| h.path.as_str());
                 let mut paths = paths.peekable();
                 if paths.peek().is_none() { continue; }
-                let degrees = crate::backlink::indegrees_for(conn, paths);
+                let degrees = match crate::backlink::indegrees_for(conn, paths) {
+                    Ok(degrees) => degrees,
+                    Err(err) => {
+                        trace.notes.push(format!("backlink_unavailable:{name}: {err:#}"));
+                        continue;
+                    }
+                };
                 for h in scored.iter_mut().filter(|h| h.collection == *name) {
                     if let Some(&degree) = degrees.get(&h.path) {
                         h.score_breakdown.as_mut().unwrap().backlink_boost = crate::backlink::boost(degree);
@@ -1696,9 +1702,6 @@ impl<'a> Engine<'a> {
         };
         let dims = self.cfg.dims_for(collection);
 
-        if schema::is_legacy(&conn).unwrap_or(false) {
-            slot.notes.push(format!("legacy_index:{name}:run keen migrate --collection {name}"));
-        }
         // Cheap existence probe, not a count: these tables hold hundreds of
         // thousands of rows and the answer is only "any at all".
         let stored_vectors = collection.embed && vector::any_stored(&conn);
@@ -1902,21 +1905,14 @@ impl<'a> Engine<'a> {
     /// A suffix alone never establishes ownership. Even read-only SQLite can
     /// create WAL/SHM files, so inspect only the checkpointed main database.
     fn orphan_index(path: PathBuf, collection: Option<&str>) -> Option<OrphanIndex> {
-        use rusqlite::OpenFlags;
         let main = path.symlink_metadata().ok()?;
         if !main.is_file() {
             return None;
         }
         let raw = path.to_str()?;
-        // Escape URI delimiters, including a possible leading // authority.
-        let uri = raw.replace('%', "%25").replace('?', "%3F").replace('#', "%23").replace("//", "%2F%2F");
-        let conn = rusqlite::Connection::open_with_flags(
-            format!("file:{uri}?immutable=1"),
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
-        ).ok()?;
+        let conn = schema::open_immutable(&path).ok()?;
         let (kind, name, suffixes): (_, _, &[&str]) = if let Some(name) = collection {
-            schema::is_legacy(&conn).ok()?;
-            conn.prepare("SELECT docs.path, chunks.chunk_id FROM docs JOIN chunks USING(path)").ok()?;
+            schema::check_version(&conn).ok()?;
             ("collection", name, &["-wal", "-shm", ".sync"])
         } else {
             if !crate::qcache::QueryCache::owns_database(&conn) {
@@ -1930,9 +1926,8 @@ impl<'a> Engine<'a> {
             let sidecar = PathBuf::from(format!("{raw}{suffix}"));
             match sidecar.symlink_metadata() {
                 Ok(m) if m.is_file() => {
-                    // A cache has no application ID. Uncheckpointed changes
-                    // could include unrelated tables invisible to this probe.
-                    if collection.is_none() && *suffix == "-wal" && m.len() != 0 {
+                    // An immutable probe cannot see ownership changes in the WAL.
+                    if *suffix == "-wal" && m.len() != 0 {
                         return None;
                     }
                     bytes += m.len();
@@ -3901,10 +3896,10 @@ groups = [["K8s", "Kubernetes"]]"#,
         let (idx, _cfg) = build("graph", "");
         let db = idx.join("collections/wiki.sqlite");
         let conn = crate::schema::open_ro(&db).unwrap();
-        let deg = crate::backlink::indegrees(&conn);
+        let deg = crate::backlink::indegrees(&conn).unwrap();
         assert_eq!(deg.get("concepts/hub.md"), Some(&2), "two notes link here: {deg:?}");
         assert!(!deg.contains_key("notes/leaf.md"), "nothing links to the leaf");
-        assert_eq!(crate::backlink::count_links(&conn), 2);
+        assert_eq!(crate::backlink::count_links(&conn).unwrap(), 2);
     }
 
     #[test]
@@ -4163,6 +4158,20 @@ groups = [["K8s", "Kubernetes"]]"#,
         assert!(e.orphan_indexes().unwrap().is_empty());
         assert!(e.prune_orphans().unwrap().is_empty());
         assert!(path.exists());
+    }
+
+    #[test]
+    fn prune_skips_a_collection_with_an_uncheckpointed_owner_change() {
+        let (idx, cfg) = build("orphans-wal", "");
+        let e = Engine::new(&cfg, idx);
+        let path = e.db_path("detached");
+        let conn = schema::open_rw(&path, 8, "int8").unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA application_id=99887;").unwrap();
+        assert!(schema::check_version(&schema::open_immutable(&path).unwrap()).is_ok());
+        assert!(schema::check_version(&conn).is_err());
+        assert!(e.orphan_indexes().unwrap().is_empty());
+        assert!(e.prune_orphans().unwrap().is_empty());
+        assert!(path.exists() && path.with_extension("sqlite-wal").exists());
     }
 
     #[test]

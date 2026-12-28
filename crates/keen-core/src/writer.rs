@@ -129,21 +129,8 @@ pub struct EmbedPass<'a> {
 /// `chunks.heading` and the FTS rows are rewritten and no vector is re-embedded.
 pub const FORMAT_REV: &str = "3";
 
-/// `meta` key recording the chunking strategy the whole collection was last
-/// fully cut with. Absent means "built before strategies existed", i.e. the
-/// historical default `Window`.
+/// Strategy used in the most recent complete scan.
 pub const CHUNK_STRATEGY_META: &str = "chunk_strategy";
-
-/// Tokenizer stream revision for contentless `fts` rows.
-///
-/// Separate from `FORMAT_REV` so a tokenizer improvement refreshes only the
-/// affected FTS rows in place from stored `chunks` + `docs`, without
-/// re-chunking files or touching any vector.
-///
-/// Revision 2: uppercase abbreviation splits (`HTTPServer`) and supplementary
-/// CJK planes (Ext B–I, G, H).
-pub const FTS_REV: &str = "2";
-pub const FTS_META: &str = "fts_rev";
 
 /// Largest Markdown file the indexer reads. A note this size is an export or a
 /// log, not a note; reading it whole (plus per-character offsets for chunking)
@@ -278,27 +265,12 @@ pub fn read_doc_bounded(path: &Path, max_bytes: u64) -> Result<(String, FileStam
 /// Open a collection DB read-write and resolve the format under its sync lock.
 fn prepare_db(plan: &IndexPlan<'_>) -> Result<(Connection, IndexFormat)> {
     let conn = open_rw(plan.db_path, plan.dims, plan.quant)?;
-    let stored_strategy = get_meta(&conn, CHUNK_STRATEGY_META);
     let format_changed = get_meta(&conn, "format_rev").as_deref() != Some(FORMAT_REV)
-        || stored_strategy.as_deref().unwrap_or(crate::chunk::Strategy::Window.as_str())
-            != plan.chunk.strategy.as_str();
-
+        || get_meta(&conn, CHUNK_STRATEGY_META).as_deref() != Some(plan.chunk.strategy.as_str());
     let format = prepare_profile(&conn, plan, format_changed)?;
-    // Old rows keep their epoch seconds for recency and acquire the subsecond
-    // stamp on the first content check. Only the writer reads the new column.
-    if !conn.column_exists(Some("main"), "docs", "mtime_subsec_ns")? {
-        conn.execute("ALTER TABLE docs ADD COLUMN mtime_subsec_ns INTEGER", [])?;
-    }
-    // An empty index has no legacy targets to extract. Mark it before the
-    // first document commit so even an interrupted build only needs resolution.
-    conn.execute(
-        "INSERT INTO meta(k, v) SELECT ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM docs)
-         ON CONFLICT(k) DO NOTHING",
-        [crate::backlink::LINKS_META, crate::backlink::LINKS_DIRTY],
-    )?;
     // Documents commit independently. Invalidate the old format before the
     // first recut, even for --path, so reverting the strategy cannot hide a
-    // partly migrated collection behind unchanged file stamps.
+    // partly recut collection behind unchanged file stamps.
     if format_changed {
         conn.execute("DELETE FROM meta WHERE k = 'format_rev'", [])?;
     }
@@ -327,11 +299,10 @@ fn prepare_profile(conn: &Connection, plan: &IndexPlan<'_>, changed: bool) -> Re
         if existing != want_profile {
             anyhow::bail!(
                 "collection `{}` was built with profile {} but this run wants {}. \
-                 Delete {} and re-index, or restore the previous provider settings.",
+                 Restore the previous provider settings or rebuild in a fresh --index-dir.",
                 plan.collection,
                 existing.get(..12).unwrap_or(&existing),
-                &want_profile[..12],
-                plan.db_path.display()
+                &want_profile[..12]
             );
         }
     }
@@ -355,7 +326,6 @@ fn prepare_profile(conn: &Connection, plan: &IndexPlan<'_>, changed: bool) -> Re
 fn publish_format(conn: &Connection, chunk: ChunkOptions) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
     upsert_meta(&tx, CHUNK_STRATEGY_META, chunk.strategy.as_str())?;
-    upsert_meta(&tx, FTS_META, FTS_REV)?;
     upsert_meta(&tx, "format_rev", FORMAT_REV)?;
     Ok(tx.commit()?)
 }
@@ -666,7 +636,7 @@ pub fn index_paths(
         upsert_meta(&conn, "built_at", &now_iso())?;
     }
 
-    finalize_links(&conn, &mut report, Some(plan.vault_root))?;
+    finalize_links(&conn, &mut report)?;
     if fresh_db {
         publish_format(&conn, plan.chunk)?;
     }
@@ -817,9 +787,6 @@ fn run_full_index(plan: &IndexPlan<'_>, mode: IndexMode) -> Result<(IndexReport,
     }
     let (conn, format) = prepare_db(plan)?;
 
-    if !format.changed {
-        refresh_fts_if_needed(&conn)?;
-    }
     let remaining_retry = load_failed_docs(&conn);
     let mut known = HashMap::new();
     {
@@ -1089,7 +1056,7 @@ fn run_prescan_plan(
         upsert_meta(conn, "built_at", &now_iso())?;
     }
 
-    finalize_links(conn, &mut report, Some(plan.vault_root))?;
+    finalize_links(conn, &mut report)?;
     publish_format(conn, plan.chunk)?;
     if report.indexed + report.updated + report.removed + report.embedded > 0
         || read_cached_stats(conn).is_none()
@@ -1100,34 +1067,21 @@ fn run_prescan_plan(
     Ok(report)
 }
 
-/// Commit the need to resolve edges with each document change. Missing and
-/// older revisions must still trigger a full target backfill.
+/// Commit the retry marker in the same transaction as the edited document.
 fn mark_links_dirty(tx: &rusqlite::Transaction<'_>) -> Result<()> {
-    use crate::backlink::{LINKS_DIRTY, LINKS_META, LINKS_REV};
-    tx.prepare_cached("UPDATE meta SET v = ?1 WHERE k = ?2 AND v = ?3")?
-        .execute([LINKS_DIRTY, LINKS_META, LINKS_REV])?;
+    use crate::backlink::{LINKS_DIRTY, LINKS_META};
+    tx.prepare_cached("UPDATE meta SET v=?2 WHERE k=?1 AND v<>?2")?
+        .execute([LINKS_META, LINKS_DIRTY])?;
     Ok(())
 }
 
-/// Resolve the backlink edge table once per run when anything changed or the
-/// index predates `links_rev`. Idle runs keep their existing edges in O(1).
-///
-/// On a `links_rev` upgrade the source documents are still on disk, so backfill
-/// re-reads their real wikilinks (code fences excluded) rather than trusting the
-/// reconstructed chunk text — without touching a single vector.
-fn finalize_links(conn: &Connection, report: &mut IndexReport, vault_root: Option<&Path>) -> Result<()> {
-    let links_meta = get_meta(conn, crate::backlink::LINKS_META);
-    let needs_links = report.indexed + report.updated + report.removed > 0
-        || links_meta.as_deref() != Some(crate::backlink::LINKS_REV);
-    if !needs_links {
-        report.links_resolved = crate::backlink::count_links(conn);
+fn finalize_links(conn: &Connection, report: &mut IndexReport) -> Result<()> {
+    use crate::backlink::{count_links, rebuild_links, LINKS_META, LINKS_REV};
+    if get_meta(conn, LINKS_META).as_deref() == Some(LINKS_REV) {
+        report.links_resolved = count_links(conn)?;
         return Ok(());
     }
-    let res = crate::backlink::backfill_targets_if_needed_from_vault(conn, vault_root).and_then(|_| {
-        upsert_meta(conn, crate::backlink::LINKS_META, crate::backlink::LINKS_DIRTY)?;
-        crate::backlink::rebuild_links(conn)
-    });
-    match res {
+    match rebuild_links(conn) {
         Ok(n) => report.links_resolved = n,
         Err(e) => {
             report.errors += 1;
@@ -1279,7 +1233,7 @@ fn write_document(
 
     let fields = FtsFields { path: &doc.path, title: doc.title.as_deref(), metadata: &doc.frontmatter,
         tags: doc.frontmatter.tags.join(" ") };
-    // Go through Value to keep the stored key order stable on old indexes.
+    // Go through Value for a deterministic key order.
     let meta_json = serde_json::to_value(&doc.frontmatter)?.to_string();
 
     for chunk in chunks.iter() {
@@ -1535,11 +1489,7 @@ fn embed_missing(
             // Encode before writing. A valid prefix can still quantize to
             // zero. Only that batch stays pending, even after the breaker trips.
             let result = result.and_then(|vectors| {
-                vectors.into_iter().enumerate().map(|(index, mut v)| {
-                    // Preserve the document-side normalization of the legacy
-                    // writer, including its rounding at int8 bin boundaries.
-                    v.truncate(dims);
-                    crate::vector::normalize(&mut v);
+                vectors.into_iter().enumerate().map(|(index, v)| {
                     crate::turso_codec::encode(&v, dims, quant)
                         .with_context(|| format!("document embedding at index {index}"))
                 }).collect::<Result<Vec<_>>>()
@@ -1647,55 +1597,6 @@ impl FtsFields<'_> {
         ])?;
         Ok(())
     }
-}
-
-/// Unlike `format_rev`, a tokenizer revision must never force re-chunking.
-/// A single transaction publishes the affected rows and the revision together.
-fn refresh_fts_if_needed(conn: &Connection) -> Result<usize> {
-    match get_meta(conn, FTS_META).as_deref() {
-        Some(FTS_REV) => return Ok(0),
-        None | Some("1") => {}
-        Some(rev) => anyhow::bail!("unsupported FTS revision {rev}"),
-    }
-    let tx = conn.unchecked_transaction()?;
-    let mut updated = 0;
-    {
-        let mut stmt = tx.prepare(
-            "SELECT c.id, c.chunk_id, c.path, d.title, c.heading, c.text, c.meta_json
-             FROM chunks c JOIN docs d ON d.path = c.path
-             WHERE d.active = 1",
-        )?;
-        let mut rows = stmt.query([])?;
-        let mut delete = tx.prepare("DELETE FROM fts WHERE rowid = ?1")?;
-        while let Some(row) = rows.next()? {
-            // Skip unchanged rows before allocating any strings or parsing JSON.
-            let mut affected = false;
-            for field in 2..=6 {
-                if let rusqlite::types::ValueRef::Text(s) = row.get_ref(field)? {
-                    if crate::tokenize::needs_token_refresh(std::str::from_utf8(s)?) {
-                        affected = true;
-                        break;
-                    }
-                }
-            }
-            if !affected { continue; }
-            let id = row.get::<_, i64>(0)?;
-            let meta: Frontmatter = serde_json::from_str(row.get_ref(6)?.as_str()?)
-                .with_context(|| format!("parse meta_json for chunk row {id}"))?;
-            let title: Option<String> = row.get(3)?;
-            let heading: Option<String> = row.get(4)?;
-            let fields = FtsFields {
-                path: row.get_ref(2)?.as_str()?, title: title.as_deref(), metadata: &meta,
-                tags: meta.tags.join(" "),
-            };
-            delete.execute([id])?;
-            fields.insert(&tx, id, row.get_ref(1)?.as_str()?, heading.as_deref(), row.get_ref(5)?.as_str()?)?;
-            updated += 1;
-        }
-    }
-    upsert_meta(&tx, FTS_META, FTS_REV)?;
-    tx.commit()?;
-    Ok(updated)
 }
 
 fn meta_summary(fm: &crate::model::Frontmatter) -> String {
@@ -1828,7 +1729,7 @@ pub fn collection_stats(conn: &Connection, name: &str) -> Result<crate::model::C
         docs,
         chunks,
         vectors,
-        vector_backend: if crate::schema::is_legacy(conn)? { "sqlite-vec" } else { "turso" },
+        vector_backend: "turso",
         profile_hash: profile,
         profile_mismatch: false,
         failed_documents: load_failed_docs(conn).len(),
@@ -2059,7 +1960,7 @@ mod tests {
 }
 
 /// Regressions for chunk-strategy awareness in the derived-format decision, and
-/// for the single-pass title + wikilink extraction with source-document backfill.
+/// for single-pass title and wikilink extraction.
 #[cfg(test)]
 mod strategy_and_links_tests {
     use super::*;
@@ -2198,56 +2099,6 @@ mod strategy_and_links_tests {
     }
 
     #[test]
-    fn legacy_db_without_chunk_strategy_defaults_to_window_and_stays_unchanged() {
-        let base = root("legacy");
-        let vault = base.join("vault");
-        fs::create_dir_all(&vault).unwrap();
-        fs::write(vault.join("a.md"), multichapter("旧库")).unwrap();
-        let db = base.join("c.sqlite");
-        let mk = |strategy: crate::chunk::Strategy| IndexPlan {
-            vault_root: &vault,
-            db_path: &db,
-            collection: "c",
-            scan: ScanOptions::default(),
-            chunk: ChunkOptions { strategy, ..ChunkOptions::default() },
-            dims: 8,
-            quant: "int8",
-            provider_id: "none",
-            model_id: "",
-            embed: None,
-        };
-
-        // Build; then simulate a legacy index: keep `format_rev` correct (so only
-        // the missing `chunk_strategy` key is under test) and DELETE that key.
-        index_collection(&mk(crate::chunk::Strategy::Window), IndexMode::Manual).unwrap();
-        let before = snap(&db);
-        {
-            let conn = open_rw(&db, 8, "int8").unwrap();
-            conn.execute("DELETE FROM meta WHERE k = ?1", [CHUNK_STRATEGY_META]).unwrap();
-            assert!(get_meta(&conn, CHUNK_STRATEGY_META).is_none());
-        }
-
-        // Default `Window` on a legacy (strategy-less) db must be a no-op: no
-        // re-chunk, no re-embed, zero bytes re-read.
-        let r = index_collection(&mk(crate::chunk::Strategy::Window), IndexMode::Manual).unwrap();
-        assert_eq!(r.errors, 0, "{:?}", r.first_error);
-        assert_eq!(r.unchanged, 1, "legacy default-Window db must be recognised as unchanged: {r:?}");
-        assert_eq!(r.indexed + r.updated, 0, "{r:?}");
-        assert_eq!(snap(&db), before, "no chunk may move on a zero-diff legacy run");
-
-        // Switching that same legacy db to `Markdown` now forces the rescan.
-        let r = index_collection(&mk(crate::chunk::Strategy::Markdown), IndexMode::Manual).unwrap();
-        assert_eq!(r.errors, 0, "{:?}", r.first_error);
-        assert!(r.updated >= 1, "a real strategy change must rebuild: {r:?}");
-        let conn = crate::schema::open_ro(&db).unwrap();
-        assert_eq!(
-            get_meta(&conn, CHUNK_STRATEGY_META).as_deref(),
-            Some(crate::chunk::Strategy::Markdown.as_str())
-        );
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
     fn index_paths_single_file_refresh_never_pins_chunk_strategy() {
         let base = root("paths");
         let vault = base.join("vault");
@@ -2280,8 +2131,7 @@ mod strategy_and_links_tests {
             );
         }
 
-        // Now simulate a legacy collection: drop the strategy key but keep the
-        // (correct) format_rev, and do a NON-fresh single-file refresh of b.md.
+        // Simulate an incomplete strategy change and refresh just one file.
         {
             let conn = open_rw(&db, 8, "int8").unwrap();
             conn.execute("DELETE FROM meta WHERE k = ?1", [CHUNK_STRATEGY_META]).unwrap();
@@ -2442,7 +2292,7 @@ mod strategy_and_links_tests {
             rows.map(|x| x.unwrap()).collect()
         };
         assert_eq!(targets, vec!["tgt".to_string()], "only the real [[tgt]] may be recorded: {targets:?}");
-        assert_eq!(crate::backlink::count_links(&conn), 1, "exactly one resolved edge src.md -> tgt.md");
+        assert_eq!(crate::backlink::count_links(&conn).unwrap(), 1, "exactly one resolved edge src.md -> tgt.md");
         drop(conn);
 
         // Delete src.md: its outbound targets must disappear, so a rebuild is empty.
@@ -2455,7 +2305,7 @@ mod strategy_and_links_tests {
             .query_row("SELECT COUNT(*) FROM link_targets WHERE src_path = 'src.md'", [], |x| x.get(0))
             .unwrap();
         assert_eq!(leftovers, 0, "delete_document must clean link_targets directly");
-        assert_eq!(crate::backlink::count_links(&conn), 0, "no edges may survive the delete");
+        assert_eq!(crate::backlink::count_links(&conn).unwrap(), 0, "no edges may survive the delete");
         drop(conn);
         let rw = open_rw(&db, 8, "int8").unwrap();
         assert_eq!(crate::backlink::rebuild_links(&rw).unwrap(), 0, "rebuilding after delete stays empty");
@@ -2696,10 +2546,7 @@ mod mock_embedding_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// A chunk whose text already exists in another document reuses that
-    /// document's vector through the copy path. The copy used to be a single
-    /// `INSERT ... SELECT vec_int8(embedding) FROM vec`, which sqlite-vec
-    /// rejects every time, so the second document was not indexed at all.
+    /// Identical text in another document reuses the stored vector.
     #[test]
     fn identical_text_in_another_document_copies_its_vector() {
         let (url, log) = start_stub();
@@ -3056,7 +2903,7 @@ mod mock_embedding_tests {
         assert_eq!(doc_row("c.md"), c_before, "unrelated sibling c.md must be untouched");
         assert_eq!(count(&db, "SELECT COUNT(*) FROM vec"), 3);
         let ro = crate::schema::open_ro(&db).unwrap();
-        assert_eq!(crate::backlink::count_links(&ro), 1, "a.md -> b.md link preserved");
+        assert_eq!(crate::backlink::count_links(&ro).unwrap(), 1, "a.md -> b.md link preserved");
 
         // Adding a fourth unembedded note (d.md via --no-embed) must NOT be
         // embedded when targeting only a.md.
@@ -3278,82 +3125,29 @@ mod format_revision_tests {
     }
 
     #[test]
-    fn upgrade_refreshes_legacy_tokens_without_rechunking() {
-        let (vault, db) = setup("legacy-tokens");
+    fn incremental_index_preserves_fts_and_vector_mappings() {
+        let (vault, db) = setup("fts-tokens");
         fs::write(vault.join("a.md"), "---\ntags: [XMLParser]\n---\n# Client\n\nHTTPServer 𠀀𠀁𠀂\n").unwrap();
         fs::write(vault.join("plain.md"), "# 笔记\n\n现金流 retryBackoff URL\n").unwrap();
         assert_eq!(index(&vault, &db).indexed, 2);
         let conn = open_rw(&db, 8, "int8").unwrap();
-        let vec_before: Vec<(i64, String, String)> = {
+        let mappings = || -> Vec<(i64, String, String)> {
             let mut s = conn.prepare("SELECT rowid, chunk_id, vhash FROM vectors ORDER BY rowid").unwrap();
             s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                 .unwrap()
                 .map(Result::unwrap)
                 .collect()
         };
-        // Simulate the v0.5.1 FTS token stream. The file and the stored
-        // chunks have not changed, so the incremental scan skips this note.
-        conn.execute_batch(
-            "DELETE FROM meta WHERE k = 'fts_rev';
-             DELETE FROM fts WHERE rowid IN (SELECT id FROM chunks WHERE path = 'a.md');
-             INSERT INTO fts(rowid,chunk_id,path,title,heading,body,tags)
-             SELECT id,chunk_id,path,'client','client','httpserver 𠀀𠀁𠀂','xmlparser'
-             FROM chunks WHERE path = 'a.md';",
-        ).unwrap();
+        let before = mappings();
         let matches = |term: &str| crate::lexical::search(&conn, term, None, 10).unwrap().0.len();
-        assert_eq!(matches("server"), 0);
-        assert_eq!(matches("HTTPServer"), 0);
-        assert_eq!(matches("现金流"), 1);
         let report = index(&vault, &db);
         assert_eq!((report.unchanged, report.chunks_written, report.embedded), (2, 0, 0));
-        assert_eq!(get_meta(&conn, FTS_META).as_deref(), Some(FTS_REV));
+        assert_eq!(get_meta(&conn, "fts_rev").as_deref(), Some(crate::schema::FTS_REV));
         for term in ["HTTPServer", "HTTP", "server", "𠀀𠀁𠀂", "𠀀𠀁", "parser", "现金流", "retryBackoff"] {
             assert_eq!(matches(term), 1, "missing {term}");
         }
-        let vec_after: Vec<(i64, String, String)> = {
-            let mut s = conn.prepare("SELECT rowid, chunk_id, vhash FROM vectors ORDER BY rowid").unwrap();
-            s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                .unwrap()
-                .map(Result::unwrap)
-                .collect()
-        };
-        assert_eq!(vec_after, vec_before, "FTS upgrade must not touch vectors");
-        assert_eq!(refresh_fts_if_needed(&conn).unwrap(), 0);
+        assert_eq!(mappings(), before);
         drop(conn);
-        fs::remove_dir_all(vault.parent().unwrap()).unwrap();
-    }
-
-    #[test]
-    fn index_paths_stamps_fts_rev_only_on_fresh_db() {
-        let (vault, db) = setup("fts-rev-paths");
-        fs::write(vault.join("a.md"), "# A\n\nHTTPServer\n").unwrap();
-        fs::write(vault.join("b.md"), "# B\n\nIOError\n").unwrap();
-        let plan = IndexPlan {
-            vault_root: &vault,
-            db_path: &db,
-            collection: "c",
-            scan: ScanOptions::default(),
-            chunk: ChunkOptions::default(),
-            dims: 8,
-            quant: "int8",
-            provider_id: "none",
-            model_id: "",
-            embed: None,
-        };
-        index_paths(&plan, &["a.md".into()], false).unwrap();
-        {
-            let conn = open_ro(&db).unwrap();
-            assert_eq!(get_meta(&conn, FTS_META).as_deref(), Some(FTS_REV));
-        }
-        {
-            let conn = open_rw(&db, 8, "int8").unwrap();
-            conn.execute("DELETE FROM meta WHERE k = ?1", [FTS_META]).unwrap();
-        }
-        index_paths(&plan, &["b.md".into()], false).unwrap();
-        {
-            let conn = open_ro(&db).unwrap();
-            assert_eq!(get_meta(&conn, FTS_META), None, "legacy DB must stay un-stamped until full index");
-        }
         fs::remove_dir_all(vault.parent().unwrap()).unwrap();
     }
 
@@ -3429,7 +3223,7 @@ mod background_refresh_tests {
         let plan = plan_for(&vault, &db);
         let first = index_collection(&plan, IndexMode::Manual).unwrap();
         assert_eq!((first.chunks_written, first.links_resolved), (3, 2));
-        assert_eq!(crate::backlink::indegrees(&open_existing(&db).unwrap()).get("b.md"), Some(&2));
+        assert_eq!(crate::backlink::indegrees(&open_existing(&db).unwrap()).unwrap().get("b.md"), Some(&2));
         assert_eq!(index_collection(&plan, IndexMode::Manual).unwrap().links_resolved, 2);
         fs::remove_dir_all(vault.parent().unwrap()).unwrap();
     }
@@ -3451,21 +3245,16 @@ mod background_refresh_tests {
     }
 
     #[test]
-    fn legacy_links_backfill_preserves_chunkless_targets_and_retries_resolution() {
+    fn link_resolution_retries_without_rewriting_chunkless_targets() {
         use crate::backlink::{LINKS_DIRTY, LINKS_META, LINKS_REV};
-        let (vault, db) = links_fixture("legacy");
+        let (vault, db) = links_fixture("retry");
         let plan = plan_for(&vault, &db);
         index_collection(&plan, IndexMode::Manual).unwrap();
         let conn = open_rw(&db, 8, "int8").unwrap();
         conn.execute_batch(
-            "DELETE FROM meta WHERE k = 'links_rev';
-             DELETE FROM links;
-             DELETE FROM link_targets;
-             INSERT INTO link_targets VALUES ('a.md', 'b'), ('c.md', 'a');
-             CREATE TRIGGER fail_resolution BEFORE INSERT ON links
+            "CREATE TRIGGER fail_resolution BEFORE INSERT ON links
              BEGIN SELECT RAISE(ABORT, 'resolution failed'); END;",
         ).unwrap();
-        // A document commit must not turn a missing revision into a finished backfill.
         fs::write(vault.join("b.md"), "edited target").unwrap();
         let failed = index_collection(&plan, IndexMode::Manual).unwrap();
         assert_eq!((failed.errors, failed.updated), (1, 1));
@@ -3477,7 +3266,7 @@ mod background_refresh_tests {
         ).unwrap();
         let retry = index_collection(&plan, IndexMode::Manual).unwrap();
         assert_eq!((retry.errors, retry.chunks_written, retry.links_resolved), (0, 0, 2));
-        assert_eq!(crate::backlink::indegrees(&conn).get("b.md"), Some(&2));
+        assert_eq!(crate::backlink::indegrees(&conn).unwrap().get("b.md"), Some(&2));
         assert_eq!(get_meta(&conn, LINKS_META).as_deref(), Some(LINKS_REV));
         drop(conn);
         fs::remove_dir_all(vault.parent().unwrap()).unwrap();
@@ -3558,21 +3347,10 @@ mod background_refresh_tests {
         set_note("# A\n\nfirst note\n", 100_000_000);
         assert_eq!(index_collection(&plan, IndexMode::Manual).unwrap().indexed, 1);
 
-        let stored_doc = |conn: &Connection| {
-            conn.query_row("SELECT doc_hash, mtime, size, indexed_at FROM docs", [], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?))
-            }).unwrap()
-        };
-        let original = {
-            let conn = open_rw(&db, 8, "int8").unwrap();
-            let original = stored_doc(&conn);
-            conn.execute("ALTER TABLE docs DROP COLUMN mtime_subsec_ns", []).unwrap();
-            original
-        };
-        let legacy = index_collection(&plan, IndexMode::Manual).unwrap();
-        assert_eq!((legacy.unchanged, legacy.mtime_refreshed, legacy.chunks_written), (1, 1, 0));
-        assert_eq!(stored_doc(&open_ro(&db).unwrap()), original);
-        assert_eq!(original.1, 1_700_000_000);
+        let stamp: (i64, u32) = open_ro(&db).unwrap()
+            .query_row("SELECT mtime, mtime_subsec_ns FROM docs", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(stamp, (1_700_000_000, 100_000_000));
         assert_eq!(index_collection(&plan, IndexMode::Manual).unwrap().mtime_refreshed, 0);
 
         set_note("# A\n\nother note\n", 200_000_000);
@@ -3759,21 +3537,14 @@ mod background_refresh_tests {
         );
         assert!(log.lock().unwrap().is_empty());
 
-        // An old queue misses b.md and names a vanished file. A targeted run
-        // may embed only a.md, then the full run must still discover b.md.
-        let conn = open_rw(&db, 8, "int8").unwrap();
-        let legacy = r#"["a.md","gone.md"]"#;
-        upsert_meta(&conn, "auto_sync_pending_embed", legacy).unwrap();
+        // Targeted indexing must leave the other document pending.
         let one = index_paths(&guarded, &["a.md".into()], false).unwrap();
         assert_eq!((one.unchanged, one.embedded, one.pending_chunks), (1, 1, 1));
         assert!(log.lock().unwrap()[0].contains("first note"));
-        assert_eq!(get_meta(&conn, "auto_sync_pending_embed").as_deref(), Some(legacy));
         let rest = index_collection(&guarded, IndexMode::Background).unwrap();
         assert_eq!((rest.unchanged, rest.embedded, rest.pending_chunks), (2, 1, 0));
         assert!(log.lock().unwrap()[1].contains("second note"));
         assert!(matches!(stamp(&db), Some(SyncStamp::Clean(_))));
-        assert_eq!(get_meta(&conn, "auto_sync_pending_embed").as_deref(), Some(legacy));
-        drop(conn);
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -3834,7 +3605,6 @@ mod background_refresh_tests {
         assert_eq!((report.embedded, report.errors, report.pending_chunks), (1, 1, 1), "{report:?}");
         let conn = crate::schema::open_ro(&db).unwrap();
         assert_eq!(crate::vector::count_missing_for_paths(&conn, &["a.md".into()]).unwrap(), 1);
-        assert_eq!(get_meta(&conn, "auto_sync_pending_embed"), None);
         drop(conn);
 
         fail.store(false, Ordering::Relaxed);
@@ -3843,7 +3613,7 @@ mod background_refresh_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    fn legacy_blob_plan<'a>(vault: &'a Path, db: &'a Path, embedder: &'a Embedder) -> IndexPlan<'a> {
+    fn f32_plan<'a>(vault: &'a Path, db: &'a Path, embedder: &'a Embedder) -> IndexPlan<'a> {
         IndexPlan {
             dims: 4,
             quant: "f32",
@@ -3872,7 +3642,7 @@ mod background_refresh_tests {
         let db = root.join("c.sqlite");
         let (url, log) = start_stub();
         let embedder = mock_embedder(&url);
-        let plan = legacy_blob_plan(&vault, &db, &embedder);
+        let plan = f32_plan(&vault, &db, &embedder);
         let stored = |path: &str| -> Vec<u8> {
             let conn = open_ro(&db).unwrap();
             let id = conn.query_row("SELECT id FROM chunks WHERE path=?1", [path], |r| r.get(0)).unwrap();
@@ -3919,7 +3689,7 @@ mod background_refresh_tests {
         let db = root.join("c.sqlite");
         let (url, log) = start_stub();
         let embedder = mock_embedder(&url);
-        let mut plan = legacy_blob_plan(&vault, &db, &embedder);
+        let mut plan = f32_plan(&vault, &db, &embedder);
         let mut pass = plan.embed.take().unwrap();
         fs::write(vault.join("bad.md"), "old text").unwrap();
         fs::write(vault.join("ok.md"), "healthy text").unwrap();
@@ -3955,7 +3725,7 @@ mod background_refresh_tests {
         let db = root.join("c.sqlite");
         let (url, log) = start_stub();
         let embedder = mock_embedder(&url);
-        let plan = legacy_blob_plan(&vault, &db, &embedder);
+        let plan = f32_plan(&vault, &db, &embedder);
         index_collection(&plan, IndexMode::Manual).unwrap();
         fs::write(vault.join("private.md"), "private text").unwrap();
         let ready = std::sync::Barrier::new(2);
@@ -3985,7 +3755,7 @@ mod background_refresh_tests {
         let db = root.join("c.sqlite");
         let (url, log) = start_stub();
         let embedder = mock_embedder(&url);
-        let mut plan = legacy_blob_plan(&vault, &db, &embedder);
+        let mut plan = f32_plan(&vault, &db, &embedder);
         let old = "releases/1.0/book.md";
         let new = "releases/2.0/book.md";
         fs::create_dir_all(vault.join("releases/1.0")).unwrap();
@@ -4067,7 +3837,7 @@ mod background_refresh_tests {
         let db = root.join("c.sqlite");
         let (url, log) = start_stub();
         let embedder = mock_embedder(&url);
-        let mut plan = legacy_blob_plan(&vault, &db, &embedder);
+        let mut plan = f32_plan(&vault, &db, &embedder);
         let pass = plan.embed.take();
         plan.scan.latest_release_only = false;
         let old = "releases/1.0/old.md";
@@ -4120,7 +3890,7 @@ mod background_refresh_tests {
         let db = root.join("c.sqlite");
         let (url, log) = start_stub();
         let embedder = mock_embedder(&url);
-        let mut plan = legacy_blob_plan(&vault, &db, &embedder);
+        let mut plan = f32_plan(&vault, &db, &embedder);
         let index = |plan: &IndexPlan<'_>| if targeted {
             index_paths(plan, &[rel.into()], false)
         } else {
@@ -4159,7 +3929,7 @@ mod background_refresh_tests {
         let db = root.join("c.sqlite");
         let (url, log) = start_stub();
         let embedder = mock_embedder(&url);
-        let mut plan = legacy_blob_plan(&vault, &db, &embedder);
+        let mut plan = f32_plan(&vault, &db, &embedder);
         let mut pass = plan.embed.take().unwrap();
         let bad = vault.join("bad.md");
         fs::write(&bad, "private text").unwrap();
@@ -4219,7 +3989,7 @@ mod background_refresh_tests {
         let db = root.join("c.sqlite");
         let (url, log) = start_stub();
         let embedder = mock_embedder(&url);
-        let mut plan = legacy_blob_plan(&vault, &db, &embedder);
+        let mut plan = f32_plan(&vault, &db, &embedder);
         let pass = plan.embed.take();
         fs::write(vault.join("a.md"), "shared text").unwrap();
         index_collection(&plan, IndexMode::Manual).unwrap();
@@ -4237,7 +4007,7 @@ mod background_refresh_tests {
         assert_eq!(get_meta(&conn, "model").as_deref(), Some("mock-embed"));
         assert_eq!(get_meta(&conn, "dims").as_deref(), Some("4"));
         assert_eq!(get_meta(&conn, "quant").as_deref(), Some("f32"));
-        let mut other = legacy_blob_plan(&vault, &db, &embedder);
+        let mut other = f32_plan(&vault, &db, &embedder);
         other.model_id = "another-model";
         assert!(index_collection(&other, IndexMode::Manual).is_err());
         let restored = index_collection(&plan, IndexMode::Manual).unwrap();
@@ -4256,7 +4026,7 @@ mod background_refresh_tests {
         let db = root.join("c.sqlite");
         let (url, log) = start_stub();
         let embedder = mock_embedder(&url);
-        let plan = legacy_blob_plan(&vault, &db, &embedder);
+        let plan = f32_plan(&vault, &db, &embedder);
         let lexical = IndexPlan {
             provider_id: "disabled", model_id: embedder.model_id(), dims: 4, quant: "f32",
             ..plan_for(&vault, &db)
@@ -4281,7 +4051,7 @@ mod background_refresh_tests {
             "[provider]\nkind = 'openai-compatible'\nbase_url = '{url}'\nmodel = 'mock-embed'\nnative_dims = 8\n"
         )).unwrap();
         let embedder = Embedder::from_config(&cfg).unwrap().unwrap();
-        let mut plan = legacy_blob_plan(&vault, &db, &embedder);
+        let mut plan = f32_plan(&vault, &db, &embedder);
         plan.embed.as_mut().unwrap().max_pending = 1;
         fs::write(vault.join("a.md"), "first note").unwrap();
         assert_eq!(index_collection(&plan, IndexMode::Manual).unwrap().embedded, 1);
@@ -4317,7 +4087,7 @@ mod background_refresh_tests {
             "[provider]\nkind = 'openai-compatible'\nbase_url = '{url}'\nmodel = 'mock-embed'\nnative_dims = 8\nbatch_size = 1\n"
         )).unwrap();
         let embedder = Embedder::from_config(&cfg).unwrap().unwrap();
-        let mut plan = legacy_blob_plan(&vault, &db, &embedder);
+        let mut plan = f32_plan(&vault, &db, &embedder);
         plan.embed.as_mut().unwrap().max_pending = 1;
         let conn = open_rw(&db, 4, "f32").unwrap();
         for orphan in [101, 102] {
@@ -4333,7 +4103,7 @@ mod background_refresh_tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    fn seed_legacy_blob(conn: &Connection, path: &str, seq: i64) -> Vec<u8> {
+    fn seed_invalid_blob(conn: &Connection, path: &str, seq: i64) -> Vec<u8> {
         let rowid: i64 = conn
             .query_row("SELECT id FROM chunks WHERE path = ?1 AND seq = ?2", params![path, seq], |r| r.get(0))
             .unwrap();
@@ -4347,8 +4117,8 @@ mod background_refresh_tests {
     }
 
     #[test]
-    fn cross_document_reuse_skips_legacy_blob_and_embeds_pending_copies() {
-        let root = std::env::temp_dir().join(format!("keen-w-legacy-copy-{}", std::process::id()));
+    fn cross_document_reuse_skips_invalid_blob_and_embeds_pending_copies() {
+        let root = std::env::temp_dir().join(format!("keen-w-invalid-copy-{}", std::process::id()));
         let vault = root.join("vault");
         fs::create_dir_all(&vault).unwrap();
         let db = root.join("c.sqlite");
@@ -4358,15 +4128,15 @@ mod background_refresh_tests {
         ))
         .unwrap();
         let embedder = Embedder::from_config(&cfg).unwrap().unwrap();
-        let plan = legacy_blob_plan(&vault, &db, &embedder);
-        let deferred = IndexPlan { embed: None, ..legacy_blob_plan(&vault, &db, &embedder) };
+        let plan = f32_plan(&vault, &db, &embedder);
+        let deferred = IndexPlan { embed: None, ..f32_plan(&vault, &db, &embedder) };
         let poisoned = "# A\n\noriginal note content\n";
         let clean = "# Clean\n\na separate valid note\n";
         fs::write(vault.join("a.md"), poisoned).unwrap();
         fs::write(vault.join("clean.md"), clean).unwrap();
         assert_eq!(index_collection(&plan, IndexMode::Manual).unwrap().embedded, 2);
         let conn = open_rw(&db, 4, "f32").unwrap();
-        let bad_blob = seed_legacy_blob(&conn, "a.md", 0);
+        let bad_blob = seed_invalid_blob(&conn, "a.md", 0);
         let neighbors = crate::vector::knn_with_filter(&conn, &[1.; 4], 4, "f32", 10, None, None).unwrap();
         let bad_id = neighbors.first_invalid.expect("damaged vector should be reported");
         assert!(crate::vector::location(&conn, bad_id).contains("a.md"));
@@ -4400,8 +4170,8 @@ mod background_refresh_tests {
     }
 
     #[test]
-    fn moved_chunk_reuse_skips_legacy_blob() {
-        let root = std::env::temp_dir().join(format!("keen-w-legacy-move-{}", std::process::id()));
+    fn moved_chunk_reuse_skips_invalid_blob() {
+        let root = std::env::temp_dir().join(format!("keen-w-invalid-move-{}", std::process::id()));
         let vault = root.join("vault");
         fs::create_dir_all(&vault).unwrap();
         let db = root.join("c.sqlite");
@@ -4411,7 +4181,7 @@ mod background_refresh_tests {
         ))
         .unwrap();
         let embedder = Embedder::from_config(&cfg).unwrap().unwrap();
-        let mut plan = legacy_blob_plan(&vault, &db, &embedder);
+        let mut plan = f32_plan(&vault, &db, &embedder);
         plan.chunk = ChunkOptions { target_chars: 45, overlap_chars: 0, min_chars: 10, ..plan.chunk };
         let first = "重复段落内容用于测试跨轮次强制重算时绝不回退复制兄弟文档的旧向量。";
         let second = "中间隔离段落，保证前后两个相同内容的分块落入不同的嵌入批次轮次。";
@@ -4419,7 +4189,7 @@ mod background_refresh_tests {
         fs::write(&path, format!("{first}\n\n{second}\n")).unwrap();
         assert_eq!(index_collection(&plan, IndexMode::Manual).unwrap().embedded, 2);
         let conn = open_rw(&db, 4, "f32").unwrap();
-        seed_legacy_blob(&conn, "a.md", 0);
+        seed_invalid_blob(&conn, "a.md", 0);
         drop(conn);
 
         log.lock().unwrap().clear();

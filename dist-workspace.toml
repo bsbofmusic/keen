@@ -19,7 +19,6 @@ targets = [
     "x86_64-pc-windows-msvc",
 ]
 pr-run-mode = "upload"
-github-build-setup = "../dist-build-setup.yml"
 global-artifacts-jobs = ["./release-smoke"]
 github-custom-job-permissions = { release-smoke = { actions = "read", contents = "read" } }
 

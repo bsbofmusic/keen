@@ -24,7 +24,7 @@ use serde_json::json;
 /// 32 MiB covers a `batch_size=64` reply from a 3072-dim f32 model with an order
 /// of magnitude to spare; the limit exists so a mis-routed endpoint returning a
 /// huge HTML error page cannot exhaust memory.
-const MAX_EMBED_BODY: u64 = 32 * 1024 * 1024;
+pub(crate) const MAX_EMBED_BODY: u64 = 32 * 1024 * 1024;
 /// Cap on a rerank response body: one score per candidate, so 8 MiB is ample.
 const MAX_RERANK_BODY: u64 = 8 * 1024 * 1024;
 
@@ -224,7 +224,7 @@ impl Embedder {
             return Ok(Vec::new());
         }
         let url = format!("{}{}", self.base_url, self.path);
-        // Leave dimension control to the caller's vec_slice: sending
+        // The caller selects the prefix locally. Sending
         // `dimensions` is not portable across providers (many local servers
         // reject unknown fields).
         let body = json!({
@@ -313,11 +313,15 @@ impl Embedder {
     }
 }
 
-/// Match the f32 norm used by sqlite-vec. NaN, infinity, overflow and an empty
+/// Check the f32 norm. NaN, infinity, overflow and an empty
 /// or effectively zero vector all fail this one check.
 pub(crate) fn valid_embedding(vector: &[f32]) -> bool {
+    embedding_norm(vector).is_some()
+}
+
+pub(crate) fn embedding_norm(vector: &[f32]) -> Option<f32> {
     let norm = vector.iter().map(|v| v * v).sum::<f32>().sqrt();
-    norm.is_finite() && norm > f32::EPSILON
+    (norm.is_finite() && norm > f32::EPSILON).then_some(norm)
 }
 
 const QWEN3_RERANK_INSTRUCT: &str = "Rank passages by whether they directly answer the query or provide the requested evidence. \
