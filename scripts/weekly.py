@@ -28,7 +28,7 @@ def replace(path, old, new):
 def product_changed(previous):
     git('merge-base', '--is-ancestor', previous, 'HEAD')
     paths = ['Cargo.toml', 'Cargo.lock', 'crates/*/Cargo.toml', 'crates/*/src/**',
-             'crates/*/build.rs', 'Dockerfile']
+             'crates/*/build.rs', 'Dockerfile', ':(exclude)crates/keen-core/src/testutil.rs']
     # Ignore a workspace version bump on its own. A registry update also changes checksums.
     return bool(git('diff', '--no-ext-diff', '-I', '^version = "[0-9.]+"$',
                     '-I', '^ARG KEEN_VERSION=v[0-9.]+$', previous, 'HEAD', '--', *paths))
@@ -47,10 +47,10 @@ def prepare(previous, current):
         replace('Cargo.toml', f'\nversion = "{previous[1:]}"', f'\nversion = "{current[1:]}"')
         replace('Dockerfile', f'ARG KEEN_VERSION={previous}\n', f'ARG KEEN_VERSION={current}\n')
         url = 'https://github.com/bsbofmusic/keen'
-        heading = f'\n## [{previous}]'
-        replace('CHANGELOG.md', heading,
-                f'\n## [{current}]({url}/releases/tag/{current}) ({datetime.date.today()})\n\n'
-                f'[Changes since {previous}]({url}/compare/{previous}...{current})\n' + heading)
+        changelog = Path('CHANGELOG.md')
+        intro, heading, notes = changelog.read_text().partition('\n## [v')
+        changelog.write_text(intro + f'\n## [{current}]({url}/releases/tag/{current}) ({datetime.date.today()})\n\n'
+                             f'[Changes since {previous}]({url}/compare/{previous}...{current})\n' + heading + notes)
         subprocess.run(['cargo', 'update', '--workspace'], check=True)
     elif git('tag', '--list', current) and git('rev-parse', current + '^{commit}') != git('rev-parse', 'HEAD'):
         raise SystemExit(f'{current} points to a different commit')
