@@ -1,7 +1,7 @@
 //! Preserve sqlite-vec's normalized f32 and signed int8 values in Turso vectors.
 use crate::provider::valid_embedding;
 use crate::vector::{f32_blob, truncate_normalized, validate_embedding_prefix};
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{bail, ensure, Result};
 use turso_core::vector::{
     operations::{distance_cos::vector_distance_cos, serialize::vector_serialize},
     vector_types::{Vector, VectorType},
@@ -47,55 +47,38 @@ pub(crate) fn pack(raw: &[u8], dims: usize, quant: &str) -> Result<Vec<u8>> {
     Ok(blob)
 }
 
-// Turso's as_f32_slice asserts alignment even for borrowed database bytes.
-// Copy only on the unaligned path and check the allocation before use.
-fn dense(bytes: &[u8], dims: usize) -> Result<Vector<'_>> {
-    ensure!(
-        dims > 0 && dims.checked_mul(4) == Some(bytes.len()),
-        "invalid f32 vector length"
-    );
-    let vector = if bytes.as_ptr().cast::<f32>().is_aligned() {
-        Vector::from_slice(bytes)?
-    } else {
-        Vector::from_slice_owned(bytes)?
-    };
-    ensure!(
-        vector.bin_data().as_ptr().cast::<f32>().is_aligned(),
-        "unaligned f32 allocation"
-    );
-    Ok(vector)
-}
-
+// Turso validates its wire format. Keen checks the collection's profile and
+// the legacy int8 scale so that imported vectors keep their original values.
 fn decode<'a>(stored: &'a [u8], dims: usize, quant: &str) -> Result<Vector<'a>> {
-    match quant {
-        "f32" => {
-            let vector = dense(stored, dims)?;
+    let mut vector = Vector::from_slice(stored)?;
+    ensure!(
+        vector.dims == dims && (1..=crate::schema::MAX_STORAGE_DIMS).contains(&dims),
+        "invalid vector dimensions"
+    );
+    match (quant, vector.vector_type) {
+        ("f32", VectorType::Float32Dense) => {
+            ensure!(stored.len() == vector.bin_len(), "expected raw f32 bytes");
+            // as_f32_slice requires aligned memory, even for borrowed rows.
+            if !stored.as_ptr().cast::<f32>().is_aligned() {
+                vector = Vector::from_slice_owned(stored)?;
+                ensure!(
+                    vector.bin_data().as_ptr().cast::<f32>().is_aligned(),
+                    "unaligned f32 allocation"
+                );
+            }
             ensure!(valid_embedding(vector.as_f32_slice()), "invalid f32 vector norm");
-            Ok(vector)
         }
-        "int8" => {
-            ensure!(
-                dims > 0
-                    && dims <= crate::schema::MAX_STORAGE_DIMS
-                    && stored.len() == dims.next_multiple_of(4) + 11
-                    && stored.last() == Some(&4),
-                "invalid int8 vector length"
-            );
-            let vector = Vector::from_slice(stored)?;
-            ensure!(
-                vector.vector_type == VectorType::Float8 && vector.dims == dims,
-                "invalid int8 vector shape"
-            );
+        ("int8", VectorType::Float8) => {
             let (bytes, alpha, shift) = vector.as_f8_data();
             ensure!(
                 alpha == 1. && shift == -128.,
                 "invalid int8 vector scale or shift"
             );
             ensure!(bytes.iter().any(|&v| v != 128), "zero int8 vector");
-            Ok(vector)
         }
-        _ => bail!("unsupported vector quantization {quant}"),
+        _ => bail!("vector type does not match {quant}"),
     }
+    Ok(vector)
 }
 
 pub(crate) fn unpack(stored: &[u8], dims: usize, quant: &str) -> Result<Vec<u8>> {
@@ -107,30 +90,18 @@ pub(crate) fn unpack(stored: &[u8], dims: usize, quant: &str) -> Result<Vec<u8>>
     }
 }
 
-/// The query is encoded once before scanning. Validate each row in place.
-pub(crate) fn distance(stored: &[u8], query: &Vector<'_>, dims: usize, quant: &str) -> Result<f32> {
-    let row = decode(stored, dims, quant)?;
-    ensure!(
-        query.vector_type == row.vector_type && query.dims == dims,
-        "invalid query vector shape"
-    );
-    let bytes = query
-        .owned
-        .as_deref()
-        .or(query.refer)
-        .context("missing query vector data")?;
-    ensure!(bytes.len() == row.bin_len(), "invalid query vector length");
-    let aligned;
-    let query = if query.vector_type == VectorType::Float32Dense && !bytes.as_ptr().cast::<f32>().is_aligned()
-    {
-        aligned = dense(bytes, dims)?;
-        &aligned
-    } else {
-        query
-    };
-    let score = vector_distance_cos(&row, query)? as f32;
-    ensure!(score.is_finite(), "invalid cosine distance");
-    Ok(score)
+/// Validate the query once so query errors cannot be attributed to stored rows.
+pub(crate) fn scorer<'a>(
+    encoded: &'a [u8],
+    dims: usize,
+    quant: &'a str,
+) -> Result<impl Fn(&[u8]) -> Result<f32> + 'a> {
+    let query = decode(encoded, dims, quant)?;
+    Ok(move |stored: &[u8]| {
+        let score = vector_distance_cos(&decode(stored, dims, quant)?, &query)? as f32;
+        ensure!(score.is_finite(), "invalid cosine distance");
+        Ok(score)
+    })
 }
 
 #[cfg(test)]
@@ -146,10 +117,10 @@ mod tests {
         assert_eq!((alpha, shift), (1., -128.));
         assert_eq!([bytes[0], bytes[127], bytes[128], bytes[255]], [128, 255, 0, 127]);
         assert_eq!(unpack(&blob, 256, "int8")?, raw);
-        assert_eq!(distance(&blob, &query, 256, "int8")?, 0.);
+        assert_eq!(scorer(&blob, 256, "int8")?(&blob)?, 0.);
         let opposite = pack(&[255, 2, 0], 3, "int8")?;
-        let query = Vector::from_vec(pack(&[1, 254, 0], 3, "int8")?)?;
-        assert_eq!(distance(&opposite, &query, 3, "int8")?, 2.);
+        let query = pack(&[1, 254, 0], 3, "int8")?;
+        assert_eq!(scorer(&query, 3, "int8")?(&opposite)?, 2.);
         Ok(())
     }
 
@@ -173,8 +144,7 @@ mod tests {
         slice.copy_from_slice(&raw);
         assert_eq!(pack(slice, 3, "f32")?, raw);
         assert_eq!(unpack(slice, 3, "f32")?, raw);
-        let query = Vector::from_slice(slice)?;
-        assert!(distance(slice, &query, 3, "f32")?.abs() < 1e-6);
+        assert!(scorer(slice, 3, "f32")?(slice)?.abs() < 1e-6);
         Ok(())
     }
 
@@ -187,17 +157,18 @@ mod tests {
             assert!(pack(&[], usize::MAX, quant).is_err());
             assert!(pack(&[], 0, quant).is_err());
             let blob = encode(&[1., 0.], 2, quant)?;
-            let query = Vector::from_slice(&blob)?;
+            let distance = scorer(&blob, 2, quant)?;
             for len in 0..blob.len() {
-                assert!(distance(&blob[..len], &query, 2, quant).is_err());
+                assert!(distance(&blob[..len]).is_err());
             }
             assert!(unpack(&blob, 3, quant).is_err());
         }
-        let query = Vector::from_vec(encode(&[1.], 1, "f32")?)?;
+        let query = encode(&[1.], 1, "f32")?;
+        let distance = scorer(&query, 1, "f32")?;
         for value in [0., f32::NAN, f32::INFINITY, f32::MAX] {
             let bytes = value.to_le_bytes();
             assert!(pack(&bytes, 1, "f32").is_err());
-            assert!(distance(&bytes, &query, 1, "f32").is_err());
+            assert!(distance(&bytes).is_err());
         }
         assert!(pack(&[0], 1, "int8").is_err());
         let mut blob = pack(&[1], 1, "int8")?;

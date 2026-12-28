@@ -4,6 +4,14 @@ All notable changes to `keen` are documented here, ordered from newest to oldest
 
 Future work · [Keen roadmap](README.md#keen-roadmap) · [Upstream candidates](README.md#upstream-candidates) · [Code we can retire](README.md#when-to-remove-local-code)
 
+## [v0.7.1](https://github.com/bsbofmusic/keen/releases/tag/v0.7.1) (2026-12-28)
+
+**Upgrading from 0.7.0.** Replace the executable and restart any running `keen mcp` processes. Keep your configuration, indexes and vectors. No migration or re-embedding is needed for Turso collections. For older `sqlite-vec` collections, follow the [migration guide](https://github.com/bsbofmusic/keen/blob/v0.7.1/docs/ARCHITECTURE.md#migrate-an-existing-index) before indexing.
+
+- Fixed a large-batch rollback bug. Keen now controls when Turso writes pages back to the collection. A failed checkpoint or a silently skipped page or membership write fails the batch.
+- Filtered searches skip pending embeddings. Turso looks up sparse matches in one query, so a list just over 512 IDs no longer forces a full scan of a large collection.
+- Keen validates the query once and skips malformed vector values while keeping healthy matches. Exact cosine scoring and ID tie-breaking are unchanged.
+
 ## [v0.7.0](https://github.com/bsbofmusic/keen/releases/tag/v0.7.0) (2026-12-28)
 
 **Before indexing with 0.7.0**, stop older writers and MCP processes, then keep a consistent copy of the index directory. Run `keen migrate --collection all` and check `keen status`. Legacy indexes stay searchable until you migrate them, including in mixed collections. To downgrade, restore the previous index and executable together.

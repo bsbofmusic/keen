@@ -23,12 +23,14 @@ Say you remember “money I can’t get back” but your note says “sunk costs
 
 Point `keen` at a folder of `.md` files such as Obsidian notes, project docs or exported chats. **Keyword, phrase and YAML metadata searches work offline** without an API key. To search by meaning, connect an OpenAI-compatible embedding service. You can also add a Cohere-compatible reranker.
 
-## Upgrading to Keen 0.7.0
+## Upgrading to Keen 0.7.1
+
+**Already on 0.7.0?** Update the executable and restart any running `keen mcp` processes. Collections marked `turso` in `keen status` reuse the same index and vectors. Skip the migration steps below for those collections.
 
 New indexes use embedded [Turso 0.8.4](https://github.com/tursodatabase/turso/releases/tag/v0.8.4) for vectors. Existing [sqlite-vec](https://github.com/asg017/sqlite-vec/releases/tag/v0.1.9) indexes remain searchable in read-only mode. **Migrate before refreshing them**, even for keyword-only collections. `keen doctor` identifies legacy indexes.
 
 1. Stop old `keen mcp` processes and let indexing finish. **Back up the entire index directory separately** and keep the old executable. Allow extra disk space for the new vector pages and transaction log.
-2. With Keen 0.7.0, run `keen migrate --collection notes` for one collection or `keen migrate --collection all` for all configured collections with existing indexes.
+2. With the new executable, run `keen migrate --collection notes` for one collection or `keen migrate --collection all` for all configured collections with existing indexes.
 3. Check `keen status` and restart `keen mcp` with the new executable.
 
 Migration runs **in place**, one transaction per collection. It copies and verifies existing `int8` or `f32` vectors without reading notes or calling an embedding model. If a later collection fails, earlier commits stand. To roll back, stop Keen, restore the pre-migration backup and switch back to the old executable.

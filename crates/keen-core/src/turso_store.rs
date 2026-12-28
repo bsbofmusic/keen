@@ -1,7 +1,7 @@
 //! Embedded Turso owns the vector B-tree. Its durable pages participate in
 //! the collection's existing transaction, together with the FTS and ID maps.
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use rusqlite::{Connection, OptionalExtension};
 use std::collections::BinaryHeap;
 use std::sync::Arc;
@@ -75,7 +75,7 @@ impl File for Pages {
     fn pwrite(&self, pos: u64, buf: Arc<Buffer>, c: Completion) -> turso_core::Result<Completion> {
         sql(|db| {
             db.prepare_cached("INSERT OR REPLACE INTO turso_pages(pos,data) VALUES(?1,?2)")?
-                .execute((pos as i64, buf.as_slice()))
+                .insert((pos as i64, buf.as_slice()))
         })?;
         c.complete(buf.len() as i32);
         Ok(c)
@@ -121,6 +121,8 @@ pub(crate) fn write<T>(outer: &Connection, f: impl FnOnce(&Arc<Turso>) -> Result
             );
         }
         let db = open(OpenFlags::Create)?;
+        // A failed automatic checkpoint could be retried after the parent rolled back.
+        db.wal_auto_actions_disable();
         if fresh {
             // A 4 KiB leaf fits only three 1024-dimensional Float8 rows.
             // Pack about 30 in a page to amortize the outer B-tree seek.
@@ -130,13 +132,10 @@ pub(crate) fn write<T>(outer: &Connection, f: impl FnOnce(&Arc<Turso>) -> Result
         db.execute("BEGIN")?;
         let result = f(&db)?;
         db.execute("COMMIT")?;
-        let checkpoint = db.checkpoint(CheckpointMode::Truncate {
+        // Truncate returns Busy if Turso cannot backfill all frames.
+        db.checkpoint(CheckpointMode::Truncate {
             upper_bound_inclusive: None,
         })?;
-        ensure!(
-            checkpoint.wal_max_frame == checkpoint.wal_total_backfilled,
-            "incomplete Turso checkpoint"
-        );
         Ok(result)
     })
 }
@@ -153,23 +152,16 @@ pub(crate) fn insert(db: &Arc<Turso>, items: impl IntoIterator<Item = Result<(i6
     Ok(())
 }
 
-fn blob(row: &turso_core::Row) -> turso_core::Result<&[u8]> {
-    match row.get_value(1) {
-        turso_core::Value::Blob(bytes) => Ok(bytes),
-        _ => Err(LimboError::Corrupt("invalid Turso vector column".into())),
-    }
+fn blob(row: &turso_core::Row) -> Result<&[u8]> {
+    row.get_value(1).to_blob().context("invalid Turso vector column")
 }
 
 pub(crate) fn get(outer: &Connection, id: i64) -> Result<Option<Vec<u8>>> {
     read(outer, |db| {
-        let mut result = None;
         let mut stmt = db.prepare("SELECT id,embedding FROM embeddings WHERE id=?1")?;
         stmt.bind_at(1.try_into()?, turso_core::Value::from_i64(id))?;
-        stmt.run_with_row_callback(|row| {
-            result = Some(blob(row)?.to_vec());
-            Ok(())
-        })?;
-        Ok(result)
+        let row = stmt.run_one_step_blocking(|| Ok(()), || Ok(()))?;
+        Ok(row.map(blob).transpose()?.map(<[u8]>::to_vec))
     })
 }
 
@@ -181,8 +173,9 @@ pub(crate) fn delete(outer: &Connection, id: i64) -> Result<()> {
     })
 }
 
-/// Stream the Turso B-tree in key order. Selective filters seek straight to
-/// their keys. Broad filters merge sorted IDs before scoring, never after k.
+/// Let Turso seek sparse matches by primary key in a single statement.
+/// Skip counting for short lists. For larger lists, a scan usually wins
+/// above roughly 10% coverage. Both plans filter before scoring.
 pub(crate) fn nearest(
     outer: &Connection,
     encoded: Vec<u8>,
@@ -191,51 +184,50 @@ pub(crate) fn nearest(
     k: usize,
     eligible: Option<&[i64]>,
 ) -> Result<crate::vector::Neighbors> {
-    let query = turso_core::vector::vector_types::Vector::from_vec(encoded)?;
+    let distance = crate::turso_codec::scorer(&encoded, dims, quant)?;
     let mut heap = BinaryHeap::new();
     let mut first_invalid = None;
-    let mut score = |row: &turso_core::Row| -> turso_core::Result<()> {
-        let id = row.get::<i64>(0)?;
-        let Ok(d) = crate::turso_codec::distance(blob(row)?, &query, dims, quant) else {
-            // One malformed payload does not invalidate its healthy neighbors.
-            // Structural page and database errors still abort the vector arm.
-            first_invalid.get_or_insert(id);
-            return Ok(());
-        };
-        // Nonnegative finite float bit patterns sort in numerical order.
-        let item = (d.max(0.).to_bits(), id);
-        if heap.len() < k {
-            heap.push(item);
-        } else if heap.peek().is_some_and(|worst| item < *worst) {
-            heap.pop();
-            heap.push(item);
-        }
-        Ok(())
-    };
     read(outer, |db| {
-        if let Some(ids) = eligible.filter(|ids| ids.len() <= 512) {
-            let mut point = db.prepare("SELECT id,embedding FROM embeddings WHERE id=?1")?;
-            for &id in ids {
-                point.bind_at(1.try_into()?, turso_core::Value::from_i64(id))?;
-                point.run_with_row_callback(&mut score)?;
-                point.reset()?;
+        let (mut stmt, mut filter) = match eligible {
+            Some(ids)
+                if ids.len() <= 512 || ids.len() <= crate::vector::count_vectors(outer)? as usize / 10 =>
+            {
+                let mut stmt = db.prepare(
+                    "SELECT e.id,e.embedding FROM json_each(?1) j CROSS JOIN embeddings e ON e.id=j.value",
+                )?;
+                let keys = serde_json::to_string(ids)?;
+                stmt.bind_at(1.try_into()?, turso_core::Value::build_text(keys))?;
+                (stmt, None)
             }
-        } else {
-            let mut scan = db.prepare("SELECT id,embedding FROM embeddings ORDER BY id")?;
-            let mut remaining = eligible;
-            scan.run_with_row_callback(|row| {
-                if let Some(ref mut ids) = remaining {
-                    let id = row.get::<i64>(0)?;
-                    while ids.first().is_some_and(|&v| v < id) {
-                        *ids = &ids[1..];
-                    }
-                    if ids.first() != Some(&id) {
-                        return Ok(());
-                    }
+            _ => (
+                db.prepare("SELECT id,embedding FROM embeddings ORDER BY id")?,
+                eligible.map(|ids| ids.iter().copied().peekable()),
+            ),
+        };
+        stmt.run_with_row_callback(|row| {
+            let id = row.get::<i64>(0)?;
+            if let Some(ids) = &mut filter {
+                // An absent row must not hide later matches.
+                while ids.next_if(|&next| next < id).is_some() {}
+                if ids.next_if_eq(&id).is_none() {
+                    return Ok(());
                 }
-                score(row)
-            })?;
-        }
+            }
+            let Ok(d) = blob(row).and_then(&distance) else {
+                first_invalid.get_or_insert(id);
+                return Ok(());
+            };
+            // Nonnegative finite float bit patterns sort in numerical order.
+            let item = (d.max(0.).to_bits(), id);
+            if heap.len() < k {
+                heap.push(item);
+            } else if let Some(mut worst) = heap.peek_mut() {
+                if item < *worst {
+                    *worst = item;
+                }
+            }
+            Ok(())
+        })?;
         Ok(())
     })?;
     let rows = heap
@@ -276,11 +268,41 @@ pub(crate) fn verify_batch(
 mod tests {
     use super::*;
 
-    #[test]
-    fn database_pages_reopen_and_rollback_with_the_parent() -> anyhow::Result<()> {
-        let mut outer = rusqlite::Connection::open_in_memory()?;
+    fn collection() -> Result<Connection> {
+        let outer = Connection::open_in_memory()?;
         outer.pragma_update(None, "application_id", crate::schema::APPLICATION_ID)?;
         outer.execute_batch("CREATE TABLE vec(rowid INTEGER PRIMARY KEY); CREATE TABLE turso_pages(pos INTEGER PRIMARY KEY,data BLOB NOT NULL)")?;
+        Ok(outer)
+    }
+
+    #[test]
+    fn filters_preserve_large_ids_ties_and_bad_row_reporting() -> Result<()> {
+        let mut outer = collection()?;
+        let tx = outer.transaction()?;
+        let query = crate::vector::f32_blob(&[1., 0.]);
+        let large = (1_i64 << 53) + 1;
+        write(&tx, |db| {
+            db.execute("INSERT INTO embeddings VALUES(3, 'invalid')")?;
+            let rows = [1, 4, large - 1, large, large + 1, i64::MAX]
+                .map(|id| Ok((id, if id == 4 { vec![0; 8] } else { query.clone() })));
+            insert(db, rows)
+        })?;
+        assert!(nearest(&tx, vec![0; 8], 2, "f32", 1, None).is_err());
+        let last = nearest(&tx, query.clone(), 2, "f32", 1, Some(&[i64::MAX]))?;
+        assert_eq!(last.rows, [(i64::MAX, 0.)]);
+        // Adding pending IDs should not change which stored embeddings qualify.
+        for end in [4, 600] {
+            let ids: Vec<_> = (2..=end).chain([large, large + 1, i64::MAX]).collect();
+            let result = nearest(&tx, query.clone(), 2, "f32", 2, Some(&ids))?;
+            assert_eq!(result.rows, [(large, 0.), (large + 1, 0.)]);
+            assert_eq!(result.first_invalid, Some(3));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn database_pages_reopen_and_rollback_with_the_parent() -> anyhow::Result<()> {
+        let mut outer = collection()?;
         let tx = outer.transaction()?;
         write(&tx, |db| {
             db.execute("INSERT INTO embeddings(id,embedding) VALUES(7,vector32('[1,0]'))")?;
@@ -314,20 +336,51 @@ mod tests {
     }
 
     #[test]
+    fn failed_automatic_checkpoint_cannot_write_outside_parent_transaction() -> Result<()> {
+        let mut outer = collection()?;
+        let first = outer.transaction()?;
+        write(&first, |db| insert(db, [Ok((1, vec![1; 8]))]))?;
+        first.commit()?;
+        let pages =
+            |db: &Connection| db.query_row("SELECT count(*) FROM turso_pages", [], |r| r.get::<_, i64>(0));
+        let before = pages(&outer)?;
+        let tx = outer.transaction()?;
+        // A rollback removes the trigger too. A retry would leak pages into autocommit.
+        tx.execute_batch(
+            "CREATE TRIGGER fail BEFORE INSERT ON turso_pages BEGIN SELECT RAISE(ROLLBACK, 'full'); END",
+        )?;
+        let result = write(&tx, |db| {
+            // Exceed Turso's default 1000-frame threshold.
+            let vector = crate::vector::f32_blob(&[0.5; 8192]);
+            insert(db, (2..=1031).map(|id| Ok((id, vector.clone()))))
+        });
+        assert!(result.is_err());
+        assert!(tx.is_autocommit());
+        assert_eq!(pages(&tx)?, before);
+        Ok(())
+    }
+
+    #[test]
     fn failed_page_write_cannot_publish_membership() -> Result<()> {
         let p = std::env::temp_dir().join(format!("keen-page-error-{}.sqlite", std::process::id()));
         let conn = crate::schema::open_rw(&p, 8, "int8")?;
         let v = crate::vector::f32_blob(&[1.; 8]);
         crate::vector::put(&conn, 1, &v, 8, "int8")?;
         let saved = crate::vector::read_blob(&conn, 1)?;
-        conn.execute_batch(
-            "CREATE TRIGGER reject_page BEFORE INSERT ON turso_pages
-            BEGIN SELECT RAISE(ABORT,'checkpoint rejected'); END;",
-        )?;
-        assert!(crate::vector::put(&conn, 2, &v, 8, "int8").is_err());
-        assert_eq!(crate::vector::count_vectors(&conn)?, 1);
-        assert_eq!(crate::vector::read_blob(&conn, 1)?, saved);
-        assert_eq!(get(&conn, 2)?, None);
+        for (table, reason) in [
+            ("turso_pages", "IGNORE"),
+            ("turso_pages", "ABORT, 'rejected'"),
+            ("vec", "IGNORE"),
+        ] {
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER reject_page BEFORE INSERT ON {table} BEGIN SELECT RAISE({reason}); END;"
+            ))?;
+            assert!(crate::vector::put(&conn, 2, &v, 8, "int8").is_err());
+            assert_eq!(crate::vector::count_vectors(&conn)?, 1);
+            assert_eq!(crate::vector::read_blob(&conn, 1)?, saved);
+            assert_eq!(get(&conn, 2)?, None);
+            conn.execute_batch("DROP TRIGGER reject_page")?;
+        }
         drop(conn);
         std::fs::remove_file(p)?;
         Ok(())

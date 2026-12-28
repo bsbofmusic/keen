@@ -23,12 +23,14 @@
 
 只要是存放 `.md` 文件的目录就能搜，比如 Obsidian 笔记库、项目文档或导出的聊天记录。**默认离线**，不用密钥就能搜关键词、短语和 YAML 属性。按意思搜需要接入兼容 OpenAI 的嵌入服务，还可以选配兼容 Cohere 的重排服务。
 
-## 升级到 Keen 0.7.0
+## 升级到 Keen 0.7.1
+
+**已经在用 0.7.0 的用户**，更新程序后重启正在运行的 `keen mcp` 即可。`keen status` 里标为 `turso` 的集合直接沿用现有索引和向量，无需迁移或重新嵌入。
 
 新索引用内嵌的 [Turso 0.8.4](https://github.com/tursodatabase/turso/releases/tag/v0.8.4) 存向量。旧的 [sqlite-vec](https://github.com/asg017/sqlite-vec/releases/tag/v0.1.9) 索引还能搜，但只能读。**要更新旧索引，先手动迁移**，纯关键词集合也一样。用 `keen doctor` 可以查出哪些集合需要迁移。
 
 1. 停掉常驻的旧版 `keen mcp`，等索引任务结束。**把整个索引目录另存一份**，保留旧版程序，并为新向量页和事务日志留出磁盘空间。
-2. 用 Keen 0.7.0 运行 `keen migrate --collection notes` 迁移单个集合。要迁移配置中所有已建索引的集合，运行 `keen migrate --collection all`。
+2. 用新版程序运行 `keen migrate --collection notes` 迁移单个集合。要迁移配置中所有已建索引的集合，运行 `keen migrate --collection all`。
 3. 用 `keen status` 核对结果，再用新版程序重启 `keen mcp`。
 
 迁移会**原地更新索引**，逐个集合提交。Keen 复制并核对已有的 `int8` 或 `f32` 向量，不读笔记，也不用重新嵌入。后面的集合迁移失败，前面已提交的集合仍是新格式。要回滚，停掉 Keen，恢复迁移前备份的索引目录，再换回旧版程序。

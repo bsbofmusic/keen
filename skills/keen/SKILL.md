@@ -17,7 +17,7 @@ To switch to hybrid, configure an embedding provider, set `embed = true` and
 build into a fresh `KEEN_INDEX_DIR` with `keen index --collection <name>`.
 Keep using that directory for search. It applies to all collections.
 
-### Upgrading to Keen 0.7.0
+### Upgrading to Keen 0.7.1
 
 Keep the model settings and chunking strategy. Restart long-running MCP
 processes. Check `keen_status` or `keen status` for each collection’s
@@ -30,7 +30,8 @@ processes. Check `keen_status` or `keen status` for each collection’s
   collections. Migrate before indexing or refreshing, even for keyword-only
   collections. Neither search nor background refresh performs the upgrade.
 
-For an authorized upgrade, stop older writers and keep a consistent backup
+Turso indexes from 0.7.0 need no conversion or re-embedding. For an
+authorized migration from `sqlite-vec`, stop older writers and keep a consistent backup
 outside the index directory. Run `keen migrate --collection notes` in the CLI
 for one existing collection or `keen migrate --collection all` for all built
 configured collections. Each commits separately. The command preserves the
