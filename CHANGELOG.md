@@ -4,6 +4,10 @@ All notable changes to `keen` are documented here, ordered from newest to oldest
 
 Future work · [Keen roadmap](README.md#keen-roadmap) · [Evaluation criteria](docs/ARCHITECTURE.md#upgrade-and-retirement-criteria)
 
+## [v0.8.2](https://github.com/bsbofmusic/keen/releases/tag/v0.8.2) (2026-12-28)
+
+[Changes since v0.8.1](https://github.com/bsbofmusic/keen/compare/v0.8.1...v0.8.2)
+
 ## [v0.8.1](https://github.com/bsbofmusic/keen/releases/tag/v0.8.1) (2026-12-28)
 
 **Breaking change.** Keen now runs on Linux x86-64 and ARM64 and opens only complete Turso collections in the current KEE2 format. If you have a current 0.7.x Turso index, replace the executable and restart `keen mcp`. You can keep your vectors and configuration. If the format check fails, preserve the old directory and [rebuild from Markdown](https://github.com/bsbofmusic/keen/blob/v0.8.1/docs/ARCHITECTURE.md#rebuild-from-markdown) in a new one. Generating new embeddings can incur charges.
