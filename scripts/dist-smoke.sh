@@ -10,6 +10,7 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
 test "$target" = "$(uname -m)-unknown-linux-musl"
+grep -Fxq "ARG KEEN_VERSION=v$version" "$(dirname -- "$0")/../Dockerfile"
 archive="$asset_stem.tar.xz"
 (
   cd "$asset_dir"
