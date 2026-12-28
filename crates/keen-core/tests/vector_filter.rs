@@ -680,11 +680,12 @@ fn measure_filtered_vector_search_p95() {
     let filters = [
         ("unfiltered", None),
         ("narrow 1/12000", Some("status == 'stable'")),
+        ("sparse 10%", Some("status == 'archived'")),
         ("broad 90%", Some("status == 'draft'")),
         ("broad 100%", Some("has:status")),
     ];
-    let mut samples: [_; 4] = std::array::from_fn(|_| Vec::new());
-    let mut counts = [0; 4];
+    let mut samples = filters.map(|_| Vec::new());
+    let mut counts = filters.map(|_| 0);
     for i in 0..120 {
         for j in 0..filters.len() {
             let j = (i + j) % filters.len();
