@@ -4,7 +4,9 @@
 
 # keen
 
-**用 BM25、向量和重排检索 Markdown，在终端或 AI Agent 里按行读原文。**
+**超轻量级 Markdown 搜索刀。**
+
+一个静态链接的 Rust 可执行文件。34 个检索机制。18 个独立开关。默认满血。
 
 [![Release](https://img.shields.io/github/v/release/bsbofmusic/keen?style=flat-square&color=ea580c)](https://github.com/bsbofmusic/keen/releases/latest)
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg?style=flat-square)](LICENSE)
@@ -15,49 +17,26 @@
 
 </div>
 
-**你得翻多少篇笔记，才能找到想核对的那几行原文？**
+指向一个 Markdown 目录。Obsidian 笔记库、项目文档、导出的聊天记录。搜。终端里敲命令。AI Agent 走 MCP 调用。每条结果给出**文件路径和行号**。
 
-比如，你只记得“回不来的钱”，笔记里写的却是“沉没成本”。搜原话可能一条都找不到。按意思搜，又可能翻出一堆催款记录。
+关键词工具只认原字。忘了原话，就搜不到。语义平台能按意思找，代价是 Docker、数据库服务、常驻进程。keen 不付这两笔代价。存储交给 SQLite FTS5 和内嵌 Turso。检索机制封装进这一个可执行文件。不用 Docker。不用数据库服务。不用守护进程。
 
-`keen` 可以把两种找法合起来。先找用词相同或意思相近的段落，再挑出最切题的几条，带上文件路径和行号。你和 AI Agent 都能直接回到原文核对。
+## 能力
 
-只要是存放 `.md` 文件的目录就能搜，比如 Obsidian 笔记库、项目文档或导出的聊天记录。**默认离线**，不用密钥就能搜关键词、短语和 YAML 属性。按意思搜需要接入兼容 OpenAI 的嵌入服务，还可以选配兼容 Cohere 的重排服务。
-
-## 升级到 Keen 0.8
-
-Keen 0.8 只支持 Turso 索引（schema 2）。如果在用 0.7.x，升级前先运行 `keen status`，查看每个集合的 `vector_backend`。更新程序后运行 `keen doctor` 检查索引。
-
-- **0.7.x 中标为 `turso` 的完整索引**和向量可以直接沿用。保留原配置和索引目录，重启正在运行的 `keen mcp` 即可。默认的 `int8` 量化规则没变。
-- **如果索引是旧格式，或没通过格式检查**，请保留旧目录。Keen 0.8 不会检索或覆盖这些索引，也没有迁移命令。即使只搜关键词，也要把 `KEEN_INDEX_DIR` 指向新目录，[从 Markdown 原文重建](docs/ARCHITECTURE.md#rebuild-from-markdown)。后续检索和 MCP 都用这个目录。重新生成向量可能产生费用。
-
-<details>
-<summary>检索和索引常见问题</summary>
-
-| 使用边界 | 实用做法 |
-| :--- | :--- |
-| YAML 的 `title`、`path`、`tag` 与内置过滤字段重名 | 按实际标题、文件路径和 `tags` 列表过滤。仅含 YAML 的笔记没有正文块，元数据统计可能少于文档数。 |
-| 自定义数值按文本比较 | `seats > 9` 可能漏掉 `12`。用等值过滤，或在取回后比较数值。 |
-| 直接搜 `path`、`heading`、`src` 等词也会匹配索引标签 | 需要字面证据时加双引号，按行回读。 |
-| 按 ID 回读，缺失 ID 排在最后且预算刚好够 | 中间游标可能挤占预算。按 `next_chunk_bytes` 提示重试。 |
-| 搬走正文后原地留跳转 | 先索引新位置，再改旧文，可提高向量复用率。 |
-| 普通 `releases/` 子目录被筛掉，或等长改写保留了原时间戳 | 前者可关闭 `latest_release_only`，后者可对已知路径用 `--force`，可能重新嵌入。 |
-| 首次 `init` 被强制中止，无法确认残留库归属 | 核对旧文件后换集合名或索引目录重新初始化。 |
-
-如果 `sources` 里的链接没生效，可以[单独更新写有链接的笔记](docs/ARCHITECTURE.md#repair-a-missing-backlink)。
-
-</details>
-
-## 设计信条
-
-| 实际问题 | keen 的做法 |
-| :--- | :--- |
-| 哪份内容说了算？ | 以原始 Markdown 为准。keen 只读笔记，每个集合的 SQLite 索引都能重建。 |
-| 第一轮漏掉的答案，重排能找回来吗？ | 不能。先用关键词找原话，用向量找近义表达。只搜指定范围时，先过滤，再选最相关的段落。 |
-| 前十条都在重复同一段话怎么办？ | 去掉重复段落，让不同内容排上来。命令行和 MCP 先返回片段，需要时再按行号和字节上限读原文。 |
-| 笔记没变，为什么要再付一次嵌入费？ | 在同一集合的索引内，嵌入配置兼容、正文相同就能复用向量。由你决定何时换模型或分块方式。 |
-| 搜一个文件夹要装什么？ | 一个 Rust 可执行文件就够了，无需 Docker、数据库服务或守护进程。 |
-
-Keen 用内嵌的 Turso 在本地存向量。向量数据页、FTS5 全文索引和 ID 映射在同一个 SQLite 事务里提交或回滚。数据不会上传到 Turso 云。你配置的外部嵌入和重排服务仍会照常收到输入。
+- **默认满血，也能逐项拆开。** `full_blood = true` 是默认值。它拉起所有已具备条件的机制。设为 `false`，18 个开关各自独立。`keen status` 报出每个开关的配置值、可用性和实际生效状态。
+- **纯机械，或混合。** `--mode lexical` 只跑 BM25F。不调用任何模型。零费用。可断网。`--mode hybrid` 叠加向量检索和重排。不指定模式时，引号短语、`E0425` 这类错误码和路径走精确捷径，跳过模型调用。
+- **本地模型，云端模型。** 嵌入走 OpenAI 兼容接口。重排走 Cohere 兼容接口。云端可用 OpenAI、SiliconFlow、DashScope 等。本地可用 Ollama、llama-server、vLLM、TEI。keen 自身不内置推理引擎。
+- **默认离线。** `keen init` 直接建好关键词索引。不用 API key，就能搜关键词、短语和 YAML 属性。
+- **经典机制，一个可执行文件。** 多字段加权 BM25F、RRF 融合、按查询意图分配权重的凸组合打分、MMR 多样性、AutoCut 断崖截断、FTS5 NEAR 邻近加分，加上借鉴 [QMD](https://github.com/tobi/qmd) 的按名次重排权重。`keen status` 一共列出 34 项机制。
+- **中文。** 中文按字切分，按短语匹配。`Keen语义搜索` 没命中时，自动在中英文边界拆开重试。无空格的中文长句退回到二字组合，优先试罕见组合。
+- **先过滤，再精确检索。** YAML 文件头过滤同时作用于关键词和向量两条路径。它在取最近向量之前生效。向量检索是精确余弦。
+- **结果干净。** 每篇文件限额、相邻切片去重、跨文件相同内容去重、MMR 打散相似段落。AutoCut 在分数断崖处截尾。默认隐藏未经重排验证的纯向量命中，帮 Agent 识别“库里根本没有这回事”。
+- **查不到，看原因。** `keen miss` 追踪一篇笔记在哪一步被淘汰。
+- **按 Agent 的预算给原文。** 先返回片段。`keen get --max-bytes` 按字节上限读原文，截断时给出续读位置。按路径加行号，直读磁盘上的当前原文。文件改过，标 `stale: true`。
+- **不重复付嵌入费。** 内容没变，不重新嵌入。同一集合内相同正文复用向量。只改文件头，不碰向量。
+- **只读，索引可重建。** 以原始 Markdown 为准。keen 不改笔记。向量页、FTS5 索引和 ID 映射在同一个本地 SQLite 事务里提交或回滚。不上传 Turso 云。你配置的外部嵌入和重排服务仍会照常收到输入。
+- **搜完自动追平。** 返回答案后，后台以低优先级增量刷新索引。不阻塞本次查询。
+- **给 Agent。** `keen mcp` 通过 stdio 提供 5 个只读 MCP 工具。DeepSeek Harness 用户可装 [dsh-keen](https://github.com/bsbofmusic/dsh-keen)。
 
 ## 快速上手（3 步跑通）
 
@@ -127,6 +106,80 @@ DSH 通过 MCP 直连 Keen。若用的是单独建的索引，升级前先在连
 | `keen_status` | 查看生效开关、各集合的文档数、切片数、向量数与嵌入配置指纹。 |
 | `keen_doctor` | 检查密钥文件、模型配置、索引健康和近期诊断。实际发起查询用命令行 `keen doctor --smoke-query <词>`。 |
 
+## 命令速查
+
+退出码 `0` 表示成功，`1` 表示运行错误，`2` 表示参数解析错误。JSON 错误信息看 `stderr`，`doctor` 和部分失败的索引报告看 `stdout`。
+
+| 命令 | 用途 |
+| :--- | :--- |
+| `keen init --path <目录>` | 生成配置并建好首次离线关键词索引（幂等）。 |
+| `keen search --query <词>` | 检索集合（`--mode`、`--filter`、`--lex`、`--collections`、`--context-chunks`、`--explain`、`--files`、`--rerank`、`--full-blood`）。 |
+| `keen get` | 按 ID/路径取切片或按行直读原文（`--from-line`、`--max-lines`、`--max-bytes`）。 |
+| `keen index` | 建立或刷新索引（`--collection all`，单文件重建用 `--collection notes --path <文件> --force`，`--no-embed` 跳过本次嵌入）。 |
+| `keen miss` | 按当前配置搜一次，跟踪某篇笔记。沿用原查询的 `--query`、`--collection` 和 `--filter`，加上预期命中的 `--path`。 |
+| `keen status` | 查看各集合文档数、切片数、向量数、配置指纹，以及 34 项机制和 18 个开关。 |
+| `keen doctor` | 检查配置、凭证、索引和日志。加 `--smoke-query <词>` 实测查询。 |
+| `keen prune` | 列出（加 `--apply` 清理）已删除集合遗留的孤儿 SQLite 文件。 |
+| `keen mcp` | 通过 `stdio` 提供只读工具。检索时可能刷新本地索引。 |
+
+```bash
+# 纯机械检索：不调用任何模型
+keen search --query "现金流" --mode lexical
+
+# 先按 YAML 文件头筛选，再选最近的向量
+keen search --query "架构" --filter "status == 'stable' && has:tags"
+
+# 每个文件只返回一条结果，省略片段和相邻内容
+keen search --query "架构" --files
+
+# 引号短语与排除（搜 "C++" 能匹配 c++，不会匹配普通 C）
+keen search --query '"C++" -草稿' --mode lexical
+
+# 补充同义词或其他语言的说法
+keen search --query "cashflow" --lex "现金流" --lex "营运资金"
+
+# 按 UTF-8 字节数限制返回内容，超限时给出续读位置
+keen get --collection notes --path cashflow.md --from-line 1 --max-bytes 8192
+
+# 排查某篇笔记为什么没搜到，或实际跑一次查询检查配置
+keen miss --collection notes --path cashflow.md --query "毛利率"
+keen doctor --smoke-query "现金流"
+```
+
+返回内容被截断时，用 `--from-line <next_line>` 或从 `next_id` 开始的剩余 ID 续读。单行已超预算时，把 `--max-bytes` 调到 `next_chunk_bytes`，或改用 `keen get --ids <chunk_id>`。`keen doctor` 最多读取最近 1 MiB 日志。若 `counts_24h_truncated` 为真，24 小时统计只是下限。
+
+`keen miss` 先检查索引和过滤条件，需要搜索时可能产生正常的模型费用。排查排除词时，可能复用同一个查询向量在本地多查一次。看 `dropped_at` 就能分清原因：`rerank_window` 表示这篇笔记没送进重排模型，`vector_verification` 表示送进去了，但它的分数没过线。`notes` 里出现 `rerank_skipped:soft_budget_exhausted`，说明剩余时间不够，跳过了这次可选的重排。[怎样读懂漏检报告](docs/ARCHITECTURE.md#diagnosing-a-missing-note)
+
+## 一次查询怎样得到结果
+
+| 你想做什么 | keen 怎么处理 |
+| :--- | :--- |
+| 搜 `C++` 时保留加号 | 搜 `"C++"`，关键词和语义结果都要带上加号。引号内的短语不区分大小写，连续空白按一个空格处理，中日韩文字之间的空白可省略。省略模式时，`E0425`、`/mcp/keen` 和引号短语可以跳过模型调用，`--mode hybrid` 会关闭这条捷径。 |
+| 排除某个词 | `-path` 会检查路径、标题、章节、正文和标签。系统自己加的 `path` 字样不算。`-status`、`-source` 同理。 |
+| 中英文连着搜 | `Keen语义搜索` 没找到时，会拆成 `Keen 语义搜索` 再试。中日韩长句会从两头取最多 32 组不同的相邻字，先试少见的组合。 |
+| 只搜符合条件的笔记 | 先过滤，再按余弦距离选最近的向量。距离相同时，向量 ID 小的排在前面。哪怕最近的十篇都是草稿，只搜已发布的笔记时也能找到第十一篇正式稿。 |
+| 换个说法搜 | 你只记得“回不来的钱”，笔记里写的是“沉没成本”，向量检索也能找到。默认情况下，关键词没命中且语义足够接近时，keen 可以多调用一次已配置的重排模型，复核最多 16 条。没通过的结果不会显示。 |
+| 同时搜几个库 | 名额够时，每个库的第一名都能参加重排。模型一起看标题、章节和正文，相同输入只打一次分。重排成功后只返回打过分的结果。 |
+| 指定重排 | 只有第一名直接命中关键词，`margin_bypass` 才能因分差大而跳过重排。加 `--rerank on`，分差再大也会请求重排。 |
+| 少看重复内容 | 返回多个片段且启用 MMR（`mmr_lambda < 1`）时，对符合条件的正文去重，再降低相似段落的排名。只有留下的片段才占用单篇名额、排除相邻切片。AutoCut 在分数陡降处截尾。想保留内容相同的不同文件，用 `--files`。 |
+
+<details>
+<summary>重排模型在总分里占多少？</summary>
+
+keen 借鉴 [QMD](https://github.com/tobi/qmd) 的做法，按初始名次和关键词命中情况调整权重。原始检索分综合了关键词和向量的相关性。重排成功后，从上往下取第一条符合的规则。
+
+| 情况 | 原始检索分 | 模型分 | 结果 |
+| :--- | ---: | ---: | :--- |
+| 关键词零命中，只靠语义复核 | 0% | 100% | 最高分不到 0.55，整批不返回。否则只保留至少 0.35 分的结果，不加分。 |
+| 缺少直接关键词命中，或模型分低于 0.20 | 25% | 75% | 模型分低于 0.20 时，时间、词距和反向链接都不再加分。 |
+| 直接命中，初排第 1 至 3 名 | 75% | 25% | 精确命中的笔记更容易保住靠前位置。 |
+| 直接命中，初排第 4 至 10 名 | 60% | 40% | 兼顾原始排序和段落内容。 |
+| 直接命中，初排第 11 名及以后 | 40% | 60% | 给排名靠后的相关段落更多上升机会。 |
+
+运行 `keen search --query "现金流" --explain`。在 `routing.switches` 看这次查询的重排开关，在每条结果的 `score_breakdown` 里看 `rerank_applied`。只有值为 `true` 时才会显示 `rerank_weight`。[完整打分规则](docs/ARCHITECTURE.md#fusion-reranking-and-verification)
+
+</details>
+
 ## 配置
 
 Keen 默认读取 `~/.config/keen/config.toml`，索引放在 `~/.local/state/keen`。可用 `KEEN_CONFIG` 和 `KEEN_INDEX_DIR` 覆盖。
@@ -150,7 +203,7 @@ api_key_file = "~/.config/keen/siliconflow.key"
 # instruct = ""                            # 关闭 Qwen3 自动附带的检索指令
 
 [search]
-full_blood = true   # 启用可用机制，例外见下表
+full_blood = true   # 一键满血：启用所有已具备条件的机制；false = 按 18 个开关各自的配置执行
 limit = 10
 context_chunks = 1  # 前后各带 0 至 3 个相邻切片
 auto_sync = true    # 检索后按需触发无窗口后台增量刷新，不阻塞本次查询
@@ -169,7 +222,7 @@ dir_descriptions = { policy = "当前有效决策" }  # 可选：按目录一句
 
 指纹兼容时，增量索引自动复用未变动的向量。集合与目录说明只在 `contexts` 中展示，具体子目录优先。
 
-**怎么控制模型费用？** 远程嵌入服务会收到要转成向量的文本，远程重排服务会收到查询和候选段落。想离线搜一次，用 `--mode lexical`，这次搜索触发的后台刷新也不会调用嵌入服务。`keen index --no-embed` 只跳过本次嵌入，后续混合检索触发的刷新仍可能补齐向量。[嵌入上限按集合分别计算](docs/ARCHITECTURE.md#indexing-and-background-refresh)。
+**控制模型费用。** 远程嵌入服务会收到要转成向量的文本，远程重排服务会收到查询和候选段落。想离线搜一次，用 `--mode lexical`，这次搜索触发的后台刷新也不会调用嵌入服务。`keen index --no-embed` 只跳过本次嵌入，后续混合检索触发的刷新仍可能补齐向量。[嵌入上限按集合分别计算](docs/ARCHITECTURE.md#indexing-and-background-refresh)。
 
 **重排指令。** 省略 `[reranker]` 下的 `instruct` 时，只有模型名含 `qwen3`（忽略大小写）才自动带检索指令。任意模型都可填自定义指令。设 `instruct = ""` 就不发送该字段，适用于不接受此参数的接口。
 
@@ -193,79 +246,6 @@ dir_descriptions = { policy = "当前有效决策" }  # 可选：按目录一句
 
 </details>
 
-## 命令速查
-
-退出码 `0` 表示成功，`1` 表示运行错误，`2` 表示参数解析错误。JSON 错误信息看 `stderr`，`doctor` 和部分失败的索引报告看 `stdout`。
-
-| 命令 | 用途 |
-| :--- | :--- |
-| `keen init --path <目录>` | 生成配置并建好首次离线关键词索引（幂等）。 |
-| `keen search --query <词>` | 检索集合（`--mode`、`--filter`、`--lex`、`--collections`、`--context-chunks`、`--explain`、`--files`）。 |
-| `keen get` | 按 ID/路径取切片或按行直读原文（`--from-line`、`--max-lines`、`--max-bytes`）。 |
-| `keen index` | 建立或刷新索引（`--collection all`，单文件重建用 `--collection notes --path <文件> --force`）。 |
-| `keen miss` | 按当前配置搜一次，跟踪某篇笔记。沿用原查询的 `--query`、`--collection` 和 `--filter`，加上预期命中的 `--path`。 |
-| `keen status` | 查看各集合文档数、切片数、向量数与配置指纹。 |
-| `keen doctor` | 检查配置、凭证、索引和日志。加 `--smoke-query <词>` 实测查询。 |
-| `keen prune` | 列出（加 `--apply` 清理）已删除集合遗留的孤儿 SQLite 文件。 |
-| `keen mcp` | 通过 `stdio` 提供只读工具。检索时可能刷新本地索引。 |
-
-```bash
-# 先按 YAML 文件头筛选，再选最近的向量
-keen search --query "架构" --filter "status == 'stable' && has:tags"
-
-# 每个文件只返回一条结果，省略片段和相邻内容
-keen search --query "架构" --files
-
-# 引号短语与排除（搜 "C++" 能匹配 c++，不会匹配普通 C）
-keen search --query '"C++" -草稿' --mode lexical
-
-# 补充同义词或其他语言的说法
-keen search --query "cashflow" --lex "现金流" --lex "营运资金"
-
-# 按 UTF-8 字节数限制返回内容，超限时给出续读位置
-keen get --collection notes --path cashflow.md --from-line 1 --max-bytes 8192
-
-# 排查某篇笔记为什么没搜到，或实际跑一次查询检查配置
-keen miss --collection notes --path cashflow.md --query "毛利率"
-keen doctor --smoke-query "现金流"
-```
-
-返回内容被截断时，用 `--from-line <next_line>` 或从 `next_id` 开始的剩余 ID 续读。单行已超预算时，把 `--max-bytes` 调到 `next_chunk_bytes`，或改用 `keen get --ids <chunk_id>`。`keen doctor` 最多读取最近 1 MiB 日志。若 `counts_24h_truncated` 为真，24 小时统计只是下限。
-
-`keen miss` 先检查索引和过滤条件，需要搜索时可能产生正常的模型费用。排查排除词时，可能复用同一个查询向量在本地多查一次。看 `dropped_at` 就能分清原因。`rerank_window` 表示这篇笔记没送进重排模型，`vector_verification` 表示送进去了，但它的分数没过线。`notes` 里出现 `rerank_skipped:soft_budget_exhausted`，说明剩余时间不够，跳过了这次可选的重排。[怎样读懂漏检报告](docs/ARCHITECTURE.md#diagnosing-a-missing-note)
-
-## 一次查询怎样得到结果
-
-用 `keen status` 查看 **34 项机制、18 个开关**，以及本机启用了哪些功能。
-
-| 你想做什么 | keen 怎么处理 |
-| :--- | :--- |
-| 搜 `C++` 时保留加号 | 搜 `"C++"`，关键词和语义结果都要带上加号。引号内的短语不区分大小写，连续空白按一个空格处理，中日韩文字之间的空白可省略。省略模式时，`E0425`、`/mcp/keen` 和引号短语可以跳过模型调用，`--mode hybrid` 会关闭这条捷径。 |
-| 排除某个词 | `-path` 会检查路径、标题、章节、正文和标签。系统自己加的 `path` 字样不算。`-status`、`-source` 同理。 |
-| 中英文连着搜 | `Keen语义搜索` 没找到时，会拆成 `Keen 语义搜索` 再试。中日韩长句会从两头取最多 32 组不同的相邻字，先试少见的组合。 |
-| 只搜符合条件的笔记 | 先过滤，再按余弦距离选最近的向量。距离相同时，向量 ID 小的排在前面。哪怕最近的十篇都是草稿，只搜已发布的笔记时也能找到第十一篇正式稿。 |
-| 换个说法搜 | 搜“回不来的钱”，也可能找到“沉没成本”。默认情况下，关键词没命中且语义足够接近时，keen 可以多调用一次已配置的重排模型，复核最多 16 条。没通过的结果不会显示。 |
-| 同时搜几个库 | 名额够时，每个库的第一名都能参加重排。模型一起看标题、章节和正文，相同输入只打一次分。重排成功后只返回打过分的结果。 |
-| 指定重排 | 只有第一名直接命中关键词，`margin_bypass` 才能因分差大而跳过重排。加 `--rerank on`，分差再大也会请求重排。 |
-| 少看重复内容 | 返回多个片段且启用 MMR（`mmr_lambda < 1`）时，对符合条件的正文去重，再降低相似段落的排名。只有留下的片段才占用单篇名额、排除相邻切片。AutoCut 在分数陡降处截尾。想保留内容相同的不同文件，用 `--files`。 |
-
-<details>
-<summary>重排模型在总分里占多少？</summary>
-
-keen 借鉴 [QMD](https://github.com/tobi/qmd) 的做法，按初始名次和关键词命中情况调整权重。原始检索分综合了关键词和向量的相关性。重排成功后，从上往下取第一条符合的规则。
-
-| 情况 | 原始检索分 | 模型分 | 结果 |
-| :--- | ---: | ---: | :--- |
-| 关键词零命中，只靠语义复核 | 0% | 100% | 最高分不到 0.55，整批不返回。否则只保留至少 0.35 分的结果，不加分。 |
-| 缺少直接关键词命中，或模型分低于 0.20 | 25% | 75% | 模型分低于 0.20 时，时间、词距和反向链接都不再加分。 |
-| 直接命中，初排第 1 至 3 名 | 75% | 25% | 精确命中的笔记更容易保住靠前位置。 |
-| 直接命中，初排第 4 至 10 名 | 60% | 40% | 兼顾原始排序和段落内容。 |
-| 直接命中，初排第 11 名及以后 | 40% | 60% | 给排名靠后的相关段落更多上升机会。 |
-
-运行 `keen search --query "现金流" --explain`。在 `routing.switches` 看这次查询的重排开关，在每条结果的 `score_breakdown` 里看 `rerank_applied`。只有值为 `true` 时才会显示 `rerank_weight`。[完整打分规则](docs/ARCHITECTURE.md#fusion-reranking-and-verification)
-
-</details>
-
 ## 现用组件
 
 | 模块 | 组件 | 用途 |
@@ -276,6 +256,30 @@ keen 借鉴 [QMD](https://github.com/tobi/qmd) 的做法，按初始名次和关
 | MCP 与网络 | `rmcp` · `tokio` · `ureq` | 通过 `stdio` 提供 MCP 服务，同步 HTTP 请求用 `rustls` 支持 TLS |
 
 [依赖与锁定版本](docs/ARCHITECTURE.md#upstream-dependencies) · [怎样比较准确率、耗时和索引成本](docs/ARCHITECTURE.md#upgrade-and-retirement-criteria)
+
+## 升级到 Keen 0.8
+
+Keen 0.8 只支持 Turso 索引（schema 2）。如果在用 0.7.x，升级前先运行 `keen status`，查看每个集合的 `vector_backend`。更新程序后运行 `keen doctor` 检查索引。
+
+- **0.7.x 中标为 `turso` 的完整索引**和向量可以直接沿用。保留原配置和索引目录，重启正在运行的 `keen mcp` 即可。默认的 `int8` 量化规则没变。
+- **如果索引是旧格式，或没通过格式检查**，请保留旧目录。Keen 0.8 不会检索或覆盖这些索引，也没有迁移命令。即使只搜关键词，也要把 `KEEN_INDEX_DIR` 指向新目录，[从 Markdown 原文重建](docs/ARCHITECTURE.md#rebuild-from-markdown)。后续检索和 MCP 都用这个目录。重新生成向量可能产生费用。
+
+<details>
+<summary>检索和索引常见问题</summary>
+
+| 使用边界 | 实用做法 |
+| :--- | :--- |
+| YAML 的 `title`、`path`、`tag` 与内置过滤字段重名 | 按实际标题、文件路径和 `tags` 列表过滤。仅含 YAML 的笔记没有正文块，元数据统计可能少于文档数。 |
+| 自定义数值按文本比较 | `seats > 9` 可能漏掉 `12`。用等值过滤，或在取回后比较数值。 |
+| 直接搜 `path`、`heading`、`src` 等词也会匹配索引标签 | 需要字面证据时加双引号，按行回读。 |
+| 按 ID 回读，缺失 ID 排在最后且预算刚好够 | 中间游标可能挤占预算。按 `next_chunk_bytes` 提示重试。 |
+| 搬走正文后原地留跳转 | 先索引新位置，再改旧文，可提高向量复用率。 |
+| 普通 `releases/` 子目录被筛掉，或等长改写保留了原时间戳 | 前者可关闭 `latest_release_only`，后者可对已知路径用 `--force`，可能重新嵌入。 |
+| 首次 `init` 被强制中止，无法确认残留库归属 | 核对旧文件后换集合名或索引目录重新初始化。 |
+
+如果 `sources` 里的链接没生效，可以[单独更新写有链接的笔记](docs/ARCHITECTURE.md#repair-a-missing-backlink)。
+
+</details>
 
 ## 后续计划
 
