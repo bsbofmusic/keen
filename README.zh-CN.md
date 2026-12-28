@@ -15,6 +15,8 @@
 
 </div>
 
+> **Building with Grok。** **Grok Bot** 和 **Grok Build** 可以通过 MCP 用 keen 检索 Markdown，与 Cursor、Codex、DSH 一样接入。能在本地启动 MCP 服务的宿主，用 stdio 运行 `keen mcp`。Keen 部署在远程主机上时，可以由 AgentGateway 启动 `keen mcp`，再以 Streamable HTTP 发布到 `/mcp/keen`；Grok Bot 通过 [agent-mcp-go](https://github.com/bsbofmusic/agent-mcp-go) 连到这台主机，用 AMG 的 `mcp` 工具调用 keen 的工具。详见[接入 AI Agent（MCP）](#3-接入-ai-agentmcp)。
+
 **你得翻多少篇笔记，才能找到想核对的那几行原文？**
 
 比如，你只记得“回不来的钱”，笔记里写的却是“沉没成本”。搜原话可能一条都找不到。按意思搜，又可能翻出一堆催款记录。
@@ -100,7 +102,7 @@ keen search --query "现金流" --limit 3
 
 ### 3. 接入 AI Agent（MCP）
 
-把 `keen mcp` 加入 Cursor、Codex 等支持 `stdio` 的 MCP 宿主。
+把 `keen mcp` 加入 Cursor、Codex、Grok Bot、Grok Build 等支持 `stdio` 的 MCP 宿主。
 
 ```json
 {
@@ -118,6 +120,8 @@ keen search --query "现金流" --limit 3
 使用 **DeepSeek Harness（DSH）** 时，可在 Web 或 Desktop 安装 [dsh-keen](https://github.com/bsbofmusic/dsh-keen)。在聊天框输入 `/keen local` 复用默认配置和索引，或输入 `/keen /home/me/notes` 给 DSH 主机上的目录单独建一份离线关键词索引。
 
 DSH 通过 MCP 直连 Keen。若用的是单独建的索引，升级前先在连接器里核对配置和索引路径。升级后用新版程序和选定的索引目录重新连接。
+
+**Grok Bot** 和 **Grok Build** 使用同一套 MCP 工具。宿主能在本地通过 stdio 启动 MCP 服务时，直接运行 `keen mcp`；需要指定配置和索引目录时，可加上 `--config <PATH>` 和 `--index-dir <DIR>`。Keen 部署在远程主机上时，可以由 AgentGateway 把 `keen mcp` 作为 stdio 目标启动，再以 Streamable HTTP 发布到 `/mcp/keen`。Grok Bot 通过 [agent-mcp-go](https://github.com/bsbofmusic/agent-mcp-go) 连到这台主机：AMG 的 `mcp` 工具用 `action=sources` 发现 AgentGateway 路由，用 `action=tools` 列出某条路由的工具，再用 `action=call` 调用 `keen_search`、`keen_get` 等 Keen 工具。
 
 | MCP 工具 | 用途 |
 | :--- | :--- |

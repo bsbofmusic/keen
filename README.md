@@ -15,6 +15,8 @@
 
 </div>
 
+> **Building with Grok.** **Grok Bot** and **Grok Build** can search your Markdown with keen over MCP, alongside Cursor, Codex and DSH. A host that runs local MCP servers starts `keen mcp` over stdio. On a remote host, AgentGateway can start `keen mcp` and publish it over Streamable HTTP at `/mcp/keen`; Grok Bot reaches that host through [agent-mcp-go](https://github.com/bsbofmusic/agent-mcp-go) and calls the keen tools with AMG’s `mcp` tool. See [Connect to your AI agent (MCP)](#3-connect-to-your-ai-agent-mcp).
+
 **How many notes do you have to open to find the few lines you need?**
 
 Say you remember “money I can’t get back” but your note says “sunk costs”. A keyword search might miss it. Searching by meaning alone might turn up a pile of overdue invoices.
@@ -100,7 +102,7 @@ Here are selected fields from a sample search.
 
 ### 3. Connect to your AI agent (MCP)
 
-Add `keen mcp` to a `stdio` MCP host such as Cursor or Codex.
+Add `keen mcp` to a `stdio` MCP host such as Cursor, Codex, Grok Bot or Grok Build.
 
 ```json
 {
@@ -118,6 +120,8 @@ Add `keen mcp` to a `stdio` MCP host such as Cursor or Codex.
 For **DeepSeek Harness (DSH)**, install [dsh-keen](https://github.com/bsbofmusic/dsh-keen) on Web or Desktop. In chat, use `/keen local` to reuse Keen’s defaults or `/keen /home/me/notes` to build a private offline keyword index on the DSH host.
 
 DSH connects directly to Keen over MCP. For a private index, check the configuration and index paths in the connector before upgrading. Reconnect with the updated executable and the directory you intend to use.
+
+For **Grok Bot** and **Grok Build**, use the same `keen mcp` command in a host that runs local MCP servers over stdio. `keen mcp` accepts `--config <PATH>` and `--index-dir <DIR>` when the host should not use the default config and index directory. When Keen runs on a remote host, AgentGateway can start `keen mcp` as a stdio target and publish it over Streamable HTTP at `/mcp/keen`. Grok Bot connects to that host through [agent-mcp-go](https://github.com/bsbofmusic/agent-mcp-go). AMG’s `mcp` tool discovers the AgentGateway routes with `action=sources`, lists a route’s tools with `action=tools`, and calls `keen_search`, `keen_get` and the other Keen tools with `action=call`.
 
 | MCP Tool | Role |
 | :--- | :--- |
