@@ -48,7 +48,10 @@ pub(crate) fn check_owner(conn: &Connection) -> Result<()> {
             )
         })
         .with_context(|| format!("{path} has invalid index metadata. {REBUILD}"))?;
-    ensure!(current, "{path} has a missing or unsupported index revision (expected schema {SCHEMA_VERSION}). {REBUILD}");
+    ensure!(
+        current,
+        "{path} has a missing or unsupported index revision (expected schema {SCHEMA_VERSION}). {REBUILD}"
+    );
     Ok(())
 }
 
@@ -70,17 +73,26 @@ pub(crate) fn check_version(conn: &Connection) -> Result<()> {
     )
     .and_then(|mut statement| statement.exists([]))
     .with_context(|| format!("{path} has an incomplete keen index. {REBUILD}"))?;
-    let intact: bool = conn.query_row(
-        "SELECT NOT EXISTS (SELECT 1 FROM vec) OR (
-            EXISTS (SELECT 1 FROM meta WHERE k='profile_hash' AND length(v)=16 AND v NOT GLOB '*[^0-9a-f]*') AND
-            EXISTS (SELECT 1 FROM turso_pages WHERE pos=0 AND typeof(data)='blob' AND length(data)>=512))",
-        [],
-        |r| r.get(0),
-    )?;
-    ensure!(
-        intact,
-        "{path} is missing its vector profile or Turso pages. {REBUILD}"
-    );
+    if conn.prepare("SELECT 1 FROM vec LIMIT 1")?.exists([])? {
+        require_profile(conn)?;
+        ensure!(
+            conn.prepare(
+                "SELECT 1 FROM turso_pages WHERE pos=0 AND typeof(data)='blob' AND length(data)>=512"
+            )?
+            .exists([])?,
+            "{path} is missing its Turso pages. {REBUILD}"
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn require_profile(conn: &Connection) -> Result<()> {
+    let valid = conn
+        .prepare_cached(
+            "SELECT 1 FROM meta WHERE k='profile_hash' AND length(v)=16 AND v NOT GLOB '*[^0-9a-f]*'",
+        )?
+        .exists([])?;
+    ensure!(valid, "missing or invalid vector profile. {REBUILD}");
     Ok(())
 }
 
@@ -123,11 +135,15 @@ pub fn open_rw(path: &Path, dims: usize, quant: &str) -> Result<Connection> {
     // Closing the last writable handle can checkpoint even a rejected file's WAL.
     // Probe existing files read-only first. A live WAL may hold the schema itself.
     if path.metadata().is_ok_and(|m| m.len() != 0) {
-        if path.to_str().is_none() || wal_path(path).metadata().is_ok_and(|m| m.len() != 0) {
-            open_ro(path)?;
+        let probe = if path.to_str().is_none() || wal_path(path).metadata().is_ok_and(|m| m.len() != 0) {
+            open_ro(path)?
         } else {
-            check_version(&open_immutable(path)?)?;
-        }
+            let db = open_immutable(path)?;
+            check_version(&db)?;
+            db
+        };
+        crate::turso_store::check_pages(&probe)
+            .with_context(|| format!("{} has an incomplete vector store. {REBUILD}", path.display()))?;
     }
     let mut conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
     conn.busy_timeout(Duration::from_secs(5))?;
@@ -286,7 +302,9 @@ pub fn get_meta(conn: &Connection, key: &str) -> Option<String> {
 
 /// A failed read must never be mistaken for an unbound collection.
 pub(crate) fn stored_profile(conn: &Connection) -> Result<Option<String>> {
-    Ok(conn.query_row("SELECT v FROM meta WHERE k='profile_hash'", [], |r| r.get(0)).optional()?)
+    Ok(conn
+        .query_row("SELECT v FROM meta WHERE k='profile_hash'", [], |r| r.get(0))
+        .optional()?)
 }
 
 /// Refuse to search a collection whose profile differs from the requested one.
@@ -309,6 +327,13 @@ pub fn profile_hash(provider: &str, model: &str, dims: usize, quant: &str) -> St
     h.update(format!("{provider}|{model}|{dims}|{quant}").as_bytes());
     let full = hex::encode(h.finalize());
     full[..16].to_string()
+}
+
+#[cfg(test)]
+pub(crate) fn test_vector_db(path: &Path, dims: usize, quant: &str) -> Result<Connection> {
+    let db = open_rw(path, dims, quant)?;
+    upsert_meta(&db, "profile_hash", &profile_hash("test", "fixture", dims, quant))?;
+    Ok(db)
 }
 
 #[cfg(test)]
@@ -589,7 +614,7 @@ mod tests {
     fn stored_vectors_report_cosine_scale_distances() {
         let p = tmp("cosine.sqlite");
         let _ = std::fs::remove_file(&p);
-        let conn = open_rw(&p, 8, "int8").unwrap();
+        let conn = test_vector_db(&p, 8, "int8").unwrap();
         let a = vec![1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         let b = vec![0.0f32, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         crate::vector::put(&conn, 1, &crate::vector::f32_blob(&a), 8, "int8").unwrap();

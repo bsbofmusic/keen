@@ -209,6 +209,8 @@ CLI data goes to stdout as JSON. Top-level argument parsing errors such as `--li
 
 `keen get` and MCP `keen_get` validate each lookup once. Choose IDs or a path. Keen trims IDs, discards blanks and keeps the first occurrence of each ID. `keen get --ids <chunk_id>` returns indexed text. `--path` alone returns overlapping indexed chunks. Add `--from-line` or `--max-lines` to a path to read a window from the current Markdown file. Only indexed paths are eligible. `stale: true` indicates a change since indexing.
 
+If an ID lookup succeeds in a healthy collection while another selected index cannot open, `unavailable_collections` lists the skipped collections. `missing_ids` then describes only the indexes that could be read. If no ID is found and an index was unreadable, Keen reports the read error.
+
 `--max-bytes` bounds the compact UTF-8 JSON response, including the CLI newline and excluding the MCP envelope. A partial response keeps whole lines or chunks and supplies `truncated: true` with `next_line` or `next_id`. Resume with `--from-line` or the remaining IDs. If a single line cannot fit, raise the budget to `next_chunk_bytes` or use the search hit’s `chunk_id` with `--ids`. Reducing `max_lines` cannot split a line. A budget too small even for the minimal response produces an error. The reader reuses open connections and avoids repeatedly serializing the entire response to size it.
 
 ## Retrieval pipeline
@@ -221,7 +223,7 @@ SQLite holds documents, chunks, links, FTS5, the `vectors` mapping and the IDs w
 
 Keen computes embeddings outside the write transaction. It validates and normalizes the configured prefix, then encodes dense `f32` or signed `int8` values. The default `int8` profile produces the same signed values as Keen 0.7.x for the same input. Turso Float8 stores each value biased by 128, with scale `1` and shift `-128`. Changing the quantization rule would require a new profile.
 
-Turso checkpoints its writes inside the collection transaction so the vector pages and membership changes commit together. Reads use the same collection snapshot for filters, chunk mappings and vector pages.
+Turso checkpoints its writes inside the collection transaction so the vector pages and membership changes commit together. Reads use the same collection snapshot for filters, chunk mappings and vector pages. Before opening an existing collection for writes or pruning it, Keen checks the stored page offsets and lengths against Turso’s `page_count` and page size. Ordinary searches validate pages as they read them. Rust callers writing vectors directly must first bind `meta.profile_hash` using `schema::profile_hash` for their embedding profile.
 
 ### Exact lookup and lexical recall
 

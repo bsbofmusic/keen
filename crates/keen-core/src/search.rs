@@ -1943,6 +1943,9 @@ impl<'a> Engine<'a> {
                 _ => return None,
             }
         }
+        if collection.is_some() {
+            crate::turso_store::check_pages(&conn).ok()?;
+        }
         Some(OrphanIndex { kind, name: name.into(), bytes, files })
     }
 
@@ -4167,6 +4170,29 @@ groups = [["K8s", "Kubernetes"]]"#,
         assert!(e.orphan_indexes().unwrap().is_empty());
         assert!(e.prune_orphans().unwrap().is_empty());
         assert!(path.exists());
+    }
+
+    #[test]
+    fn missing_vector_pages_block_writes_and_pruning() -> Result<()> {
+        let (idx, cfg) = build("orphan-pages", "");
+        let engine = Engine::new(&cfg, idx);
+        for (name, selector) in [("middle", "32768"), ("last", "(SELECT max(pos) FROM turso_pages)")] {
+            let path = engine.db_path(name);
+            let db = schema::open_rw(&path, 8192, "f32")?;
+            schema::upsert_meta(&db, "profile_hash", &schema::profile_hash("test", "pages", 8192, "f32"))?;
+            let rows: Vec<_> = (1..=4).map(|i| (i, vec![0.5; 8192])).collect();
+            vector::write_embeddings(&db, 8192, "f32", &rows)?;
+            drop(db);
+            assert_eq!(engine.orphan_indexes()?.len(), 1);
+            let db = schema::open_rw(&path, 8192, "f32")?;
+            assert_eq!(db.execute(&format!("DELETE FROM turso_pages WHERE pos={selector}"), [])?, 1);
+            drop(db);
+            let before = fs::read(&path)?;
+            assert!(schema::open_rw(&path, 8192, "f32").is_err());
+            assert!(engine.prune_orphans()?.is_empty());
+            assert_eq!(fs::read(path)?, before);
+        }
+        Ok(())
     }
 
     #[test]

@@ -108,6 +108,30 @@ pub(crate) fn read<T>(outer: &Connection, f: impl FnOnce(&Arc<Turso>) -> Result<
     OUTER.set(outer, || f(&open(OpenFlags::ReadOnly)?))
 }
 
+/// Compare the stored offsets with Turso's own page count before modifying a
+/// collection. Ordinary queries only check the pages they actually read.
+pub(crate) fn check_pages(outer: &Connection) -> Result<()> {
+    if !outer.prepare("SELECT 1 FROM turso_pages LIMIT 1")?.exists([])? {
+        return Ok(());
+    }
+    read(outer, |db| {
+        let size = db.get_page_size().get();
+        // pos is unique. Aligned offsets in this range must cover every page.
+        let (count, contiguous): (i64, bool) = outer.query_row(
+            "SELECT count(*), min(pos)=0 AND max(pos)=(count(*)-1)*?1
+                    AND min(pos%?1=0 AND typeof(data)='blob' AND length(data)=?1)
+             FROM turso_pages",
+            [size],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        ensure!(
+            contiguous && db.pragma_query("page_count")? == [[turso_core::Value::from_i64(count)]],
+            "missing or truncated Turso pages"
+        );
+        Ok(())
+    })
+}
+
 pub(crate) fn write<T>(outer: &Connection, f: impl FnOnce(&Arc<Turso>) -> Result<T>) -> Result<T> {
     ensure!(
         !outer.is_autocommit(),
@@ -338,7 +362,7 @@ mod tests {
     #[test]
     fn failed_page_write_cannot_publish_membership() -> Result<()> {
         let p = std::env::temp_dir().join(format!("keen-page-error-{}.sqlite", std::process::id()));
-        let conn = crate::schema::open_rw(&p, 8, "int8")?;
+        let conn = crate::schema::test_vector_db(&p, 8, "int8")?;
         let v = crate::vector::f32_blob(&[1.; 8]);
         crate::vector::put(&conn, 1, &v, 8, "int8")?;
         let saved = crate::vector::read_blob(&conn, 1)?;

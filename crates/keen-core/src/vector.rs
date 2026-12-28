@@ -127,7 +127,7 @@ fn eligible_sql(
 
 /// Populate the `vec` table for every chunk that has a computed embedding.
 ///
-/// Embeddings are computed outside any transaction; this function only writes.
+/// Bind the collection's `profile_hash` before its first vector write.
 pub fn write_embeddings(
     conn: &Connection,
     dims: usize,
@@ -158,6 +158,7 @@ fn atomic(conn: &Connection, change: impl FnOnce() -> Result<()>) -> Result<()> 
 
 pub(crate) fn persist(conn: &Connection, dims: usize, quant: &str, rows: impl Iterator<Item = Result<(i64, Vec<u8>)>>) -> Result<()> {
     atomic(conn, || {
+        schema::require_profile(conn)?;
         let (width, encoding) = shape(conn)?;
         ensure!(dims == width && encoding == quant, "vector profile mismatch");
         turso_store::write(conn, |db| {
@@ -439,12 +440,26 @@ pub fn blob_to_f32(b: &[u8]) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::open_rw;
+    use crate::schema::test_vector_db;
 
     fn tmpdb(name: &str) -> std::path::PathBuf {
         let p = std::env::temp_dir().join(format!("keen-vec-{}-{}.sqlite", name, std::process::id()));
         let _ = std::fs::remove_file(&p);
         p
+    }
+
+    #[test]
+    fn unbound_writes_never_leave_an_unreadable_collection() -> Result<()> {
+        let p = tmpdb("unbound");
+        let db = schema::open_rw(&p, 2, "f32")?;
+        let values = [1., 0.];
+        assert!(put(&db, 1, &f32_blob(&values), 2, "f32").is_err());
+        assert!(store_blob(&db, 1, &f32_blob(&values), "f32").is_err());
+        assert_eq!(count_vectors(&db)?, 0);
+        drop(db);
+        schema::open_ro(&p)?;
+        std::fs::remove_file(p)?;
+        Ok(())
     }
 
     #[test]
@@ -454,8 +469,7 @@ mod tests {
             let dims = 32_769;
             let mut v = vec![0.; dims];
             v[dims - 1] = 1.;
-            let db = open_rw(&p, dims, quant)?;
-            schema::upsert_meta(&db, "profile_hash", &schema::profile_hash("test", "wide", dims, quant))?;
+            let db = test_vector_db(&p, dims, quant)?;
             write_embeddings(&db, dims, quant, &[(1, v.clone())])?;
             drop(db);
             let conn = schema::open_ro(&p)?;
@@ -469,7 +483,7 @@ mod tests {
     #[test]
     fn int8_reuse_preserves_the_native_turso_payload() -> Result<()> {
         let p = tmpdb("native-copy");
-        let conn = open_rw(&p, 3, "int8")?;
+        let conn = test_vector_db(&p, 3, "int8")?;
         put(&conn, 1, &f32_blob(&[3., -4., 0.]), 3, "int8")?;
         let original = turso_store::get(&conn, 1)?.unwrap();
         assert_eq!(read_blob(&conn, 1)?.unwrap(), original);
@@ -485,7 +499,7 @@ mod tests {
     #[test]
     fn put_and_knn_roundtrip_through_int8() {
         let p = tmpdb("rt");
-        let conn = open_rw(&p, 8, "int8").unwrap();
+        let conn = test_vector_db(&p, 8, "int8").unwrap();
         // Two orthogonal-ish vectors; the query matches the first.
         let a = vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         let b = vec![0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
@@ -501,7 +515,7 @@ mod tests {
     #[test]
     fn f32_quantization_writes_reuses_and_searches() {
         let p = tmpdb("f32");
-        let conn = open_rw(&p, 8, "f32").unwrap();
+        let conn = test_vector_db(&p, 8, "f32").unwrap();
         let a = vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         let b = vec![0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         assert_eq!(write_embeddings(&conn, 8, "f32", &[(1, a.clone()), (2, b)]).unwrap(), 2);
@@ -520,7 +534,7 @@ mod tests {
     #[test]
     fn batch_write_rejects_degenerate_mrl_prefix_and_rolls_back() {
         let p = tmpdb("batch-zero-prefix");
-        let conn = open_rw(&p, 4, "f32").unwrap();
+        let conn = test_vector_db(&p, 4, "f32").unwrap();
         let valid = vec![1.0, 0.0, 0.0, 0.0];
         let result = write_embeddings(&conn, 4, "f32", &[(1, valid), (2, ZERO_PREFIX.to_vec())]);
         assert!(result.is_err(), "invalid prefix was accepted: {result:?}");
@@ -537,7 +551,7 @@ mod tests {
     #[test]
     fn put_rejects_degenerate_mrl_prefix() {
         let p = tmpdb("put-zero-prefix");
-        let conn = open_rw(&p, 4, "f32").unwrap();
+        let conn = test_vector_db(&p, 4, "f32").unwrap();
 
         let result = put(&conn, 1, &f32_blob(&ZERO_PREFIX), 4, "f32");
         assert!(result.is_err(), "invalid prefix was accepted: {result:?}");
@@ -548,14 +562,14 @@ mod tests {
     #[test]
     fn knn_rejects_degenerate_mrl_query_at_the_collection_dimension() {
         let p = tmpdb("knn-zero-prefix");
-        let conn = open_rw(&p, 4, "f32").unwrap();
+        let conn = test_vector_db(&p, 4, "f32").unwrap();
         put(&conn, 1, &f32_blob(&[1.0, 0.0, 0.0, 0.0]), 4, "f32").unwrap();
 
         let err = knn(&conn, &ZERO_PREFIX, 4, "f32", 1).unwrap_err();
         assert!(err.to_string().contains("invalid embedding prefix"), "{err:#}");
 
         let native = tmpdb("knn-native-prefix");
-        let native_conn = open_rw(&native, 8, "f32").unwrap();
+        let native_conn = test_vector_db(&native, 8, "f32").unwrap();
         put(&native_conn, 1, &f32_blob(&ZERO_PREFIX), 8, "f32").unwrap();
         let hits = knn(&native_conn, &ZERO_PREFIX, 8, "f32", 1).unwrap();
         assert_eq!(hits.len(), 1);
@@ -582,7 +596,7 @@ mod tests {
     #[test]
     fn paths_missing_vectors_preserves_caller_order_and_deduplicates() {
         let p = tmpdb("missing-paths");
-        let conn = open_rw(&p, 8, "int8").unwrap();
+        let conn = test_vector_db(&p, 8, "int8").unwrap();
         let a = vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         conn.execute(
             "INSERT INTO chunks(chunk_id, path, seq, line_start, line_end, text, text_hash)
@@ -614,7 +628,7 @@ mod tests {
     #[test]
     fn exact_path_reads_mapped_ids_and_omits_pending_vectors() -> Result<()> {
         let p = tmpdb("exact-path");
-        let conn = open_rw(&p, 1024, "int8")?;
+        let conn = test_vector_db(&p, 1024, "int8")?;
         conn.execute_batch(
             "INSERT INTO docs(path, doc_hash, mtime, size, indexed_at) VALUES('a', 'h', 0, 0, 'now');
              WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<80)
@@ -686,7 +700,7 @@ mod tests {
     #[test]
     fn document_filter_probes_one_chunk_then_expands_matching_paths() {
         let p = tmpdb("doc-filter-plan");
-        let conn = open_rw(&p, 8, "int8").unwrap();
+        let conn = test_vector_db(&p, 8, "int8").unwrap();
         let excl = pushdown_bare_exclusions(
             &["blocked".to_string()],
             crate::tokenize::TokenizeOptions::default(),
@@ -715,7 +729,7 @@ mod tests {
     #[test]
     fn bare_exclusion_pushdown_drives_guard_subquery_from_fts_by_pk() {
         let p = tmpdb("pushdown-plan");
-        let conn = open_rw(&p, 8, "int8").unwrap();
+        let conn = test_vector_db(&p, 8, "int8").unwrap();
         let excl = pushdown_bare_exclusions(
             &["blocked".to_string(), "草稿".to_string()],
             crate::tokenize::TokenizeOptions::default(),

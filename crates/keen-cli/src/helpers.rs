@@ -570,15 +570,30 @@ fn get_by_ids(
     use rusqlite::OptionalExtension;
 
     let mut conns: Vec<(String, rusqlite::Connection)> = Vec::new();
+    let mut unavailable = Vec::new();
+    let mut first_error = None;
     for c in cs {
         let db = db_path(index_dir, &c.name);
         if matches!(db.try_exists(), Ok(false)) {
             continue;
         }
-        let conn =
-            keen_core::schema::open_ro(&db).with_context(|| format!("collection `{}`", c.name))?;
-        conns.push((c.name.clone(), conn));
+        match keen_core::schema::open_ro(&db) {
+            Ok(conn) => conns.push((c.name.clone(), conn)),
+            Err(err) => {
+                unavailable.push(&c.name);
+                first_error.get_or_insert_with(|| err.context(format!("unreadable: collection `{}`", c.name)));
+            }
+        }
     }
+    if conns.is_empty() {
+        if let Some(err) = first_error { return Err(err); }
+    }
+    // Include the same warning when sizing a capped response and returning it.
+    let page = |chunks: &[Value], missing: &[String], cut| {
+        let mut result = ids_payload(chunks, missing, cut);
+        if !unavailable.is_empty() { result["unavailable_collections"] = json!(unavailable); }
+        result
+    };
 
     // One prepared statement per connection, reused for every requested id.
     //
@@ -626,7 +641,7 @@ fn get_by_ids(
             }
             let next = ids.get(idx + 1).map(|n| (n.as_str(), ids.len() - idx - 1, None));
             let needed = grow_shell(
-                json_bytes(&ids_payload(&[], &[], next)),
+                json_bytes(&page(&[], &[], next)),
                 missing_ids.len() + usize::from(missing),
                 chunks.len() + matched.len(),
                 chunk_sum,
@@ -638,10 +653,10 @@ fn get_by_ids(
                 let remaining = ids.len() - idx;
                 let cut = Some((id.as_str(), remaining, None));
                 if !chunks.is_empty() {
-                    return Ok(ids_payload(&chunks, &missing_ids, cut));
+                    return Ok(page(&chunks, &missing_ids, cut));
                 }
                 if missing {
-                    let min_bytes = json_bytes(&ids_payload(&[], &missing_ids, cut));
+                    let min_bytes = json_bytes(&page(&[], &missing_ids, cut));
                     bail!(
                         "max_bytes ({budget}) is too small for the minimal response ({min_bytes} bytes); it cannot even record the missing ids (raise max_bytes)"
                     );
@@ -651,7 +666,7 @@ fn get_by_ids(
                 let hint = format!(
                     "increase max_bytes to at least {needed} or fetch by path with from_line/max_lines"
                 );
-                let minimal = ids_payload(&[], &missing_ids, Some((id.as_str(), remaining, Some((needed, hint)))));
+                let minimal = page(&[], &missing_ids, Some((id.as_str(), remaining, Some((needed, hint)))));
                 let min_bytes = json_bytes(&minimal);
                 if min_bytes <= budget {
                     return Ok(minimal);
@@ -669,9 +684,10 @@ fn get_by_ids(
     }
 
     if chunks.is_empty() {
+        if let Some(err) = first_error { return Err(err); }
         bail!("not_found: none of the {} requested id(s) exists in {}", ids.len(), names(cs));
     }
-    Ok(ids_payload(&chunks, &missing_ids, None))
+    Ok(page(&chunks, &missing_ids, None))
 }
 
 /// Path B: the indexed chunks of one document by path, without a line window.
@@ -1388,6 +1404,12 @@ mod tests {
         }
         let hit = get(&f.cfg, &f.index_dir, vec![], Some("a.md"), &[]).unwrap();
         assert_eq!(hit["collection"], "wiki");
+        let ids = chunk_ids(&f, "a.md");
+        let page = get(&f.cfg, &f.index_dir, ids.clone(), None, &[]).unwrap();
+        assert_eq!(page["chunks"][0]["collection"], "wiki");
+        assert_eq!(page["unavailable_collections"], json!(["empty"]));
+        let capped = get_windowed(&f.cfg, &f.index_dir, ids, None, None, None, Some(jb(&page)), &[]).unwrap();
+        assert_eq!(page, capped);
     }
 
     #[test]
