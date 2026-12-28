@@ -1,8 +1,8 @@
 # keen architecture and reference
 
-`keen` reads Markdown and keeps a local SQLite index per collection. The CLI and five read-only MCP tools share the Rust search engine. SQLite FTS5 provides offline weighted BM25. Keen 0.7.0 embeds Turso Core 0.8.4 for exact vector search in new and migrated indexes. Storage needs no cloud account or service. Embedding and reranking providers remain optional.
+`keen` reads Markdown and keeps a local SQLite index per collection. The CLI and five read-only MCP tools share the Rust search engine. SQLite FTS5 provides offline weighted BM25. Keen embeds Turso Core 0.8.4 for exact vector search in new and migrated indexes. Storage needs no cloud account or service. Embedding and reranking providers remain optional.
 
-**Upgrading to 0.7.0.** Keep the current model settings and chunking strategy. Restart long-running MCP processes. Keen can search legacy and current collections together. [Migrate legacy collections](#migrate-an-existing-index) before refreshing them, including keyword-only indexes.
+**Upgrading to 0.7.1.** Keep the current model settings and chunking strategy. Restart long-running MCP processes. Turso indexes from 0.7.0 work unchanged. Keen can search legacy and current collections together. [Migrate legacy collections](#migrate-an-existing-index) before refreshing them, including keyword-only indexes.
 
 ### Migrate an existing index
 
@@ -244,7 +244,7 @@ Filters apply to both recall arms. `path`, `title`, `heading`, `text`, `tag`/`ta
 
 SQLite determines eligible vector IDs **before** top-k selection. A simple `path == 'note.md'` can use `idx_chunks_path` directly. Document-only predicates can check one representative chunk per path and expand matching paths. `heading`, `text` and pushed-down exclusions require per-chunk checks.
 
-On schema 2, Keen can seek selected IDs or scan the Turso table in key order, scoring only eligible vectors by exact cosine distance and retaining the nearest k. Schema 1 uses `sqlite-vec` MATCH with `rowid IN` for filtered queries. The collection format selects the backend. If query embedding or vector lookup fails, check `notes` for `vector_unavailable`. FTS5 results can still be returned. A profile mismatch skips vector retrieval for the affected collection.
+On schema 2, SQLite excludes pending embeddings. Turso looks up short or sparse ID lists in one `json_each` join. For more than 512 matches covering over 10% of stored vectors, Keen scans in key order and checks membership before scoring. Both paths keep the nearest k by exact cosine distance, breaking ties by ID. Schema 1 uses `sqlite-vec` MATCH with `rowid IN` for filtered queries. If query embedding or vector lookup fails, check `notes` for `vector_unavailable`. FTS5 results can still be returned. A profile mismatch skips vector retrieval for the affected collection.
 
 The usual window is 80 per arm per collection. With operators, vector search can fetch up to 400 eligible neighbours for original-field checks before retaining 80. If a full lexical window covers fewer than `min(window, 8)` files, keen retries at eight times the window size, capped at 800, and keeps the wider result only if it covers more files.
 
@@ -382,11 +382,11 @@ Read `found`, `dropped_at`, `stages[].detail` and `notes`. A miss is a successfu
 
 ## Measured numbers
 
-The [historical benchmark](https://github.com/bsbofmusic/keen/blob/38c266eb6fe9cd334a181ffe12a17361dd4ba9b1/README.md#measured-production-benchmarks) predates Turso support. For a backend comparison, use the same Keen 0.7.0 binary against a legacy collection and a migrated copy. Keep the query vectors, filters and candidate limits fixed. Report local vector lookup and end-to-end search separately.
+The [historical benchmark](https://github.com/bsbofmusic/keen/blob/38c266eb6fe9cd334a181ffe12a17361dd4ba9b1/README.md#measured-production-benchmarks) predates Turso support. For a backend comparison, use the same Keen binary against a legacy collection and a migrated copy. Keep the query vectors, filters and candidate limits fixed. Report local vector lookup and end-to-end search separately.
 
 ## Upstream dependencies
 
-Direct external dependencies from [Cargo.lock](../Cargo.lock) for v0.7.0, including target-specific crates. [Dependabot](../.github/dependabot.yml) checks Cargo and GitHub Actions weekly.
+Direct external dependencies from [Cargo.lock](../Cargo.lock), including target-specific crates. [Dependabot](../.github/dependabot.yml) checks Cargo and GitHub Actions weekly.
 
 | Crate | Locked version | Role |
 |---|---|---|
