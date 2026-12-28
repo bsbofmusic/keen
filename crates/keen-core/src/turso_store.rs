@@ -121,7 +121,7 @@ pub(crate) fn write<T>(outer: &Connection, f: impl FnOnce(&Arc<Turso>) -> Result
             );
         }
         let db = open(OpenFlags::Create)?;
-        // Only the explicit checkpoint below may write into the parent transaction.
+        // A failed automatic checkpoint could be retried after the parent rolled back.
         db.wal_auto_actions_disable();
         if fresh {
             // A 4 KiB leaf fits only three 1024-dimensional Float8 rows.
@@ -288,6 +288,8 @@ mod tests {
             insert(db, rows)
         })?;
         assert!(nearest(&tx, vec![0; 8], 2, "f32", 1, None).is_err());
+        let last = nearest(&tx, query.clone(), 2, "f32", 1, Some(&[i64::MAX]))?;
+        assert_eq!(last.rows, [(i64::MAX, 0.)]);
         // Adding pending IDs should not change which stored embeddings qualify.
         for end in [4, 600] {
             let ids: Vec<_> = (2..=end).chain([large, large + 1, i64::MAX]).collect();
@@ -365,9 +367,13 @@ mod tests {
         let v = crate::vector::f32_blob(&[1.; 8]);
         crate::vector::put(&conn, 1, &v, 8, "int8")?;
         let saved = crate::vector::read_blob(&conn, 1)?;
-        for reason in ["IGNORE", "ABORT, 'checkpoint rejected'"] {
+        for (table, reason) in [
+            ("turso_pages", "IGNORE"),
+            ("turso_pages", "ABORT, 'rejected'"),
+            ("vec", "IGNORE"),
+        ] {
             conn.execute_batch(&format!(
-                "CREATE TRIGGER reject_page BEFORE INSERT ON turso_pages BEGIN SELECT RAISE({reason}); END;"
+                "CREATE TRIGGER reject_page BEFORE INSERT ON {table} BEGIN SELECT RAISE({reason}); END;"
             ))?;
             assert!(crate::vector::put(&conn, 2, &v, 8, "int8").is_err());
             assert_eq!(crate::vector::count_vectors(&conn)?, 1);

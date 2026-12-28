@@ -198,10 +198,10 @@ pub(crate) fn persist(conn: &Connection, dims: usize, quant: &str, rows: impl It
         let (width, encoding) = shape(conn)?;
         ensure!(dims == width && encoding == quant, "vector profile mismatch");
         turso_store::write(conn, |db| {
-            let mut members = conn.prepare_cached("INSERT OR IGNORE INTO vec(rowid) VALUES(?1)")?;
+            let mut members = conn.prepare_cached("INSERT OR REPLACE INTO vec(rowid) VALUES(?1)")?;
             turso_store::insert(db, rows.map(|row| {
                 let (id, bytes) = row?;
-                members.execute([id])?;
+                members.insert([id])?;
                 Ok((id, bytes))
             }))
         })
