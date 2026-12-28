@@ -1,7 +1,7 @@
 //! Embedded Turso owns the vector B-tree. Its durable pages participate in
 //! the collection's existing transaction, together with the FTS and ID maps.
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use rusqlite::{Connection, OptionalExtension};
 use std::collections::BinaryHeap;
 use std::sync::Arc;
@@ -75,7 +75,7 @@ impl File for Pages {
     fn pwrite(&self, pos: u64, buf: Arc<Buffer>, c: Completion) -> turso_core::Result<Completion> {
         sql(|db| {
             db.prepare_cached("INSERT OR REPLACE INTO turso_pages(pos,data) VALUES(?1,?2)")?
-                .execute((pos as i64, buf.as_slice()))
+                .insert((pos as i64, buf.as_slice()))
         })?;
         c.complete(buf.len() as i32);
         Ok(c)
@@ -121,6 +121,8 @@ pub(crate) fn write<T>(outer: &Connection, f: impl FnOnce(&Arc<Turso>) -> Result
             );
         }
         let db = open(OpenFlags::Create)?;
+        // Only the explicit checkpoint below may write into the parent transaction.
+        db.wal_auto_actions_disable();
         if fresh {
             // A 4 KiB leaf fits only three 1024-dimensional Float8 rows.
             // Pack about 30 in a page to amortize the outer B-tree seek.
@@ -150,8 +152,8 @@ pub(crate) fn insert(db: &Arc<Turso>, items: impl IntoIterator<Item = Result<(i6
     Ok(())
 }
 
-fn blob(row: &turso_core::Row) -> turso_core::Result<&[u8]> {
-    row.get_value(1).to_blob().ok_or(LimboError::InvalidColumnType)
+fn blob(row: &turso_core::Row) -> Result<&[u8]> {
+    row.get_value(1).to_blob().context("invalid Turso vector column")
 }
 
 pub(crate) fn get(outer: &Connection, id: i64) -> Result<Option<Vec<u8>>> {
@@ -205,13 +207,13 @@ pub(crate) fn nearest(
         stmt.run_with_row_callback(|row| {
             let id = row.get::<i64>(0)?;
             if let Some(ids) = &mut filter {
-                // Pending IDs have a mapping but no embedding yet.
+                // An absent row must not hide later matches.
                 while ids.next_if(|&next| next < id).is_some() {}
                 if ids.next_if_eq(&id).is_none() {
                     return Ok(());
                 }
             }
-            let Ok(d) = distance(blob(row)?) else {
+            let Ok(d) = blob(row).and_then(&distance) else {
                 first_invalid.get_or_insert(id);
                 return Ok(());
             };
@@ -280,16 +282,17 @@ mod tests {
         let query = crate::vector::f32_blob(&[1., 0.]);
         let large = (1_i64 << 53) + 1;
         write(&tx, |db| {
-            let rows = [1, 3, large - 1, large, i64::MAX]
-                .map(|id| Ok((id, if id == 3 { vec![0; 8] } else { query.clone() })));
+            db.execute("INSERT INTO embeddings VALUES(3, 'invalid')")?;
+            let rows = [1, 4, large - 1, large, large + 1, i64::MAX]
+                .map(|id| Ok((id, if id == 4 { vec![0; 8] } else { query.clone() })));
             insert(db, rows)
         })?;
         assert!(nearest(&tx, vec![0; 8], 2, "f32", 1, None).is_err());
         // Adding pending IDs should not change which stored embeddings qualify.
-        for end in [3, 600] {
-            let ids: Vec<_> = (2..=end).chain([large, i64::MAX]).collect();
+        for end in [4, 600] {
+            let ids: Vec<_> = (2..=end).chain([large, large + 1, i64::MAX]).collect();
             let result = nearest(&tx, query.clone(), 2, "f32", 2, Some(&ids))?;
-            assert_eq!(result.rows, [(large, 0.), (i64::MAX, 0.)]);
+            assert_eq!(result.rows, [(large, 0.), (large + 1, 0.)]);
             assert_eq!(result.first_invalid, Some(3));
         }
         Ok(())
@@ -331,20 +334,47 @@ mod tests {
     }
 
     #[test]
+    fn failed_automatic_checkpoint_cannot_write_outside_parent_transaction() -> Result<()> {
+        let mut outer = collection()?;
+        let first = outer.transaction()?;
+        write(&first, |db| insert(db, [Ok((1, vec![1; 8]))]))?;
+        first.commit()?;
+        let pages =
+            |db: &Connection| db.query_row("SELECT count(*) FROM turso_pages", [], |r| r.get::<_, i64>(0));
+        let before = pages(&outer)?;
+        let tx = outer.transaction()?;
+        // A rollback removes the trigger too. A retry would leak pages into autocommit.
+        tx.execute_batch(
+            "CREATE TRIGGER fail BEFORE INSERT ON turso_pages BEGIN SELECT RAISE(ROLLBACK, 'full'); END",
+        )?;
+        let result = write(&tx, |db| {
+            // Exceed Turso's default 1000-frame threshold.
+            let vector = crate::vector::f32_blob(&[0.5; 8192]);
+            insert(db, (2..=1031).map(|id| Ok((id, vector.clone()))))
+        });
+        assert!(result.is_err());
+        assert!(tx.is_autocommit());
+        assert_eq!(pages(&tx)?, before);
+        Ok(())
+    }
+
+    #[test]
     fn failed_page_write_cannot_publish_membership() -> Result<()> {
         let p = std::env::temp_dir().join(format!("keen-page-error-{}.sqlite", std::process::id()));
         let conn = crate::schema::open_rw(&p, 8, "int8")?;
         let v = crate::vector::f32_blob(&[1.; 8]);
         crate::vector::put(&conn, 1, &v, 8, "int8")?;
         let saved = crate::vector::read_blob(&conn, 1)?;
-        conn.execute_batch(
-            "CREATE TRIGGER reject_page BEFORE INSERT ON turso_pages
-            BEGIN SELECT RAISE(ABORT,'checkpoint rejected'); END;",
-        )?;
-        assert!(crate::vector::put(&conn, 2, &v, 8, "int8").is_err());
-        assert_eq!(crate::vector::count_vectors(&conn)?, 1);
-        assert_eq!(crate::vector::read_blob(&conn, 1)?, saved);
-        assert_eq!(get(&conn, 2)?, None);
+        for reason in ["IGNORE", "ABORT, 'checkpoint rejected'"] {
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER reject_page BEFORE INSERT ON turso_pages BEGIN SELECT RAISE({reason}); END;"
+            ))?;
+            assert!(crate::vector::put(&conn, 2, &v, 8, "int8").is_err());
+            assert_eq!(crate::vector::count_vectors(&conn)?, 1);
+            assert_eq!(crate::vector::read_blob(&conn, 1)?, saved);
+            assert_eq!(get(&conn, 2)?, None);
+            conn.execute_batch("DROP TRIGGER reject_page")?;
+        }
         drop(conn);
         std::fs::remove_file(p)?;
         Ok(())

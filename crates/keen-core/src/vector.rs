@@ -109,7 +109,8 @@ pub(crate) fn knn_with_filter(
     let (width, encoding) = shape(conn)?;
     ensure!(dims == width && encoding == quant, "vector profile mismatch");
     let ids = if let Some(sql) = eligible {
-        let mut stmt = conn.prepare(&sql)?;
+        // Exclude pending mappings before estimating selectivity or opening Turso.
+        let mut stmt = conn.prepare(&format!("{sql} AND {}", has_vector_sql("v.rowid")))?;
         let mut ids = stmt.query_map(rusqlite::params_from_iter(args), |r| r.get::<_, i64>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         if ids.is_empty() { return Ok(Neighbors::default()); }
@@ -731,6 +732,9 @@ mod tests {
         assert_eq!(bits(search(exact, 80, None)?), eighty);
         conn.execute("INSERT INTO vectors VALUES(419, '81', '')", [])?;
         assert_eq!(bits(search(exact, 80, None)?), eighty);
+        // A filter matching only pending chunks must not touch the embedding store.
+        conn.execute_batch("UPDATE chunks SET heading='waiting' WHERE chunk_id='81'; DROP TABLE turso_pages")?;
+        assert!(search("heading == 'waiting'", 80, None)?.is_empty());
         conn.execute("DELETE FROM docs", [])?;
         assert!(search(exact, 80, None)?.is_empty());
         tx.commit()?;

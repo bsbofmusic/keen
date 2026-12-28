@@ -286,8 +286,10 @@ fn document_filters_include_later_chunks_but_mixed_filters_match_each_chunk() {
 #[test]
 fn wide_filter_preserves_the_arm_limit_and_zero_matches_are_valid() {
     for quant in ["int8", "f32"] {
-        let fixture = Fixture::new("wide-zero", quant);
+        let fixture = Fixture::with_corpus("wide-zero", quant, 513, 8);
         let wide = fixture.search(QUERY, Some("has:status"));
+        let all = fixture.search(QUERY, None);
+        assert!(wide.hits.iter().map(|h| &h.chunk_id).eq(all.hits.iter().map(|h| &h.chunk_id)));
         assert_eq!(wide.hits.len(), 80, "{quant}: {:?}", wide.notes);
         assert_eq!(wide.routing.unwrap().candidates, 80);
         assert!(wide.hits.iter().all(|hit| hit.path.starts_with("working/")));
