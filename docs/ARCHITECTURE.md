@@ -387,7 +387,7 @@ Read `found`, `dropped_at`, `stages[].detail` and `notes`. A miss is a successfu
 
 ## Upstream dependencies
 
-The [workspace manifest](../Cargo.toml) pins `turso_core` and `turso_sqlite` to the same exact version. [Dependabot](../.github/dependabot.yml) checks Cargo and GitHub Actions on Mondays. Turso updates travel together, including updates within a prerelease series. CI rejects mismatched pins. Bot PRs can merge after the Linux package checks and the protected workspace test succeed. Major updates get the same tests. Failed updates stay open for investigation.
+The [workspace manifest](../Cargo.toml) pins `turso_core` and `turso_sqlite` to the same exact version. [Dependabot](../.github/dependabot.yml) checks Cargo and GitHub Actions on Mondays. Cargo updates enter testing without a cooldown. Actions retain GitHub's default cooldown. Turso updates travel together, including updates within a prerelease series. CI rejects mismatched pins. Bot PRs can merge after the Linux package checks and the protected workspace test succeed. Major updates get the same tests. Failed updates stay open for investigation.
 
 The [weekly release](../.github/workflows/weekly.yml) compares `main` with the latest published version on Tuesdays at 01:17 UTC. Changes to Rust sources, manifests, the lockfile, build scripts or the container trigger a patch release. A version already raised on `main` is reused. The workflow tests the exact version commit before fast-forwarding `main`, reruns CI on `main` and calls [dist](../dist-workspace.toml) on the immutable tag. Both architectures must pass before publication.
 
