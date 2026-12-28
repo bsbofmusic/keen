@@ -1,26 +1,51 @@
 name: Dependabot auto-merge
 
-on: pull_request
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+    branches: ['dependabot/**']
 
 permissions:
   contents: write
-  pull-requests: write
+  pull-requests: read
+  checks: read
+  statuses: read
+  actions: read
 
 jobs:
   auto-merge:
+    # The Release PR run includes both Linux builds, native search and installer tests.
+    # Never check out PR code or consume its artifacts with the merge token.
+    if: >-
+      github.repository == 'bsbofmusic/keen' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.path == '.github/workflows/release.yml' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.actor.login == 'dependabot[bot]' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
-    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.repository == 'bsbofmusic/keen'
+    timeout-minutes: 35
+    concurrency: merge-tested-dependencies
     steps:
-      - name: Dependabot metadata
-        id: metadata
-        uses: dependabot/fetch-metadata@v3
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Enable auto-merge for minor and patch updates
-        if: >-
-          steps.metadata.outputs.update-type == 'version-update:semver-minor' ||
-          steps.metadata.outputs.update-type == 'version-update:semver-patch'
-        run: gh pr merge --auto --squash "$PR_URL"
+      - name: Match the open bot PR and wait for the protected test check
         env:
-          PR_URL: ${{ github.event.pull_request.html_url }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          BASE_SHA: ${{ github.event.workflow_run.pull_requests[0].base.sha }}
+        shell: bash
+        run: |
+          api="repos/$GITHUB_REPOSITORY/pulls"
+          pr=$(gh api -X GET "$api" -f state=open -f base=main \
+            -f "head=$GITHUB_REPOSITORY_OWNER:$HEAD_BRANCH" | jq -r '
+              .[] | select(.state == "open" and .draft == false and .user.login == "dependabot[bot]" and
+                .base.ref == "main" and .head.repo.full_name == env.GITHUB_REPOSITORY and
+                .head.ref == env.HEAD_BRANCH and .head.sha == env.HEAD_SHA) | .number')
+          if [[ -n "$pr" ]]; then
+            gh pr checks "$pr" --repo "$GITHUB_REPOSITORY" --required --watch --interval 20
+            # Some workflow_run events omit pull_requests. Only accept a direct update in that case.
+            base=${BASE_SHA:-$(gh api "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA" --jq '.parents[0].sha')}
+            test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$base"
+            gh api "$api/$pr/merge" -X PUT -f sha="$HEAD_SHA" -f merge_method=squash | jq -e .merged
+          fi

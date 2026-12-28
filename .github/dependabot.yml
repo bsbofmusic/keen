@@ -4,8 +4,12 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+      day: "monday"
+      time: "03:17"
     open-pull-requests-limit: 5
     groups:
+      turso:
+        patterns: ["turso_core", "turso_sqlite"]
       cargo-minor-patch:
         patterns:
           - "*"
@@ -17,4 +21,8 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
-    open-pull-requests-limit: 5
+      day: "monday"
+      time: "03:17"
+    groups:
+      actions:
+        patterns: ["*"]
