@@ -14,7 +14,12 @@ grep -Fxq "ARG KEEN_VERSION=v$version" "$(dirname -- "$0")/../Dockerfile"
 archive="$asset_stem.tar.xz"
 (
   cd "$asset_dir"
-  sha256sum --check --strict "$archive.sha256"
+  # dist adds a blank line. Match the digest and filename without trailing newlines.
+  actual=$(sha256sum -b "$archive")
+  if [[ $actual != "$(<"$archive.sha256")" ]]; then
+    echo "Checksum mismatch for $archive" >&2
+    exit 1
+  fi
 )
 
 tar -xJf "$asset_dir/$archive" -C "$work"
