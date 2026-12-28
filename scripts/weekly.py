@@ -57,5 +57,8 @@ if __name__ == '__main__':
     core = deps['turso_core']['version']
     if not core.startswith('=') or core != deps['turso_sqlite']:
         raise SystemExit('Pin turso_core and turso_sqlite to the same exact version')
-    if sys.argv[1] != '--check':
-        prepare(sys.argv[1], 'v' + workspace['package']['version'])
+    tag = 'v' + workspace['package']['version']
+    if sys.argv[1] == '--check':
+        print(tag)
+    else:
+        prepare(sys.argv[1], tag)

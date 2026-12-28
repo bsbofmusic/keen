@@ -36,6 +36,7 @@ jobs:
           # Keep manual tag pushes working. A tag created by this workflow does not emit a push run.
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
             [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            test "$GITHUB_REF_NAME" = "$(python3 scripts/weekly.py --check)"
             { echo "tag=$GITHUB_REF_NAME"; echo "sha=$(git rev-parse HEAD)"; } >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -104,7 +105,8 @@ jobs:
           test "$(gh api "$repo/commits/main" --jq .sha)" = "$SHA"
           dispatch ci.yml main
           test "$(gh api "$repo/commits/main" --jq .sha)" = "$SHA"
-          if [[ -z "$(gh api "$repo/git/matching-refs/tags/$TAG" --jq '.[] | select(.ref == ("refs/tags/" + env.TAG)) | .ref')" ]]; then
+          existing=$(gh api "$repo/git/matching-refs/tags/$TAG" --jq '.[] | select(.ref == ("refs/tags/" + env.TAG)) | .ref')
+          if [[ -z "$existing" ]]; then
             gh api "$repo/git/refs" -f ref="refs/tags/$TAG" -f sha="$SHA" --silent
           fi
           test "$(gh api "$repo/commits/$TAG" --jq .sha)" = "$SHA"

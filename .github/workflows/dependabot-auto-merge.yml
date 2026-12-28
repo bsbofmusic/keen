@@ -8,7 +8,10 @@ on:
 
 permissions:
   contents: write
-  pull-requests: write
+  pull-requests: read
+  checks: read
+  statuses: read
+  actions: read
 
 jobs:
   auto-merge:
@@ -22,18 +25,22 @@ jobs:
       github.event.workflow_run.actor.login == 'dependabot[bot]' &&
       github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 35
     steps:
       - name: Match the open bot PR and wait for the protected test check
         env:
           GH_TOKEN: ${{ github.token }}
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        shell: bash
         run: |
-          pr=$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f base=main \
+          api="repos/$GITHUB_REPOSITORY/pulls"
+          pr=$(gh api -X GET "$api" -f state=open -f base=main \
             -f "head=$GITHUB_REPOSITORY_OWNER:$HEAD_BRANCH" | jq -r '
-              .[] | select(.user.login == "dependabot[bot]" and .draft == false and
-                .head.repo.full_name == env.GITHUB_REPOSITORY and .head.sha == env.HEAD_SHA) | .number')
+              .[] | select(.state == "open" and .draft == false and .user.login == "dependabot[bot]" and
+                .base.ref == "main" and .head.repo.full_name == env.GITHUB_REPOSITORY and
+                .head.ref == env.HEAD_BRANCH and .head.sha == env.HEAD_SHA) | .number')
           if [[ -n "$pr" ]]; then
-            gh pr merge "$pr" --repo "$GITHUB_REPOSITORY" --match-head-commit "$HEAD_SHA" --auto --squash
+            gh pr checks "$pr" --repo "$GITHUB_REPOSITORY" --required --watch --interval 20
+            gh api "$api/$pr/merge" -X PUT -f sha="$HEAD_SHA" -f merge_method=squash | jq -e .merged
           fi
