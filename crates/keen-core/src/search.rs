@@ -470,7 +470,13 @@ impl<'a> Engine<'a> {
                 let paths = scored.iter().filter(|h| h.collection == *name).map(|h| h.path.as_str());
                 let mut paths = paths.peekable();
                 if paths.peek().is_none() { continue; }
-                let degrees = crate::backlink::indegrees_for(conn, paths);
+                let degrees = match crate::backlink::indegrees_for(conn, paths) {
+                    Ok(degrees) => degrees,
+                    Err(err) => {
+                        trace.notes.push(format!("backlink_unavailable:{name}: {err:#}"));
+                        continue;
+                    }
+                };
                 for h in scored.iter_mut().filter(|h| h.collection == *name) {
                     if let Some(&degree) = degrees.get(&h.path) {
                         h.score_breakdown.as_mut().unwrap().backlink_boost = crate::backlink::boost(degree);
@@ -803,7 +809,7 @@ impl<'a> Engine<'a> {
                 match pause_read(conn) {
                     Ok(version) => slot.paused = Some(version),
                     Err(err) => *slot = CollectionSlot {
-                        notes: vec![format!("collection_unavailable:{name}: {err:#}")],
+                        unavailable: Some(format!("collection_unavailable:{name}: {err:#}")),
                         ..CollectionSlot::default()
                     },
                 }
@@ -911,8 +917,10 @@ impl<'a> Engine<'a> {
         let mut vectorless: Vec<String> = Vec::new();
         let mut alpha_note: Option<String> = None;
         let mut open_conns: Vec<Option<rusqlite::Connection>> = Vec::with_capacity(prep.names.len());
+        let mut unavailable = Vec::new();
         for (idx, name) in prep.names.iter().enumerate() {
             let slot = std::mem::take(&mut *slots[idx].lock().unwrap_or_else(|e| e.into_inner()));
+            unavailable.extend(slot.unavailable);
             let Some(collection) = self.cfg.collection(name) else {
                 open_conns.push(slot.conn);
                 continue; // unreachable: `resolve_collections` validated every name
@@ -973,6 +981,10 @@ impl<'a> Engine<'a> {
             }
             open_conns.push(slot.conn);
         }
+        if !unavailable.is_empty() && open_conns.iter().all(Option::is_none) {
+            anyhow::bail!("{}", unavailable.join("; "));
+        }
+        trace.notes.extend(unavailable);
         trace.routing.bm25_ms = bm25_elapsed.as_millis();
         trace.routing.embed_ms += embed_elapsed.as_millis();
         trace.routing.vector_ms = if query_vec.is_some() { vec_elapsed.as_millis() } else { 0 };
@@ -1676,7 +1688,7 @@ impl<'a> Engine<'a> {
         };
         let mut slot = CollectionSlot::default();
         let db = self.db_path(name);
-        if !db.exists() {
+        if matches!(db.try_exists(), Ok(false)) {
             slot.notes.push(format!("collection_not_built:{name}"));
             *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = slot;
             return;
@@ -1689,16 +1701,13 @@ impl<'a> Engine<'a> {
         }) {
             Ok(c) => c,
             Err(err) => {
-                slot.notes.push(format!("collection_unavailable:{name}: {err:#}"));
+                slot.unavailable = Some(format!("collection_unavailable:{name}: {err:#}"));
                 *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = slot;
                 return;
             }
         };
         let dims = self.cfg.dims_for(collection);
 
-        if schema::is_legacy(&conn).unwrap_or(false) {
-            slot.notes.push(format!("legacy_index:{name}:run keen migrate --collection {name}"));
-        }
         // Cheap existence probe, not a count: these tables hold hundreds of
         // thousands of rows and the answer is only "any at all".
         let stored_vectors = collection.embed && vector::any_stored(&conn);
@@ -1902,21 +1911,14 @@ impl<'a> Engine<'a> {
     /// A suffix alone never establishes ownership. Even read-only SQLite can
     /// create WAL/SHM files, so inspect only the checkpointed main database.
     fn orphan_index(path: PathBuf, collection: Option<&str>) -> Option<OrphanIndex> {
-        use rusqlite::OpenFlags;
         let main = path.symlink_metadata().ok()?;
         if !main.is_file() {
             return None;
         }
         let raw = path.to_str()?;
-        // Escape URI delimiters, including a possible leading // authority.
-        let uri = raw.replace('%', "%25").replace('?', "%3F").replace('#', "%23").replace("//", "%2F%2F");
-        let conn = rusqlite::Connection::open_with_flags(
-            format!("file:{uri}?immutable=1"),
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
-        ).ok()?;
+        let conn = schema::open_immutable(&path).ok()?;
         let (kind, name, suffixes): (_, _, &[&str]) = if let Some(name) = collection {
-            schema::is_legacy(&conn).ok()?;
-            conn.prepare("SELECT docs.path, chunks.chunk_id FROM docs JOIN chunks USING(path)").ok()?;
+            schema::check_version(&conn).ok()?;
             ("collection", name, &["-wal", "-shm", ".sync"])
         } else {
             if !crate::qcache::QueryCache::owns_database(&conn) {
@@ -1930,9 +1932,8 @@ impl<'a> Engine<'a> {
             let sidecar = PathBuf::from(format!("{raw}{suffix}"));
             match sidecar.symlink_metadata() {
                 Ok(m) if m.is_file() => {
-                    // A cache has no application ID. Uncheckpointed changes
-                    // could include unrelated tables invisible to this probe.
-                    if collection.is_none() && *suffix == "-wal" && m.len() != 0 {
+                    // An immutable probe cannot see ownership changes in the WAL.
+                    if *suffix == "-wal" && m.len() != 0 {
                         return None;
                     }
                     bytes += m.len();
@@ -1941,6 +1942,9 @@ impl<'a> Engine<'a> {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 _ => return None,
             }
+        }
+        if collection.is_some() {
+            crate::turso_store::check_pages(&conn).ok()?;
         }
         Some(OrphanIndex { kind, name: name.into(), bytes, files })
     }
@@ -1985,7 +1989,7 @@ impl<'a> Engine<'a> {
                 ..Default::default()
             };
             let invalid_dims = self.cfg.validate_embedding_dims(c).err().map(|e| e.to_string());
-            if !db.exists() {
+            if matches!(db.try_exists(), Ok(false)) {
                 return unavailable(invalid_dims);
             }
             let mut stats = match schema::open_ro(&db)
@@ -2103,6 +2107,7 @@ struct PhaseCtx<'a> {
 #[derive(Default)]
 struct CollectionSlot {
     conn: Option<rusqlite::Connection>,
+    unavailable: Option<String>,
     paused: Option<i64>,
     dims: usize,
     has_vectors: bool,
@@ -3761,6 +3766,8 @@ include_by_default = true
         let _ = fs::remove_file(f.idx.join("collections/a.sqlite-shm"));
         let cfg = cfg_for(&f.url, &f.vault, "");
         let e = Engine::new(&cfg, f.idx.clone());
+        let broken = SearchRequest { collections: vec!["a".into()], ..req("现金流") };
+        assert!(e.search(&broken).unwrap_err().to_string().contains("collection_unavailable:a"));
         let r = e.search(&req("现金流")).unwrap();
         assert_eq!(r.hits.len(), 1, "collection b still answers: {:?}", r.notes);
         assert!(r.notes.iter().any(|n| n.starts_with("collection_unavailable:a")), "{:?}", r.notes);
@@ -3901,10 +3908,10 @@ groups = [["K8s", "Kubernetes"]]"#,
         let (idx, _cfg) = build("graph", "");
         let db = idx.join("collections/wiki.sqlite");
         let conn = crate::schema::open_ro(&db).unwrap();
-        let deg = crate::backlink::indegrees(&conn);
+        let deg = crate::backlink::indegrees(&conn).unwrap();
         assert_eq!(deg.get("concepts/hub.md"), Some(&2), "two notes link here: {deg:?}");
         assert!(!deg.contains_key("notes/leaf.md"), "nothing links to the leaf");
-        assert_eq!(crate::backlink::count_links(&conn), 2);
+        assert_eq!(crate::backlink::count_links(&conn).unwrap(), 2);
     }
 
     #[test]
@@ -4163,6 +4170,43 @@ groups = [["K8s", "Kubernetes"]]"#,
         assert!(e.orphan_indexes().unwrap().is_empty());
         assert!(e.prune_orphans().unwrap().is_empty());
         assert!(path.exists());
+    }
+
+    #[test]
+    fn missing_vector_pages_block_writes_and_pruning() -> Result<()> {
+        let (idx, cfg) = build("orphan-pages", "");
+        let engine = Engine::new(&cfg, idx);
+        for (name, selector) in [("middle", "32768"), ("last", "(SELECT max(pos) FROM turso_pages)")] {
+            let path = engine.db_path(name);
+            let db = schema::open_rw(&path, 8192, "f32")?;
+            schema::upsert_meta(&db, "profile_hash", &schema::profile_hash("test", "pages", 8192, "f32"))?;
+            let rows: Vec<_> = (1..=4).map(|i| (i, vec![0.5; 8192])).collect();
+            vector::write_embeddings(&db, 8192, "f32", &rows)?;
+            drop(db);
+            assert_eq!(engine.orphan_indexes()?.len(), 1);
+            let db = schema::open_rw(&path, 8192, "f32")?;
+            assert_eq!(db.execute(&format!("DELETE FROM turso_pages WHERE pos={selector}"), [])?, 1);
+            drop(db);
+            let before = fs::read(&path)?;
+            assert!(schema::open_rw(&path, 8192, "f32").is_err());
+            assert!(engine.prune_orphans()?.is_empty());
+            assert_eq!(fs::read(path)?, before);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prune_skips_a_collection_with_an_uncheckpointed_owner_change() {
+        let (idx, cfg) = build("orphans-wal", "");
+        let e = Engine::new(&cfg, idx);
+        let path = e.db_path("detached");
+        let conn = schema::open_rw(&path, 8, "int8").unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA application_id=99887;").unwrap();
+        assert!(schema::check_version(&schema::open_immutable(&path).unwrap()).is_ok());
+        assert!(schema::check_version(&conn).is_err());
+        assert!(e.orphan_indexes().unwrap().is_empty());
+        assert!(e.prune_orphans().unwrap().is_empty());
+        assert!(path.exists() && path.with_extension("sqlite-wal").exists());
     }
 
     #[test]

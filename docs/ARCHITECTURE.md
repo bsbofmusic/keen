@@ -1,38 +1,37 @@
 # keen architecture and reference
 
-`keen` reads Markdown and keeps a local SQLite index per collection. The CLI and five read-only MCP tools share the Rust search engine. SQLite FTS5 provides offline weighted BM25. Keen embeds Turso Core 0.8.4 for exact vector search in new and migrated indexes. Storage needs no cloud account or service. Embedding and reranking providers remain optional.
+`keen` reads Markdown and keeps one local SQLite index per collection. The CLI and five read-only MCP tools share the Rust search engine. SQLite FTS5 provides offline weighted BM25. Embedded Turso stores vectors and computes cosine distances. Storage needs no cloud account or service. Embedding and reranking providers are optional.
 
-**Upgrading to 0.7.1.** Keep the current model settings and chunking strategy. Restart long-running MCP processes. Turso indexes from 0.7.0 work unchanged. Keen can search legacy and current collections together. [Migrate legacy collections](#migrate-an-existing-index) before refreshing them, including keyword-only indexes.
+## Upgrading to 0.8.0
 
-### Migrate an existing index
+Keen 0.8 supports only Turso indexes (schema 2). In 0.7.x, check `collections[].vector_backend` in `keen status`. After replacing the executable, run `keen doctor`. Complete 0.7.x Turso indexes and their vectors work unchanged. Keep the same index directory, embedding settings and chunking strategy, then restart `keen mcp`.
 
-Check `vector_backend` in `keen status` or `keen_status`. Each built collection reports `sqlite-vec` (schema 1, read-only) or `turso` (schema 2, writable). The summary can report `mixed`. Search and background refresh never convert a collection. Stop older writers and keep a consistent backup outside the index directory before converting in place.
+### Rebuild from Markdown
+
+If the format check fails, rebuild in a new directory. This applies to older formats and incomplete indexes, even for keyword-only collections. Keen 0.8 leaves the old index in place and has no migration command. This example uses your existing configuration to rebuild and check `notes` without calling a model.
 
 ```bash
+export KEEN_INDEX_DIR="$HOME/.local/state/keen-08"
+keen index --collection notes --no-embed
+keen search --collection notes --query "cashflow" --mode lexical
 keen status
-keen migrate --collection notes
-keen status
-keen doctor
 ```
 
-Migration is CLI-only. Specify one or more names with `--collection` or `--collections` (repeat or comma-separate), or use `keen migrate --collection all` for all existing configured indexes. A missing explicitly named index fails. Each collection commits separately. If a later one fails, earlier conversions stand. `collections[].converted` counts vectors. Zero can mean a keyword-only conversion or an already current index. Check the backend to confirm.
+`KEEN_INDEX_DIR` affects every collection in that environment. Use `keen index --collection all --no-embed` to rebuild all configured collections there. Set the same directory in subsequent shells and in your MCP host, or pass `--index-dir` to each command, including `keen mcp`. The config file does not store this path.
 
-Under the collection lock, Keen validates the legacy profile, `vec0` declaration and chunk mappings. It imports stored vectors, reads them back and checks the decoded bytes before replacing `vec0` and updating both format markers in one SQLite transaction. A failure rolls back that collection. Migration reads no notes, makes no model calls and preserves FTS, chunk IDs, links and pending embeddings. Run `keen index` separately to pick up source edits. Older binaries cannot open schema 2. To downgrade, restore the pre-migration backup or rebuild separately with the older binary.
-
-If conversion reports a zero or non-finite embedding, keep the backup. Using the old binary and original profile, run `keen index --collection notes --path relative/note.md --force --no-embed` for the reported note. This discards that note’s derived vectors and leaves them pending. Retry migration, then run a targeted index with embeddings enabled when ready to pay for replacement vectors. A `vector_skipped` search note on a current index also identifies the first affected note. Use the current binary to refresh that path with `--force`. For structural damage to an index, restore a known-good backup.
+For a collection with embeddings enabled, run `keen index --collection notes` to generate new vectors. A remote provider may charge for this. Until then, use `--mode lexical` to prevent a search from triggering [background embedding](#indexing-and-background-refresh).
 
 ## Install
 
 The [Quick Start](../README.md#quick-start-3-steps) covers the shell and PowerShell installers. Linux builds use static musl on x86-64 and ARM64. macOS supports Intel and Apple Silicon. Windows uses x86-64 MSVC.
 
-Building from source requires a Rust toolchain compatible with the locked dependencies and a C toolchain for bundled SQLite and legacy `sqlite-vec` support.
+Building from source requires Rust 1.91 or later and a C toolchain for bundled SQLite.
 
 ```bash
 cargo build --release --locked
 install -m 0755 target/release/keen ~/.local/bin/keen
-# With the x86_64 musl Rust target and a musl toolchain installed
-CFLAGS_x86_64_unknown_linux_musl="-include $PWD/scripts/musl-compat.h" \
-  cargo build --release --locked --target x86_64-unknown-linux-musl
+# On x86-64 Linux with the musl Rust target and musl tools installed
+cargo build --release --locked --target x86_64-unknown-linux-musl
 ```
 
 ## Config
@@ -210,6 +209,8 @@ CLI data goes to stdout as JSON. Top-level argument parsing errors such as `--li
 
 `keen get` and MCP `keen_get` validate each lookup once. Choose IDs or a path. Keen trims IDs, discards blanks and keeps the first occurrence of each ID. `keen get --ids <chunk_id>` returns indexed text. `--path` alone returns overlapping indexed chunks. Add `--from-line` or `--max-lines` to a path to read a window from the current Markdown file. Only indexed paths are eligible. `stale: true` indicates a change since indexing.
 
+If an ID lookup succeeds in a healthy collection while another selected index cannot open, `unavailable_collections` lists the skipped collections. `missing_ids` then describes only the indexes that could be read. If no ID is found and an index was unreadable, Keen reports the read error.
+
 `--max-bytes` bounds the compact UTF-8 JSON response, including the CLI newline and excluding the MCP envelope. A partial response keeps whole lines or chunks and supplies `truncated: true` with `next_line` or `next_id`. Resume with `--from-line` or the remaining IDs. If a single line cannot fit, raise the budget to `next_chunk_bytes` or use the search hit’s `chunk_id` with `--ids`. Reducing `max_lines` cannot split a line. A budget too small even for the minimal response produces an error. The reader reuses open connections and avoids repeatedly serializing the entire response to size it.
 
 ## Retrieval pipeline
@@ -220,7 +221,9 @@ For budgeted document reads, Keen counts chunks and orders their IDs and line st
 
 SQLite holds documents, chunks, links, FTS5, the `vectors` mapping and the IDs with stored embeddings in `vec`. Turso owns the native SQL table `embeddings(id INTEGER PRIMARY KEY, embedding BLOB NOT NULL)` and its B-tree. A file adapter stores Turso’s persistent pages in the outer SQLite table `turso_pages(pos, data)`. A collection can remain empty of Turso pages until the first vector write.
 
-Keen computes embeddings outside the write transaction. It validates and normalizes the configured prefix, then encodes dense `f32` or signed `int8` values. Turso Float8 represents the signed bytes with a bias, preserving existing quantized values during migration. Turso checkpoints its writes inside the outer collection transaction so the vector pages and membership changes commit together. Reads use the same collection snapshot for filters, chunk mappings and vector pages.
+Keen computes embeddings outside the write transaction. It validates and normalizes the configured prefix, then encodes dense `f32` or signed `int8` values. The default `int8` profile produces the same signed values as Keen 0.7.x for the same input. Turso Float8 stores each value biased by 128, with scale `1` and shift `-128`. Changing the quantization rule would require a new profile.
+
+Turso checkpoints its writes inside the collection transaction so the vector pages and membership changes commit together. Reads use the same collection snapshot for filters, chunk mappings and vector pages. Before opening an existing collection for writes or pruning it, Keen checks the stored page offsets and lengths against Turso’s `page_count` and page size. Ordinary searches validate pages as they read them. Rust callers writing vectors directly must first bind `meta.profile_hash` using `schema::profile_hash` for their embedding profile.
 
 ### Exact lookup and lexical recall
 
@@ -244,7 +247,9 @@ Filters apply to both recall arms. `path`, `title`, `heading`, `text`, `tag`/`ta
 
 SQLite determines eligible vector IDs **before** top-k selection. A simple `path == 'note.md'` can use `idx_chunks_path` directly. Document-only predicates can check one representative chunk per path and expand matching paths. `heading`, `text` and pushed-down exclusions require per-chunk checks.
 
-On schema 2, SQLite excludes pending embeddings. Turso looks up short or sparse ID lists in one `json_each` join. For more than 512 matches covering over 10% of stored vectors, Keen scans in key order and checks membership before scoring. Both paths keep the nearest k by exact cosine distance, breaking ties by ID. Schema 1 uses `sqlite-vec` MATCH with `rowid IN` for filtered queries. If query embedding or vector lookup fails, check `notes` for `vector_unavailable`. FTS5 results can still be returned. A profile mismatch skips vector retrieval for the affected collection.
+SQLite excludes pending embeddings. Turso looks up short or sparse ID lists in one `json_each` join. For more than 512 matches covering over 10% of stored vectors, Keen scans in key order and checks membership before scoring. Both paths keep the nearest k by exact cosine distance over the stored values. Ties go to the smaller vector ID.
+
+Keen skips malformed vectors and keeps valid matches. The `vector_skipped` entry in `notes` identifies the first affected vector and, when available, its source path. To regenerate that note’s vectors, run `keen index --collection notes --path relative/note.md --force` with the reported collection and path. This can incur embedding charges. If query embedding or vector lookup fails, `vector_unavailable` explains the error. FTS5 can still return hits.
 
 The usual window is 80 per arm per collection. With operators, vector search can fetch up to 400 eligible neighbours for original-field checks before retaining 80. If a full lexical window covers fewer than `min(window, 8)` files, keen retries at eight times the window size, capped at 800, and keeps the wider result only if it covers more files.
 
@@ -306,7 +311,7 @@ After quotas, MMR considers up to `max(limit, 40)` survivors. It reuses passages
 
 ## Design invariants
 
-- **Read-only vault.** Search opens collection indexes read-only. Keen checks `application_id` and `schema_version` together (`0x4B45454E` for schema 1, `0x4B454532` for schema 2). Each database lives under `collections/` in the index directory. Query caching, logs and detached indexing operate outside the source notes.
+- **Read-only vault.** Search opens each collection database under `collections/` read-only. Keen checks `application_id = 0x4B454532`, `schema_version = 2` and the required tables and columns. Query caching, logs and detached indexing operate outside the source notes.
 - **Compatible vector spaces.** `profile_hash` binds provider, model, dimensions and quantization. A mismatch refuses indexing and skips that collection’s vector arm during search. Restore the previous settings or build into a fresh `KEEN_INDEX_DIR` and use it for subsequent calls. To switch an offline collection to hybrid, also set `embed = true`.
 - **Content-addressed vectors.** `chunk_id` depends on path, sequence and `text_hash`. Compatible identical text is embedded once and copied to separate vector rows. An edit that only shifts line numbers preserves vectors and avoids rewriting FTS entries. The query-cache key includes the endpoint and effective query instruction. The LRU cache uses `query_cache.db` with a minimum capacity of 16.
 
@@ -314,7 +319,7 @@ After quotas, MMR considers up to `max(limit, 40)` survivors. It reuses passages
 
 The default `window` strategy targets 340 characters with 51 characters of overlap. `chunking = "markdown"` uses `text-splitter` for structural breaks at headings, lists, tables and fences. Changing strategy can change many text hashes and incur embedding costs. Test on a copy or use `--no-embed` first to inspect the backlog.
 
-Use a full collection pass to finish a strategy change. A partial or interrupted conversion leaves the format unconfirmed until a full pass, even if you switch back. If a pre-v0.6.3 index already has mixed boundaries under a matching strategy marker, force the affected paths or rebuild separately. The upgrade cannot infer how those files were originally split.
+After a partial or interrupted strategy change, index the entire collection, even if you switch back.
 
 The writer shares `doc_hash_of` and a CommonMark pass for headings and links. Inline and fenced code do not contribute wikilinks. Both chunkers fold long inline base64 image payloads and preserve source line numbering. `line_end` uses the last byte before trailing CR/LF, preventing an extra line without changing chunk text. Existing unchanged documents retain their stored ranges until processed again.
 
@@ -322,13 +327,13 @@ The writer shares `doc_hash_of` and a CommonMark pass for headings and links. In
 
 `keen index` compares file size and modification timestamps, then uses content hashes to avoid redundant work. `.gitignore`, `.ignore` and `.keenignore` apply inside the collection root when `respect_ignore` is enabled. `exclude_globs` always apply. A manual full index lists affected Markdown files in `ignored_by_ignore_files`. Background refreshes apply the same rules and log warnings but skip the extra walk to list ignored paths and the unused CLI report. An incomplete directory walk stops the update before unseen files can count as deletions.
 
-Manual batches check all selected names, directories and storage dimensions before starting the first collection. The stored prefix must fit both the known native width and Keen’s limit of 8,192 dimensions. A wider model can still use a supported MRL prefix. While `embed = false`, local copies of moved passages retain the original vector encoding. Background refresh handles each collection independently. Writes are incremental across collections, so a runtime error can leave completed work in place.
+Manual batches check all selected names, directories and storage dimensions before starting the first collection. The stored prefix must fit the model’s known native width. The entire embedding response must fit in 32 MiB, so reduce the batch size for wide vectors. While `embed = false`, local copies of moved passages retain the original vector encoding. Background refresh handles each collection independently. Writes are incremental across collections, so a runtime error can leave completed work in place.
 
 `failed_documents` records unreadable, invalid UTF-8 or oversized files (64 MiB limit) for retry. A partial manual pass reports `ok: false`, `partial: true` and exits nonzero. The previous indexed copy can remain searchable. Neither embedding dispatch nor the send limit includes that failed path until it is successfully refreshed. Repeated `--path` flags require one named collection and follow its scan rules. `--force` clears only the selected files’ chunks, links and vectors before rebuilding them.
 
 With `latest_release_only = true`, indexed files from an older release stay searchable if they still exist on disk and the newest release contains unreadable files. Fix or remove the unreadable files, then refresh the collection.
 
-Keen ignores the old `auto_sync_pending_embed` path list. A targeted pass considers only the requested paths for embedding. `--no-embed` keeps the configured profile and skips embedding for this run. A later embedding pass can still fill the gaps.
+A targeted pass considers only the requested paths for embedding. `--no-embed` keeps the configured profile and skips embedding for this run. A later embedding pass can still fill the gaps.
 
 `[index].embed_limit` defaults to `0` (unlimited). A positive limit in the config or `--embed-limit N` applies **per collection**. Before sending the first batch, keen checks how many chunks in scope lack vectors. If more than N are waiting, it skips embedding for that collection. Two collections with N each can send 2N chunks in one run. `--embed-all` overrides the cap. Check `embed_skipped` and `pending_chunks`. Keen reuses identical vectors within a run and stops scheduling batches after three consecutive embedding failures.
 
@@ -338,17 +343,17 @@ The stamp records a clean timestamp, `spawning`, `running` or `backoff`. A live 
 
 ### Repair a missing backlink
 
-Suppose `a.md` consists entirely of YAML frontmatter with `sources: b`, pointing to `b.md`. There is no paragraph to search in `a.md`, but the reference contributes to the backlink count for `b.md`. A fresh full or targeted index now resolves the targets collected while reading each note. It skips a second extraction pass that could lose links from notes without chunks.
+Suppose `a.md` consists entirely of YAML frontmatter with `sources: b`, pointing to `b.md`. There is no paragraph to search in `a.md`, but the reference contributes to the backlink count for `b.md`.
 
 For `sources: [{resource: b, kind: msg}, {path: "a,b.md"}]`, keen links to `b.md` and the single file `a,b.md`. With `resource` or `path` present, it ignores sibling attributes such as `kind`. Use separate entries for multiple paths. Plain `sources: "a,b"` still means two targets.
 
-`links_rev` stays at `2`. A v0.6.1 index missing such a link will keep skipping the unchanged source. **Only for an affected frontmatter-only source**, substitute its collection and relative path here.
+If a backlink is missing, refresh the note that declares it. For a source with only frontmatter, substitute its collection and relative path here.
 
 ```bash
 keen index --collection notes --path a.md --force --no-embed
 ```
 
-Select the file containing `sources`. The command sends no embedding request and leaves other files’ vectors intact. For a note with a body, use `keen index --collection notes --path a.md --force` when ready to pay for replacement vectors. `--force` removes that file’s previous vectors and `--no-embed` would leave the replacements pending.
+This leaves other files’ vectors intact. For a note with a body, `--force` clears its previous vectors. Omit `--no-embed` to regenerate them now, or keep it to defer the work and any charge.
 
 ### Diagnostics
 
@@ -380,51 +385,20 @@ Read `found`, `dropped_at`, `stages[].detail` and `notes`. A miss is a successfu
 | `prune_or_limit` | The detail distinguishes duplicate and quota filtering from missing the final selection. |
 | `autocut` | The file made the selection but fell below a sharp score drop. |
 
-## Measured numbers
-
-The [historical benchmark](https://github.com/bsbofmusic/keen/blob/38c266eb6fe9cd334a181ffe12a17361dd4ba9b1/README.md#measured-production-benchmarks) predates Turso support. For a backend comparison, use the same Keen binary against a legacy collection and a migrated copy. Keep the query vectors, filters and candidate limits fixed. Report local vector lookup and end-to-end search separately.
-
 ## Upstream dependencies
 
-Direct external dependencies from [Cargo.lock](../Cargo.lock), including target-specific crates. [Dependabot](../.github/dependabot.yml) checks Cargo and GitHub Actions weekly.
-
-| Crate | Locked version | Role |
-|---|---|---|
-| `rusqlite` | 0.44.0 | Bundled SQLite, FTS5 and index access |
-| `turso_core` | 0.8.4 (exact pin) | Embedded SQL vector table, vector encoding and cosine distance |
-| `scoped-tls` | 1.0.1 | Scope page access to the active collection connection |
-| `sqlite-vec` | 0.1.9 (exact pin) | Legacy vector reads and migration |
-| `ureq` | 3.6.0 | Shared synchronous HTTP/TLS client |
-| `serde` | 1.0.230 | Serialization and deserialization |
-| `serde_json` | 1.0.157 | CLI, MCP and provider payloads |
-| `serde_path_to_error` | 0.1.20 | MCP argument error paths |
-| `serde-saphyr` | 3.1.0 | YAML frontmatter |
-| `toml` | 1.2.3+spec-1.1.0 | Configuration |
-| `regex` | 1.13.2 | Identifier and date patterns |
-| `chrono` | 0.4.46 | Timestamps and recency |
-| `sha2` | 0.11.3 | Content hashes and cache keys |
-| `hex` | 0.4.3 | Digest encoding |
-| `anyhow` | 1.0.105 | Error context |
-| `clap` | 4.6.10 | CLI parsing and help |
-| `ignore` | 0.4.35 | Parallel Markdown discovery and ignore rules |
-| `pulldown-cmark` | 0.13.6 | CommonMark headings and links |
-| `text-splitter` | 0.33.6 | Optional structural Markdown splitting |
-| `rmcp` | 3.17.0 | MCP server, macros and stdio transport |
-| `tokio` | 1.55.0 | Current-thread MCP runtime |
-| `libc` | 0.2.192 | Unix detached refresh and process checks |
-| `dirs` | 7.0.0 | Windows platform directories |
-| `windows-sys` | 0.101.0 | Windows file and process APIs |
+The [workspace manifest](../Cargo.toml) pins `turso_core` and `turso_sqlite` to the same prerelease (`0.9.0-pre.10`). The [core](../crates/keen-core/Cargo.toml) and [CLI](../crates/keen-cli/Cargo.toml) manifests list direct dependencies, including platform-specific crates. [Cargo.lock](../Cargo.lock) records exact versions. [Dependabot](../.github/dependabot.yml) checks Cargo and GitHub Actions weekly.
 
 ### Upgrade and retirement criteria
 
-The [bilingual questions](SEMANTIC-CHECK.md) isolate one failure mode. Include ordinary keyword matches and actual end-to-end searches when comparing releases.
+The [bilingual test](SEMANTIC-CHECK.md) measures a cosine cutoff on synthetic notes. To compare releases, include ordinary keyword matches and end-to-end searches on the same corpus.
 
 | Change under evaluation | Hold constant | Compare before deciding |
 | --- | --- | --- |
-| Ranking, expansion or reranking | Same notes, filters and labelled queries. Group identifiers, paraphrases, mixed scripts and unanswerable queries separately. | Measure first-hit rank (MRR), order of relevant results (nDCG), false positives, model calls and latency. For one-hop links, check the query plan on a fresh database without `idx_links_src`. |
-| Exact vector scan | Same vectors, distance metric, filter and K. Test unfiltered, sparse, dense and empty selections. Include ties and a case where all global top K rows fail the filter. | Compare eligible IDs, distance values and ordering with exact filtered KNN. Investigate numerical changes separately. Time both the vector step and the whole query. |
+| Ranking, expansion or reranking | Same notes, filters and labelled queries. Group identifiers, paraphrases, mixed scripts and unanswerable queries separately. | Measure mean reciprocal rank (MRR), order of relevant results (nDCG), false positives, model calls and latency. |
+| Exact vector scan | Same vectors, distance metric, filter and K. Test unfiltered, sparse, dense and empty selections. Include ties, malformed rows and a case where all global top K rows fail the filter. | Compare IDs, distances and order with exact filtered KNN. Check that a bad row leaves valid matches intact. Time reading, filtering and scoring separately from the whole query. |
 | Approximate or quantized search | Use exact KNN on the eligible rows as the reference. Include inserts, edits and deletes. | Reject out-of-filter rows first. Measure how many exact neighbours survive, latency, disk use, index build time and recovery after an interrupted update. |
-| Tokenizer, chunker or embedding inputs | Keep the original index available. Use a separate `KEEN_INDEX_DIR` for any incompatible experiment. | Distinguish an FTS rebuild from re-embedding. Compare source lines, `text_hash`, `chunk_id`, vector reuse and the cost of changed inputs. A new embedding recipe needs its own compatibility check before reuse. |
-| Build and packaging | Start with the [cargo-dist configuration](../dist-workspace.toml) and remove one workaround at a time. | Build the five release targets. Check static linkage on both musl targets, offline search, and root `LICENSE`, `README.md` and `CHANGELOG.md` in every archive. |
+| Tokenizer, chunker or embedding inputs | Keep the original index available. Use a separate `KEEN_INDEX_DIR` for any incompatible experiment. | Distinguish an FTS rebuild from re-embedding. For inline images, check source lines, chunk boundaries and `text_hash` under both strategies. Compare `chunk_id`, vector reuse and the cost of changed inputs. |
+| Build and packaging | Use the targets in the [cargo-dist configuration](../dist-workspace.toml). | Check both installers, static linkage on both musl targets, offline search, and root `LICENSE`, `README.md` and `CHANGELOG.md` in every archive. |
 
 See the [MIT + NO CLAUDE License (MITNC-1.0)](../LICENSE) for redistribution terms and exclusions.

@@ -1,6 +1,6 @@
-//! Preserve sqlite-vec's normalized f32 and signed int8 values in Turso vectors.
+//! Native Turso vectors for the collection's normalized prefix.
 use crate::provider::valid_embedding;
-use crate::vector::{f32_blob, truncate_normalized, validate_embedding_prefix};
+use crate::vector::validate_embedding_prefix;
 use anyhow::{bail, ensure, Result};
 use turso_core::vector::{
     operations::{distance_cos::vector_distance_cos, serialize::vector_serialize},
@@ -8,48 +8,44 @@ use turso_core::vector::{
 };
 use turso_core::Value;
 
+/// The document profile quantizes an already normalized MRL projection.
+/// The second f32 norm in `encode` can change which fixed bin a value occupies.
+pub(crate) fn encode_document(mut values: Vec<f32>, dims: usize, quant: &str) -> Result<Vec<u8>> {
+    if quant == "int8" {
+        let norm = validate_embedding_prefix(&values, dims)?;
+        values.truncate(dims);
+        for v in &mut values {
+            *v /= norm;
+        }
+    }
+    encode(&values, dims, quant)
+}
+
 pub(crate) fn encode(values: &[f32], dims: usize, quant: &str) -> Result<Vec<u8>> {
-    validate_embedding_prefix(values, dims)?;
-    let prefix = truncate_normalized(values, dims);
+    let norm = validate_embedding_prefix(values, dims)?;
+    let normalized = values[..dims].iter().map(|x| x / norm);
     match quant {
-        "f32" => Ok(f32_blob(&prefix)),
+        "f32" => Ok(normalized.flat_map(f32::to_le_bytes).collect()),
         "int8" => {
-            // sqlite-vec 0.1.9 stores the step in f32 but evaluates in double,
-            // then clamps and truncates toward zero (Rust's saturating cast).
+            // Fixed bins across the collection. Turso Float8 represents a signed
+            // value as q - 128, so bias the quantized byte as we produce it.
             let step = f64::from(2.0f32 / 255.0);
-            let raw: Vec<_> = prefix
-                .into_iter()
-                .map(|v| ((f64::from(v) + 1.) / step - 128.) as i8 as u8)
+            let bytes: Vec<_> = normalized
+                .map(|v| ((f64::from(v) + 1.) / step - 128.) as i8 as u8 ^ 0x80)
                 .collect();
-            pack(&raw, dims, quant)
+            ensure!(bytes.iter().any(|&v| v != 128), "zero int8 vector");
+            let vector = Vector::from_f8(dims, bytes, 1., -128.)?;
+            let Value::Blob(blob) = vector_serialize(vector)? else {
+                bail!("Turso did not serialize a vector blob");
+            };
+            Ok(blob)
         }
         _ => bail!("unsupported vector quantization {quant}"),
     }
 }
 
-pub(crate) fn pack(raw: &[u8], dims: usize, quant: &str) -> Result<Vec<u8>> {
-    if quant == "f32" {
-        // Turso dense f32 is already the legacy little-endian blob.
-        return unpack(raw, dims, quant);
-    }
-    ensure!(quant == "int8", "unsupported vector quantization {quant}");
-    ensure!(
-        raw.len() == dims && raw.iter().any(|&v| v != 0),
-        "invalid int8 vector"
-    );
-    // Float8 stores unsigned q with value alpha*q + shift. Flip the sign bit
-    // to bias by 128, preserving every signed value without requantization.
-    let bytes = raw.iter().map(|v| v ^ 0x80).collect();
-    let vector = Vector::from_f8(dims, bytes, 1., -128.)?;
-    let Value::Blob(blob) = vector_serialize(vector)? else {
-        bail!("Turso did not serialize a vector blob");
-    };
-    Ok(blob)
-}
-
-// Turso validates its wire format. Keen checks the collection's profile and
-// the legacy int8 scale so that imported vectors keep their original values.
-fn decode<'a>(stored: &'a [u8], dims: usize, quant: &str) -> Result<Vector<'a>> {
+// Turso validates its wire format. Keen checks the collection's profile.
+pub(crate) fn decode<'a>(stored: &'a [u8], dims: usize, quant: &str) -> Result<Vector<'a>> {
     let mut vector = Vector::from_slice(stored)?;
     ensure!(
         vector.dims == dims && (1..=crate::schema::MAX_STORAGE_DIMS).contains(&dims),
@@ -81,15 +77,6 @@ fn decode<'a>(stored: &'a [u8], dims: usize, quant: &str) -> Result<Vector<'a>> 
     Ok(vector)
 }
 
-pub(crate) fn unpack(stored: &[u8], dims: usize, quant: &str) -> Result<Vec<u8>> {
-    let vector = decode(stored, dims, quant)?;
-    if vector.vector_type == VectorType::Float8 {
-        Ok(vector.as_f8_data().0.iter().map(|v| v ^ 0x80).collect())
-    } else {
-        Ok(vector.bin_eject()?)
-    }
-}
-
 /// Validate the query once so query errors cannot be attributed to stored rows.
 pub(crate) fn scorer<'a>(
     encoded: &'a [u8],
@@ -107,30 +94,40 @@ pub(crate) fn scorer<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vector::f32_blob;
 
     #[test]
-    fn signed_bytes_survive_float8_and_cosine() -> Result<()> {
-        let raw: Vec<u8> = (0..=255).collect();
-        let blob = pack(&raw, 256, "int8")?;
-        let query = Vector::from_slice(&blob)?;
-        let (bytes, alpha, shift) = query.as_f8_data();
-        assert_eq!((alpha, shift), (1., -128.));
-        assert_eq!([bytes[0], bytes[127], bytes[128], bytes[255]], [128, 255, 0, 127]);
-        assert_eq!(unpack(&blob, 256, "int8")?, raw);
-        assert_eq!(scorer(&blob, 256, "int8")?(&blob)?, 0.);
-        let opposite = pack(&[255, 2, 0], 3, "int8")?;
-        let query = pack(&[1, 254, 0], 3, "int8")?;
+    fn document_projection_keeps_fixed_bin_boundaries() -> Result<()> {
+        let blob = encode_document(vec![329., 781., 1.], 2, "int8")?;
+        assert_eq!(decode(&blob, 2, "int8")?.as_f8_data().0, [176, 245]);
+        let mut wide = vec![0.9; 8192];
+        wide[8191] = 0.958379;
+        let blob = encode_document(wide, 8192, "int8")?;
+        assert_eq!(decode(&blob, 8192, "int8")?.as_f8_data().0[8191], 129);
+        Ok(())
+    }
+
+    #[test]
+    fn float8_cosine_uses_signed_values() -> Result<()> {
+        let opposite = encode(&[-1., 0., 0.], 3, "int8")?;
+        let query = encode(&[1., 0., 0.], 3, "int8")?;
+        assert_eq!(scorer(&query, 3, "int8")?(&query)?, 0.);
         assert_eq!(scorer(&query, 3, "int8")?(&opposite)?, 2.);
         Ok(())
     }
 
     #[test]
-    fn normalizes_only_prefix_with_sqlite_vec_rounding() -> Result<()> {
+    fn normalizes_only_the_requested_prefix_and_uses_fixed_bins() -> Result<()> {
         let input = [3., -4., 0., 100.];
         assert_eq!(encode(&input, 3, "f32")?, f32_blob(&[0.6, -0.8, 0.]));
-        assert_eq!(unpack(&encode(&input, 3, "int8")?, 3, "int8")?, [75, 154, 0]);
-        for (value, expected) in [(1., 126), (-1., 128)] {
-            assert_eq!(unpack(&encode(&[value], 1, "int8")?, 1, "int8")?, [expected]);
+        let blob = encode(&input, 3, "int8")?;
+        assert_eq!(
+            decode(&blob, 3, "int8")?.as_f8_data(),
+            (&[203, 26, 128][..], 1., -128.)
+        );
+        for (value, expected) in [(1., 254), (-1., 0)] {
+            let blob = encode(&[value], 1, "int8")?;
+            assert_eq!(decode(&blob, 1, "int8")?.as_f8_data().0, [expected]);
         }
         Ok(())
     }
@@ -142,8 +139,7 @@ mod tests {
         let offset = buf.as_ptr().align_offset(align_of::<f32>()) + 1;
         let slice = &mut buf[offset..][..raw.len()];
         slice.copy_from_slice(&raw);
-        assert_eq!(pack(slice, 3, "f32")?, raw);
-        assert_eq!(unpack(slice, 3, "f32")?, raw);
+        assert_eq!(decode(slice, 3, "f32")?.bin_data(), raw);
         assert!(scorer(slice, 3, "f32")?(slice)?.abs() < 1e-6);
         Ok(())
     }
@@ -154,29 +150,29 @@ mod tests {
             assert!(encode(&[0., 0., 1.], 2, quant).is_err());
             assert!(encode(&[1.], 2, quant).is_err());
             assert!(encode(&[f32::NAN], 1, quant).is_err());
-            assert!(pack(&[], usize::MAX, quant).is_err());
-            assert!(pack(&[], 0, quant).is_err());
+            assert!(decode(&[], usize::MAX, quant).is_err());
+            assert!(decode(&[], 0, quant).is_err());
             let blob = encode(&[1., 0.], 2, quant)?;
             let distance = scorer(&blob, 2, quant)?;
             for len in 0..blob.len() {
                 assert!(distance(&blob[..len]).is_err());
             }
-            assert!(unpack(&blob, 3, quant).is_err());
+            assert!(decode(&blob, 3, quant).is_err());
         }
         let query = encode(&[1.], 1, "f32")?;
         let distance = scorer(&query, 1, "f32")?;
         for value in [0., f32::NAN, f32::INFINITY, f32::MAX] {
             let bytes = value.to_le_bytes();
-            assert!(pack(&bytes, 1, "f32").is_err());
+            assert!(decode(&bytes, 1, "f32").is_err());
             assert!(distance(&bytes).is_err());
         }
-        assert!(pack(&[0], 1, "int8").is_err());
-        let mut blob = pack(&[1], 1, "int8")?;
+        assert!(decode(&[0], 1, "int8").is_err());
+        let mut blob = encode(&[1.], 1, "int8")?;
         blob[0] = 128;
-        assert!(unpack(&blob, 1, "int8").is_err());
+        assert!(decode(&blob, 1, "int8").is_err());
         blob[0] = 129;
         blob[4..8].copy_from_slice(&2f32.to_le_bytes());
-        assert!(unpack(&blob, 1, "int8").is_err());
+        assert!(decode(&blob, 1, "int8").is_err());
         Ok(())
     }
 }

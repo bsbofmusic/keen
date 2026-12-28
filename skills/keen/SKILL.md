@@ -17,29 +17,20 @@ To switch to hybrid, configure an embedding provider, set `embed = true` and
 build into a fresh `KEEN_INDEX_DIR` with `keen index --collection <name>`.
 Keep using that directory for search. It applies to all collections.
 
-### Upgrading to Keen 0.7.1
+## Upgrading to Keen 0.8.0
 
-Keep the model settings and chunking strategy. Restart long-running MCP
-processes. Check `keen_status` or `keen status` for each collection’s
-`vector_backend`. A `mixed` summary means both formats are present.
+Keen 0.8 accepts only Turso indexes (schema 2). Before upgrading from 0.7.x,
+check `collections[].vector_backend` in `keen status`. Run `keen doctor` after
+updating. Reuse complete 0.7.x Turso indexes and vectors with the same settings,
+then restart `keen mcp`. The default `int8` profile keeps the same signed values.
 
-- `turso` uses embedded Turso Core 0.8.4. Keen writes vectors to a native
-  Turso SQL table whose pages live inside the local SQLite collection.
-  SQLite FTS5 still handles keywords. Storage requires no cloud service.
-- `sqlite-vec` collections remain searchable, including alongside `turso`
-  collections. Migrate before indexing or refreshing, even for keyword-only
-  collections. Neither search nor background refresh performs the upgrade.
-
-Turso indexes from 0.7.0 need no conversion or re-embedding. For an
-authorized migration from `sqlite-vec`, stop older writers and keep a consistent backup
-outside the index directory. Run `keen migrate --collection notes` in the CLI
-for one existing collection or `keen migrate --collection all` for all built
-configured collections. Each commits separately. The command preserves the
-profile, chunks, FTS and pending embeddings without reading notes or calling
-models. `converted` counts vectors and can be zero for a keyword-only or
-already migrated index. Confirm `turso` in `keen status`, then run `keen doctor`.
-Index source changes separately. To use an older binary again, restore the
-backup or rebuild in a separate directory with that binary.
+If the index uses an older format or fails the format check, keep the old
+directory intact. Rebuild from Markdown in a fresh `KEEN_INDEX_DIR`, even
+for keyword-only collections.
+Run `keen index --collection <name> --no-embed`, then check the result with
+`keen search --collection <name> --query <term> --mode lexical`. Use the new
+directory for search and MCP. Rebuilding vectors can incur charges. Keen 0.8
+has no migration command.
 
 ## When to use
 
@@ -75,8 +66,8 @@ Start with `keen_search` (MCP) or `keen search --query …` (CLI).
   contribute extra keyword matches at reduced weight.
 - Use `keen_metadata` to find keys for `filter`. Try `path startswith 'concepts/'`,
   `status == 'stable'`, `type == 'concept'`, `started_at startswith '2026-11'`,
-  `tag == 'rust'` or `has:created`. Filters apply to both searches. Both vector
-  backends restrict eligible IDs before selecting the nearest k by cosine distance.
+  `tag == 'rust'` or `has:created`. Filters apply to both searches. Keen filters
+  eligible vector IDs before selecting the nearest k by cosine distance.
 - `view: "files"` (`--files`) returns one hit per collection and path without
   snippets or neighbors. In the default passage view, only hits that pass
   filtering can block copies or adjacent chunks or use a file’s quota.
@@ -114,14 +105,14 @@ collection.
 ## Defaults and model costs
 
 An offline `keen init` needs no model. When adding a provider, check
-`keen status` for the effective settings and the collection’s `embed` flag.
+`keen status` for the effective settings and each collection’s `embed_configured` flag.
 
 | Layer | Setting | Default | When to change it |
 |---|---|---|---|
 | model | `provider.kind/base_url/model/native_dims` | none | you have an embedding endpoint |
 | model | `provider.query_instruction.*` | off | the model card documents a query prefix |
 | model | `collection.mrl_dimensions` | native | the model is MRL-trained and you want smaller vectors |
-| model | `collection.quantization` | `int8` | switch to `f32` only if recall matters more than size (needs a rebuild) |
+| model | `collection.quantization` | `int8` | test `f32` in a separate index to compare recall and storage costs |
 | model | `provider.query_timeout_secs` | `10` | seconds to wait for query embedding before lexical fallback |
 | model | `collection.recency_half_life_days` | off | recent notes should rank higher |
 | model | `reranker.enabled` | follows `full_blood` when omitted and a URL and model are configured | set `false` to stop automatic reranking even with `full_blood = true` |
@@ -223,12 +214,9 @@ individual failures in `failed_documents`. Background refreshes still apply
 ignore rules and log warnings. They skip the extra walk to build the ignored
 file list. An incomplete walk cannot turn unseen files into deletions.
 
-If a v0.6.1 index lost a `sources` link from a note containing only YAML
-frontmatter, refresh that source once with
-`keen index --collection notes --path a.md --force --no-embed`. Replace `a.md`
-with the source path. `links_rev` stays at `2`, so an unchanged note would be
-skipped. Avoid this command for notes with a body. Their vectors would be
-cleared and left pending.
+For a missing `sources` link, refresh the note that declares it. Combining
+`--force` and `--no-embed` clears the selected files’ vectors and leaves
+replacements pending.
 
 `collection.chunking` is `"window"` (default) or `"markdown"` (structure-aware
 cuts on headings, lists, tables and fences). Switching strategies can change
@@ -257,7 +245,9 @@ check exits 1. Read `notes[]` before trusting a thin or empty search result.
 | `suppressed:low_confidence_vector_only` | low cosine or, with default grounding, no successful verification | inspect `notes` and `keen miss` before retrying |
 | `lexical_or_fallback:<coll>` | AND found no rows, so OR was used | check the broader matches |
 | `vector_unavailable[:<coll>]` | query embedding or collection vector lookup failed. FTS5 hits may still be available. | Read the error detail and check `keen_doctor`. Use `mode: "lexical"` for an offline retry. |
+| `vector_skipped:<coll>` | malformed vector skipped, valid matches retained | check the reported path and embedding costs before rebuilding that note with `keen index --collection <coll> --path <path> --force` |
 | `profile_mismatch:<coll>` | index was built with another provider/model/dims/quant and that collection's vector arm was skipped | restore the prior profile or build a separate index |
+| `collection_unavailable:<coll>` | Keen could not open the collection | check the cause with `keen doctor`. For an unsupported format, rebuild from Markdown in a new directory. |
 | `collection_not_built:<coll>` | no SQLite file yet | `keen index --collection <coll>` |
 | `collection_not_embedded:<coll>` | built, but `embed = true` and no vector is stored | re-index with a provider, or accept BM25 |
 | `lex_hint_unavailable:<coll>` | one `lex` lookup failed in that collection | check the hint text |

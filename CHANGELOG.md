@@ -2,7 +2,17 @@
 
 All notable changes to `keen` are documented here, ordered from newest to oldest.
 
-Future work · [Keen roadmap](README.md#keen-roadmap) · [Upstream candidates](README.md#upstream-candidates) · [Code we can retire](README.md#when-to-remove-local-code)
+Future work · [Keen roadmap](README.md#keen-roadmap) · [Evaluation criteria](docs/ARCHITECTURE.md#upgrade-and-retirement-criteria)
+
+## [v0.8.0](https://github.com/bsbofmusic/keen/releases/tag/v0.8.0) (2026-12-28)
+
+**Breaking change.** Keen now opens only complete Turso collections in the current KEE2 format. If you have a current 0.7.x index, replace the executable and restart `keen mcp`. You can keep your vectors and configuration. If the format check fails, preserve the old directory and [rebuild from Markdown](docs/ARCHITECTURE.md#rebuild-from-markdown) in a new one. Generating new embeddings can incur charges.
+
+- Removed the sqlite-vec extension, legacy reader, migration command, old tokenizer and link upgrades, and the custom Linux build step.
+- Switched to the published [Turso core](https://crates.io/crates/turso_core/0.9.0-pre.10) and SQLite dialect at `0.9.0-pre.10`. Reused chunks copy the original Turso BLOB. A bad projection no longer discards valid embeddings from the same request.
+- Removed the 8,192-dimension ceiling. The model width and the 32 MiB embedding response budget still apply. Reduce batch size for wide models.
+- `keen prune` skips nonempty write-ahead logs. Keen checks page coverage before writes and pruning. Search reports an error when every selected index is unreadable. Mixed searches and ID lookups keep results from healthy collections.
+- Building from source requires Rust 1.91 or later. Rust callers using vector BLOBs now pass native Turso bytes. Backlink lookups return `Result`.
 
 ## [v0.7.1](https://github.com/bsbofmusic/keen/releases/tag/v0.7.1) (2026-12-28)
 
@@ -14,10 +24,10 @@ Future work · [Keen roadmap](README.md#keen-roadmap) · [Upstream candidates](R
 
 ## [v0.7.0](https://github.com/bsbofmusic/keen/releases/tag/v0.7.0) (2026-12-28)
 
-**Before indexing with 0.7.0**, stop older writers and MCP processes, then keep a consistent copy of the index directory. Run `keen migrate --collection all` and check `keen status`. Legacy indexes stay searchable until you migrate them, including in mixed collections. To downgrade, restore the previous index and executable together.
+Version 0.7.0 introduced local conversion of older indexes. See the [archived instructions](https://github.com/bsbofmusic/keen/blob/v0.7.0/docs/ARCHITECTURE.md#migrate-an-existing-index) for that release.
 
 - New collections store vectors in an embedded [Turso 0.8.4](https://github.com/tursodatabase/turso/releases/tag/v0.8.4) database. Keen commits its pages together with the collection’s FTS5 index and chunk IDs. No additional server or cloud account is required.
-- `keen migrate --collection notes` converts one collection locally. It checks each vector against its original bytes before committing. Existing int8 and f32 payloads, pending chunks, notes and query caches need no model requests during conversion. Each collection has a separate transaction.
+- Local conversion checked each vector against its original bytes in a transaction per collection, without calling a model.
 - Search filters eligible IDs before exact cosine ranking. Ties use ascending vector IDs. Floating-point rounding and ties can affect order. The legacy reader stays available for v0.6 indexes.
 - `keen status` and `keen_status` report the vector backend for each collection. The [DSH setup guide](https://github.com/bsbofmusic/dsh-keen#readme) covers folder, configuration and gateway connections.
 

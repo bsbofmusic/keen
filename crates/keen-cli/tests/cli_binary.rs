@@ -271,6 +271,7 @@ fn help_exits_zero_with_clap_help_on_stdout() {
         for verb in VERBS {
             assert!(out.stdout.contains(verb), "{args:?} must list `{verb}`: {}", out.stdout);
         }
+        assert!(!out.stdout.contains("migrate"), "{args:?}: {}", out.stdout);
         assert!(out.stdout.contains("Exit codes"), "{}", out.stdout);
     }
     for verb in VERBS {
@@ -331,7 +332,7 @@ fn every_usage_error_is_exit_2_json_on_stderr_and_nothing_on_stdout() {
     let cases: &[&[&str]] = &[
         // no command, unknown command
         &[],
-        &["frobnicate"],
+        &["migrate", "--collection", "all"],
         // `--limit abc` does not parse as a number: usage error, not runtime
         &["search", "--query", "x", "--limit", "abc"],
         &["search", "--query", "x", "--limit", "2.5"],
@@ -491,8 +492,10 @@ fn index_then_search_finds_the_note() {
         assert_eq!(hit_paths(&out.json())[0], "zym.md");
     }
     // status and miss run against the same index.
-    sb.verb("status", &[]).assert_code(0);
-    assert_eq!(sb.verb("status", &[]).json()["ok"], true);
+    let status = sb.verb("status", &[]).assert_code(0).json();
+    assert_eq!(status["ok"], true);
+    assert_eq!(status["vector_backend"], "turso");
+    assert_eq!(status["collections"][0]["vector_backend"], "turso");
     sb.verb("miss", &["--query", "zymurgy", "--path", "zym.md"]).assert_code(0);
 }
 
@@ -1369,15 +1372,16 @@ fn index_preflights_the_whole_selection_before_writing_or_spending() {
 }
 
 #[test]
-fn storage_limit_applies_to_the_selected_prefix_before_starting_a_batch() {
+fn wide_vectors_use_the_provider_width_and_response_budget() {
     let stub = Stub::start();
     let sb = stub_sandbox("vec-width", &stub);
-    let cfg = std::fs::read_to_string(&sb.config).unwrap().replace("native_dims = 8", "native_dims = 16384");
-    let cfg = format!("{cfg}mrl_dimensions=8192\n[[collections]]\nname='second'\npath='vault'\n");
-    std::fs::write(&sb.config, format!("{cfg}mrl_dimensions=8193\n")).unwrap();
+    let max_dims = keen_core::schema::MAX_STORAGE_DIMS;
+    let cfg = std::fs::read_to_string(&sb.config).unwrap().replace("native_dims = 8", &format!("native_dims = {}", max_dims + 1));
+    let cfg = format!("{cfg}mrl_dimensions=16384\n[[collections]]\nname='second'\npath='vault'\n");
+    std::fs::write(&sb.config, format!("{cfg}mrl_dimensions={}\n", max_dims + 1)).unwrap();
     let args = ["--collections", "all", "--no-embed"];
     let error = sb.verb("index", &args).assert_code(1).error();
-    assert!(error.contains("second") && error.contains("8192"), "{error}");
+    assert!(error.contains("second") && error.contains(&max_dims.to_string()), "{error}");
     assert!(!sb.index_dir.join("collections/wiki.sqlite").exists());
     std::fs::write(&sb.config, format!("{cfg}embed=false\n")).unwrap();
     let output = sb.verb("index", &args);
@@ -1665,25 +1669,6 @@ fn prune_lists_and_removes_orphans_only() {
 
 /// `status` reports every optional capability, so "switched off" is distinct
 /// from "broken".
-#[test]
-fn migration_is_explicit_and_idempotent_without_embedding() {
-    let stub = Stub::start();
-    let sb = stub_sandbox("migrate", &stub);
-    sb.verb("migrate", &[]).assert_code(2);
-    sb.verb("migrate", &["--collection", "wiki"]).assert_code(1);
-    assert!(!sb.index_dir.join("collections/wiki.sqlite").exists());
-    sb.index(&["--no-embed"]);
-    sb.verb("migrate", &["--collection", "all,typo"]).assert_code(1);
-    for selection in ["wiki", "all"] {
-        let report = sb.verb("migrate", &["--collection", selection]).assert_code(0).json();
-        assert_eq!(report["vector_backend"], "turso");
-        assert_eq!(report["collections"][0]["converted"], 0);
-    }
-    let status = sb.verb("status", &[]).assert_code(0).json();
-    assert_eq!(status["collections"][0]["vector_backend"], "turso");
-    assert_eq!(stub.embedded(), 0);
-}
-
 #[test]
 fn status_reports_capabilities() {
     let s = Sandbox::offline("caps", &notes());

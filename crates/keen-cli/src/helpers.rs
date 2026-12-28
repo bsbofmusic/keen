@@ -4,7 +4,7 @@
 //! `keen_search {"limit": 0}` fail with the same reason instead of one surface
 //! clamping and the other erroring.
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use keen_core::config::Config;
 use keen_core::model::CollectionStats;
 pub use keen_core::search::{MAX_CONTEXT_CHUNKS, MAX_LIMIT};
@@ -19,11 +19,7 @@ pub const MAX_GET_IDS: usize = 50;
 pub const MAX_WINDOW_LINES: usize = 2000;
 /// Window size when only `from_line` is given.
 pub const DEFAULT_WINDOW_LINES: usize = 400;
-/// Vector column width for a collection that never stores a vector.
-///
-/// The schema always creates a `vec0` table and the profile hash includes its
-/// width, so a collection indexed without an embedder still needs some width;
-/// 8 keeps the empty table tiny.
+/// Offline indexes still need a positive dimension in the stored profile.
 pub const PLACEHOLDER_DIMS: usize = 8;
 
 /// Range checks shared by `keen search` and the `keen_search` tool.
@@ -138,9 +134,6 @@ pub fn collection_check(s: &CollectionStats, embed_configured: bool) -> Value {
     if s.profile_mismatch {
         detail.push_str(" profile_mismatch (restore the embedding profile or rebuild in a fresh index directory)");
     }
-    if s.vector_backend == "sqlite-vec" {
-        detail.push_str(&format!(" legacy read-only index (run keen migrate --collection {})", s.name));
-    }
     if s.failed_documents > 0 {
         detail.push_str(&format!(" failed_documents={} (repair and re-index)", s.failed_documents));
     }
@@ -159,8 +152,6 @@ pub fn collection_check(s: &CollectionStats, embed_configured: bool) -> Value {
 pub fn status_report(cfg: &Config, index_dir: &Path) -> Value {
     let engine = Engine::new(cfg, index_dir.to_path_buf());
     let stats = engine.status();
-    let modern = stats.iter().any(|s| s.vector_backend == "turso");
-    let legacy = stats.iter().any(|s| s.vector_backend == "sqlite-vec");
     let sw = keen_core::switches::Switches::resolve(cfg, None, keen_core::switches::Mode::Hybrid);
     let mut capabilities = keen_core::mechanisms::capabilities_with_switches(cfg, index_dir, &sw);
     if stats.iter().any(|s| s.profile_mismatch || (s.error.is_some() && !s.stale)) {
@@ -175,9 +166,7 @@ pub fn status_report(cfg: &Config, index_dir: &Path) -> Value {
         "index_dir": index_dir.display().to_string(),
         "full_blood": sw.full_blood,
         "vectors_enabled": cfg.vectors_enabled(),
-        "vector_backend": match (modern, legacy) {
-            (true, true) => "mixed", (false, true) => "sqlite-vec", _ => "turso",
-        },
+        "vector_backend": "turso",
         "reranker_enabled": sw.rerank,
         "switches": sw.states,
         "mechanisms": keen_core::mechanisms::global_with_switches(cfg, &sw),
@@ -581,15 +570,30 @@ fn get_by_ids(
     use rusqlite::OptionalExtension;
 
     let mut conns: Vec<(String, rusqlite::Connection)> = Vec::new();
+    let mut unavailable = Vec::new();
+    let mut first_error = None;
     for c in cs {
         let db = db_path(index_dir, &c.name);
-        if !db.exists() {
+        if matches!(db.try_exists(), Ok(false)) {
             continue;
         }
-        let conn =
-            keen_core::schema::open_ro(&db).with_context(|| format!("collection `{}`", c.name))?;
-        conns.push((c.name.clone(), conn));
+        match keen_core::schema::open_ro(&db) {
+            Ok(conn) => conns.push((c.name.clone(), conn)),
+            Err(err) => {
+                unavailable.push(&c.name);
+                first_error.get_or_insert_with(|| err.context(format!("unreadable: collection `{}`", c.name)));
+            }
+        }
     }
+    if conns.is_empty() {
+        if let Some(err) = first_error { return Err(err); }
+    }
+    // Include the same warning when sizing a capped response and returning it.
+    let page = |chunks: &[Value], missing: &[String], cut| {
+        let mut result = ids_payload(chunks, missing, cut);
+        if !unavailable.is_empty() { result["unavailable_collections"] = json!(unavailable); }
+        result
+    };
 
     // One prepared statement per connection, reused for every requested id.
     //
@@ -637,7 +641,7 @@ fn get_by_ids(
             }
             let next = ids.get(idx + 1).map(|n| (n.as_str(), ids.len() - idx - 1, None));
             let needed = grow_shell(
-                json_bytes(&ids_payload(&[], &[], next)),
+                json_bytes(&page(&[], &[], next)),
                 missing_ids.len() + usize::from(missing),
                 chunks.len() + matched.len(),
                 chunk_sum,
@@ -649,10 +653,10 @@ fn get_by_ids(
                 let remaining = ids.len() - idx;
                 let cut = Some((id.as_str(), remaining, None));
                 if !chunks.is_empty() {
-                    return Ok(ids_payload(&chunks, &missing_ids, cut));
+                    return Ok(page(&chunks, &missing_ids, cut));
                 }
                 if missing {
-                    let min_bytes = json_bytes(&ids_payload(&[], &missing_ids, cut));
+                    let min_bytes = json_bytes(&page(&[], &missing_ids, cut));
                     bail!(
                         "max_bytes ({budget}) is too small for the minimal response ({min_bytes} bytes); it cannot even record the missing ids (raise max_bytes)"
                     );
@@ -662,7 +666,7 @@ fn get_by_ids(
                 let hint = format!(
                     "increase max_bytes to at least {needed} or fetch by path with from_line/max_lines"
                 );
-                let minimal = ids_payload(&[], &missing_ids, Some((id.as_str(), remaining, Some((needed, hint)))));
+                let minimal = page(&[], &missing_ids, Some((id.as_str(), remaining, Some((needed, hint)))));
                 let min_bytes = json_bytes(&minimal);
                 if min_bytes <= budget {
                     return Ok(minimal);
@@ -680,9 +684,10 @@ fn get_by_ids(
     }
 
     if chunks.is_empty() {
+        if let Some(err) = first_error { return Err(err); }
         bail!("not_found: none of the {} requested id(s) exists in {}", ids.len(), names(cs));
     }
-    Ok(ids_payload(&chunks, &missing_ids, None))
+    Ok(page(&chunks, &missing_ids, None))
 }
 
 /// Path B: the indexed chunks of one document by path, without a line window.
@@ -742,8 +747,7 @@ fn get_by_path_chunks(
 
     let mut kept: Vec<Value> = Vec::new();
     let mut kept_sum = 0usize;
-    // Older indexes only cover path. Keep the bodies out of SQLite's seq
-    // sort too, then fetch just the prefix and the first item that won't fit.
+    // Keep bodies out of the seq sort. Fetch only the prefix and the first item that won't fit.
     let mut order = conn.prepare("SELECT id, line_start FROM chunks WHERE path = ?1 ORDER BY seq")?;
     let mut body = conn.prepare(
         "SELECT seq, line_start, line_end, heading, text FROM chunks WHERE id = ?1",
@@ -991,7 +995,7 @@ fn find_document<'c>(
     let mut unreadable = Vec::new();
     for c in cs {
         let db = db_path(index_dir, &c.name);
-        if !db.exists() {
+        if matches!(db.try_exists(), Ok(false)) {
             continue;
         }
         let found = keen_core::schema::open_ro(&db).and_then(|conn| {
@@ -1014,11 +1018,10 @@ fn find_document<'c>(
             Err(e) => unreadable.push(format!("{}: {e:#}", c.name)),
         }
     }
-    let mut msg = format!("not_found: `{rel}` is not an indexed document in {}", names(cs));
     if !unreadable.is_empty() {
-        msg.push_str(&format!(" (unreadable: {})", unreadable.join("; ")));
+        bail!("unreadable: could not look up `{rel}` in {}", unreadable.join("; "));
     }
-    Err(anyhow!(msg))
+    bail!("not_found: `{rel}` is not an indexed document in {}", names(cs))
 }
 
 /// List frontmatter keys and their most common values in a collection.
@@ -1027,7 +1030,7 @@ fn find_document<'c>(
 pub fn metadata(cfg: &Config, index_dir: &Path, name: &str, only_key: Option<&str>) -> Result<Value> {
     Engine::new(cfg, index_dir.to_path_buf()).resolve_collections(&[name.to_string()])?;
     let db = db_path(index_dir, name);
-    if !db.exists() {
+    if matches!(db.try_exists(), Ok(false)) {
         bail!("collection `{name}` is not built: run keen index --collection {name}");
     }
     let conn = keen_core::schema::open_ro(&db).with_context(|| format!("collection `{name}`"))?;
@@ -1381,6 +1384,32 @@ mod tests {
         let e = get_windowed(&f.cfg, &f.index_dir, vec![], Some("a.md"), None, None, None, &s(&["nosuch"])).unwrap_err();
         assert!(format!("{e:#}").contains("unknown collection `nosuch`"), "{e:#}");
         assert!(get(&f.cfg, &f.index_dir, vec![], Some("a.md"), &s(&["wiki"])).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_index_probes_are_not_treated_as_missing_files() {
+        let mut f = fixture("probe-error", &[("a.md", "# A\n\nhello world\n")], true);
+        index(&f);
+        // A symlink loop makes stat fail even when the test runs as root.
+        std::os::unix::fs::symlink("empty.sqlite", db_path(&f.index_dir, "empty")).unwrap();
+        f.cfg.collections.swap(0, 1);
+        for result in [
+            get(&f.cfg, &f.index_dir, s(&["ck_x"]), None, &[]),
+            get(&f.cfg, &f.index_dir, vec![], Some("missing.md"), &[]),
+            metadata(&f.cfg, &f.index_dir, "empty", None),
+        ] {
+            let err = format!("{:#}", result.unwrap_err());
+            assert!(err.contains("empty.sqlite"), "{err}");
+        }
+        let hit = get(&f.cfg, &f.index_dir, vec![], Some("a.md"), &[]).unwrap();
+        assert_eq!(hit["collection"], "wiki");
+        let ids = chunk_ids(&f, "a.md");
+        let page = get(&f.cfg, &f.index_dir, ids.clone(), None, &[]).unwrap();
+        assert_eq!(page["chunks"][0]["collection"], "wiki");
+        assert_eq!(page["unavailable_collections"], json!(["empty"]));
+        let capped = get_windowed(&f.cfg, &f.index_dir, ids, None, None, None, Some(jb(&page)), &[]).unwrap();
+        assert_eq!(page, capped);
     }
 
     #[test]
